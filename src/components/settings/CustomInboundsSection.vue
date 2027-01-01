@@ -1,0 +1,617 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import Icon from '../Icon.vue'
+import Segmented from '../Segmented.vue'
+import SelectField from '../SelectField.vue'
+import Toggle from '../Toggle.vue'
+import EditorDialog from './EditorDialog.vue'
+import SettingsRow from './SettingsRow.vue'
+import SettingsSection from './SettingsSection.vue'
+import { tr } from '../../lib/i18n'
+import { useStore } from '../../lib/store'
+import { useServerMode } from '../../lib/webSession'
+import type {
+  CustomInbound,
+  CustomInboundProtocol,
+  CustomInboundTargetType,
+  FirewallDriftReport,
+} from '../../lib/types'
+
+defineProps<{ compact?: boolean }>()
+const store = useStore()
+const serverMode = useServerMode()
+
+const snap = computed(() => store.snapshot.value)
+const inbounds = computed<CustomInbound[]>(() => snap.value.settings.custom_inbounds ?? [])
+const enabledCount = computed(() => inbounds.value.filter((item) => item.enabled).length)
+const busy = computed(() => Boolean(store.busy.customInbounds || store.busy.settings))
+const isWindowsDesktop = computed(() => store.isWindows.value && !snap.value.packet_tunnel && !serverMode.value)
+const lanNarrowed = computed(() => store.lanGuard.value.status.narrowed)
+const hasLanInbound = computed(() => inbounds.value.some((item) => item.enabled && item.allow_lan))
+const mixedPort = computed(() => snap.value.mixed_port ?? snap.value.settings.mixed_port ?? snap.value.config_values.mixed_port ?? 7890)
+const wslPort = computed(() => (snap.value.settings.wsl_proxy?.enabled ? snap.value.settings.wsl_proxy.port : null))
+
+const firewallDrift = ref<FirewallDriftReport | null>(null)
+const firewallBusy = ref(false)
+
+async function checkFirewallDrift() {
+  if (!isWindowsDesktop.value) return
+  try {
+    firewallDrift.value = await store.detectInboundFirewallDrift()
+  } catch {
+    firewallDrift.value = null
+  }
+}
+
+async function syncFirewall() {
+  if (!isWindowsDesktop.value || firewallBusy.value) return
+  firewallBusy.value = true
+  try {
+    await store.syncInboundFirewall()
+    await checkFirewallDrift()
+  } finally {
+    firewallBusy.value = false
+  }
+}
+
+onMounted(() => {
+  if (isWindowsDesktop.value) void checkFirewallDrift()
+})
+
+watch(
+  () => [isWindowsDesktop.value, inbounds.value.length, hasLanInbound.value] as const,
+  ([win]) => {
+    if (win) void checkFirewallDrift()
+  },
+)
+
+const PROTOCOLS: { id: CustomInboundProtocol; label: string }[] = [
+  { id: 'mixed', label: 'Mixed' },
+  { id: 'socks5', label: 'SOCKS5' },
+  { id: 'http', label: 'HTTP' },
+]
+
+const TARGET_TYPES = computed(() => [
+  { value: 'default', label: tr('跟随默认分流') },
+  { value: 'group', label: tr('指定策略组') },
+  { value: 'node', label: tr('指定具体节点') },
+  { value: 'direct', label: tr('直连') },
+])
+
+const groupNames = computed(() =>
+  store.nodeCatalog.value.filter((g) => !g.hidden && g.name !== 'GLOBAL').map((g) => g.name),
+)
+const nodeNames = computed(() => {
+  const seen = new Set<string>()
+  for (const g of store.nodeCatalog.value) {
+    for (const n of g.nodes) {
+      if (n.name && !['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS'].includes(n.name)) {
+        seen.add(n.name)
+      }
+    }
+  }
+  return Array.from(seen)
+})
+
+function protocolLabel(proto: CustomInboundProtocol): string {
+  if (proto === 'socks5') return 'SOCKS5'
+  if (proto === 'http') return 'HTTP'
+  return 'Mixed'
+}
+
+function targetLabel(item: CustomInbound): string {
+  if (item.target_type === 'direct') return tr('直连')
+  if (item.target_type === 'group') return item.target ? tr('策略组：{0}', { 0: item.target }) : tr('默认分流')
+  if (item.target_type === 'node') return item.target ? tr('节点：{0}', { 0: item.target }) : tr('默认分流')
+  return tr('默认分流')
+}
+
+function effectiveListen(item: CustomInbound): string {
+  if (!item.allow_lan) return '127.0.0.1'
+  if (lanNarrowed.value) return '127.0.0.1'
+  return item.listen?.trim() || '0.0.0.0'
+}
+
+function proxyUrlForCopy(item: CustomInbound): string {
+  const scheme = item.protocol === 'socks5' ? 'socks5' : 'http'
+  const host = item.allow_lan && !lanNarrowed.value && item.listen && item.listen !== '0.0.0.0'
+    ? item.listen
+    : '127.0.0.1'
+  return `${scheme}://${host}:${item.port}`
+}
+
+async function copyInboundUrl(item: CustomInbound) {
+  await store.copyText(proxyUrlForCopy(item), tr('已复制本地入口代理地址'))
+}
+
+async function toggleInbound(id: string, enabled: boolean) {
+  const next = inbounds.value.map((item) => (item.id === id ? { ...item, enabled } : item))
+  await store.setCustomInbounds(next)
+}
+
+async function removeInbound(id: string) {
+  const next = inbounds.value.filter((item) => item.id !== id)
+  await store.setCustomInbounds(next)
+}
+
+// ── Editor dialog
+const editorOpen = ref(false)
+const editingId = ref<string | null>(null)
+const showPassword = ref(false)
+const formError = ref<string | null>(null)
+const form = reactive({
+  id: '',
+  name: '',
+  enabled: true,
+  protocol: 'mixed' as CustomInboundProtocol,
+  portText: '7891',
+  allow_lan: false,
+  username: '',
+  password: '',
+  udp: true,
+  bypass_lan: true,
+  target_type: 'default' as CustomInboundTargetType,
+  target: '',
+  fail_closed: true,
+})
+
+function nextAvailablePort(): number {
+  const used = new Set<number>([mixedPort.value])
+  if (wslPort.value) used.add(wslPort.value)
+  for (const item of inbounds.value) used.add(item.port)
+  let candidate = mixedPort.value + 1
+  if (candidate < 1024 || candidate > 65500) candidate = 7891
+  while (used.has(candidate) && candidate < 65535) candidate += 1
+  return candidate
+}
+
+function openCreate() {
+  if (inbounds.value.length >= 16) {
+    store.toast(tr('最多支持 16 个自定义本地入口'), 'error')
+    return
+  }
+  editingId.value = null
+  showPassword.value = false
+  formError.value = null
+  form.id = `inbound-${Date.now().toString(36)}`
+  form.name = ''
+  form.enabled = true
+  form.protocol = 'mixed'
+  form.portText = String(nextAvailablePort())
+  form.allow_lan = false
+  form.username = ''
+  form.password = ''
+  form.udp = true
+  form.bypass_lan = true
+  form.target_type = 'default'
+  form.target = ''
+  form.fail_closed = true
+  editorOpen.value = true
+}
+
+function openEdit(item: CustomInbound) {
+  editingId.value = item.id
+  showPassword.value = false
+  formError.value = null
+  form.id = item.id
+  form.name = item.name
+  form.enabled = item.enabled
+  form.protocol = item.protocol
+  form.portText = String(item.port)
+  form.allow_lan = item.allow_lan
+  form.username = item.username ?? ''
+  form.password = item.password ?? ''
+  form.udp = item.udp
+  form.bypass_lan = item.bypass_lan
+  form.target_type = item.target_type
+  form.target = item.target ?? ''
+  form.fail_closed = item.fail_closed
+  editorOpen.value = true
+}
+
+async function saveInbound() {
+  formError.value = null
+  const name = form.name.trim()
+  if (!name) {
+    formError.value = tr('请输入本地入口名称')
+    return
+  }
+  const rawPort = form.portText.trim()
+  const port = Number(rawPort)
+  if (!/^\d+$/.test(rawPort) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    formError.value = tr('监听端口必须是 1–65535 之间的整数')
+    return
+  }
+  if (port === mixedPort.value) {
+    formError.value = tr('端口 {0} 与主混合端口冲突，请换用其他端口', { 0: port })
+    return
+  }
+  if (wslPort.value && port === wslPort.value) {
+    formError.value = tr('端口 {0} 与 WSL 2 代理端口冲突，请换用其他端口', { 0: port })
+    return
+  }
+  const dupPort = inbounds.value.find((item) => item.id !== editingId.value && item.port === port)
+  if (dupPort) {
+    formError.value = tr('端口 {0} 已被入口「{1}」占用', { 0: port, 1: dupPort.name })
+    return
+  }
+  const dupName = inbounds.value.find(
+    (item) => item.id !== editingId.value && item.name.toLowerCase() === name.toLowerCase(),
+  )
+  if (dupName) {
+    formError.value = tr('入口名称「{0}」已存在', { 0: name })
+    return
+  }
+  const user = form.username.trim()
+  const pass = form.password
+  if (Boolean(user) !== Boolean(pass)) {
+    formError.value = tr('用户名和密码需要同时填写；都留空则不需要认证')
+    return
+  }
+  if (/[\s:]/.test(user) || /\s/.test(pass)) {
+    formError.value = tr('用户名不能含空格或冒号，密码不能含空格')
+    return
+  }
+  if ((form.target_type === 'group' || form.target_type === 'node') && !form.target.trim()) {
+    formError.value = tr('请选择或填写固定出站目标')
+    return
+  }
+
+  const nextItem: CustomInbound = {
+    id: editingId.value ?? form.id,
+    name,
+    enabled: form.enabled,
+    protocol: form.protocol,
+    port,
+    allow_lan: form.allow_lan,
+    listen: form.allow_lan ? '0.0.0.0' : '127.0.0.1',
+    username: user || null,
+    password: pass || null,
+    udp: form.udp,
+    bypass_lan: form.bypass_lan,
+    target_type: form.target_type,
+    target: form.target_type === 'group' || form.target_type === 'node' ? form.target.trim() : null,
+    fail_closed: form.fail_closed,
+  }
+
+  const nextList = [...inbounds.value]
+  if (editingId.value) {
+    const idx = nextList.findIndex((item) => item.id === editingId.value)
+    if (idx >= 0) nextList[idx] = nextItem
+    else nextList.push(nextItem)
+  } else {
+    nextList.push(nextItem)
+  }
+
+  const saved = await store.setCustomInbounds(nextList)
+  if (saved) {
+    editorOpen.value = false
+    if (isWindowsDesktop.value) void checkFirewallDrift()
+  }
+}
+</script>
+
+<template>
+  <SettingsSection :title="tr('自定义本地入口')" data-testid="custom-inbounds-section">
+    <SettingsRow
+      :title="tr('多本地代理入口')"
+      :description="inbounds.length
+        ? tr('已启用 {0} / {1} 个（上限 16 个），可绑定不同策略组或节点并独立鉴权', { 0: enabledCount, 1: inbounds.length })
+        : tr('支持最多 16 个独立 Mixed / SOCKS5 / HTTP 本地入口，互不干扰')"
+      setting="custom-inbounds"
+      :stacked="compact"
+      data-testid="custom-inbounds-row"
+    >
+      <template #below>
+        <p v-if="lanNarrowed && hasLanInbound" class="ci-note warn small" role="status" data-testid="custom-inbounds-narrowed">
+          <Icon name="shield" :size="13" />
+          <span>{{ tr('局域网暴露防护生效中：开放局域网的自定义入口已临时收窄至 127.0.0.1，原配置未改动') }}</span>
+        </p>
+        <div
+          v-if="isWindowsDesktop && firewallDrift && !firewallDrift.in_sync"
+          class="ci-drift-bar small"
+          role="status"
+          data-testid="custom-inbounds-firewall-drift"
+        >
+          <span class="ci-note warn">
+            <Icon name="alert" :size="13" />
+            <span>{{ tr('检测到 Windows 防火墙入站规则漂移（缺失 {0} / 过期 {1}）', { 0: firewallDrift.missing.length, 1: firewallDrift.stale.length }) }}</span>
+          </span>
+          <button
+            type="button"
+            class="btn sm"
+            :disabled="firewallBusy"
+            data-testid="custom-inbounds-firewall-sync"
+            @click="syncFirewall"
+          >
+            {{ tr('同步防火墙') }}
+          </button>
+        </div>
+      </template>
+      <div class="ci-head-actions">
+        <button
+          v-if="isWindowsDesktop && hasLanInbound"
+          type="button"
+          class="btn ghost sm"
+          :disabled="firewallBusy"
+          data-testid="custom-inbounds-firewall-btn"
+          @click="syncFirewall"
+        >
+          {{ tr('同步防火墙') }}
+        </button>
+        <button
+          type="button"
+          class="btn sm tonal"
+          :disabled="busy || inbounds.length >= 16"
+          data-testid="custom-inbound-add"
+          @click="openCreate"
+        >
+          <Icon name="plus" :size="14" />{{ tr('添加入口') }}
+        </button>
+      </div>
+    </SettingsRow>
+
+    <div
+      v-for="item in inbounds"
+      :key="item.id"
+      class="srow ci-item"
+      :class="{ disabled: !item.enabled }"
+      data-testid="custom-inbound-item"
+      :data-inbound-id="item.id"
+    >
+      <div class="srow-main min0">
+        <div class="ci-item-head">
+          <span class="srow-title">{{ item.name }}</span>
+          <span class="ci-badge">{{ protocolLabel(item.protocol) }}</span>
+          <span class="ci-badge mono">{{ effectiveListen(item) }}:{{ item.port }}</span>
+          <span v-if="item.allow_lan && lanNarrowed" class="ci-badge warn">{{ tr('已收窄') }}</span>
+          <span v-else-if="item.allow_lan" class="ci-badge">{{ tr('局域网') }}</span>
+          <span v-if="item.username" class="ci-badge" data-testid="custom-inbound-auth-badge">{{ tr('需认证') }}</span>
+          <span v-if="item.fail_closed" class="ci-badge">Fail-Closed</span>
+        </div>
+        <div class="srow-desc">
+          {{ targetLabel(item) }}
+          <span v-if="item.bypass_lan"> · {{ tr('局域网直连') }}</span>
+          <span v-if="item.udp"> · UDP</span>
+        </div>
+      </div>
+      <div class="ci-item-actions">
+        <button
+          type="button"
+          class="icon-btn sm"
+          :title="tr('复制代理地址')"
+          :aria-label="tr('复制代理地址')"
+          data-testid="custom-inbound-copy"
+          @click="copyInboundUrl(item)"
+        >
+          <Icon name="copy" :size="14" />
+        </button>
+        <button
+          type="button"
+          class="icon-btn sm"
+          :disabled="busy"
+          :title="tr('编辑')"
+          :aria-label="tr('编辑')"
+          data-testid="custom-inbound-edit"
+          @click="openEdit(item)"
+        >
+          <Icon name="edit" :size="14" />
+        </button>
+        <button
+          type="button"
+          class="icon-btn sm danger-text"
+          :disabled="busy"
+          :title="tr('删除')"
+          :aria-label="tr('删除')"
+          data-testid="custom-inbound-delete"
+          @click="removeInbound(item.id)"
+        >
+          <Icon name="trash" :size="14" />
+        </button>
+        <Toggle
+          :model-value="item.enabled"
+          :disabled="busy"
+          :label="item.name"
+          data-testid="custom-inbound-toggle"
+          @update:model-value="(on) => toggleInbound(item.id, on)"
+        />
+      </div>
+    </div>
+
+    <EditorDialog
+      :open="editorOpen"
+      :title="editingId ? tr('编辑自定义本地入口') : tr('新增自定义本地入口')"
+      :subtitle="tr('端口与协议校验失败时将保持现有入口不断流')"
+      wide
+      :dirty="true"
+      :saving="busy"
+      save-testid="custom-inbound-save"
+      @save="saveInbound"
+      @close="editorOpen = false"
+    >
+      <div class="form-stack" data-testid="custom-inbound-dialog">
+        <div class="form-grid">
+          <label class="field">
+            <span>{{ tr('入口名称') }}</span>
+            <input
+              v-model="form.name"
+              class="input"
+              :placeholder="tr('例如：AI 开发专用')"
+              data-testid="custom-inbound-name"
+            />
+          </label>
+          <label class="field">
+            <span>{{ tr('监听端口') }}</span>
+            <input
+              v-model="form.portText"
+              class="input mono"
+              inputmode="numeric"
+              placeholder="7891"
+              data-testid="custom-inbound-port"
+            />
+          </label>
+        </div>
+
+        <div class="field">
+          <span>{{ tr('代理协议') }}</span>
+          <Segmented
+            v-model="form.protocol"
+            :options="PROTOCOLS"
+            size="sm"
+            :label="tr('代理协议')"
+            data-testid="custom-inbound-protocol"
+          />
+        </div>
+
+        <div class="form-grid">
+          <label class="field">
+            <span>{{ tr('固定出站目标') }}</span>
+            <SelectField
+              :model-value="form.target_type"
+              :options="TARGET_TYPES"
+              :sheet="compact"
+              :label="tr('固定出站目标')"
+              data-testid="custom-inbound-target-type"
+              @update:model-value="(v) => { form.target_type = String(v) as CustomInboundTargetType; form.target = '' }"
+            />
+          </label>
+          <label v-if="form.target_type === 'group' || form.target_type === 'node'" class="field">
+            <span>{{ form.target_type === 'group' ? tr('目标策略组') : tr('目标节点') }}</span>
+            <input
+              v-model="form.target"
+              class="input"
+              :list="form.target_type === 'group' ? 'ci-group-list' : 'ci-node-list'"
+              :placeholder="tr('输入或选择目标')"
+              data-testid="custom-inbound-target"
+            />
+            <datalist id="ci-group-list">
+              <option v-for="g in groupNames" :key="g" :value="g" />
+            </datalist>
+            <datalist id="ci-node-list">
+              <option v-for="n in nodeNames" :key="n" :value="n" />
+            </datalist>
+          </label>
+        </div>
+
+        <div class="field">
+          <span>{{ tr('可选认证（留空免认证）') }}</span>
+          <div class="form-grid">
+            <input
+              v-model="form.username"
+              class="input"
+              autocomplete="off"
+              spellcheck="false"
+              :placeholder="tr('用户名')"
+              data-testid="custom-inbound-user"
+            />
+            <div class="input-with-action">
+              <input
+                v-model="form.password"
+                class="input"
+                :type="showPassword ? 'text' : 'password'"
+                autocomplete="new-password"
+                :placeholder="tr('密码')"
+                data-testid="custom-inbound-pass"
+              />
+              <button
+                type="button"
+                class="icon-btn sm"
+                :aria-label="showPassword ? tr('隐藏密码') : tr('显示密码')"
+                @click="showPassword = !showPassword"
+              >
+                <Icon :name="showPassword ? 'eye-off' : 'eye'" :size="14" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="ci-toggles">
+          <label class="ci-check">
+            <input v-model="form.allow_lan" type="checkbox" data-testid="custom-inbound-allow-lan" />
+            <span>{{ tr('允许局域网访问（Windows 自动同步防火墙）') }}</span>
+          </label>
+          <label class="ci-check">
+            <input v-model="form.udp" type="checkbox" data-testid="custom-inbound-udp" />
+            <span>{{ tr('允许 UDP 转发') }}</span>
+          </label>
+          <label class="ci-check">
+            <input v-model="form.bypass_lan" type="checkbox" data-testid="custom-inbound-bypass-lan" />
+            <span>{{ tr('局域网与私有地址直连绕过') }}</span>
+          </label>
+          <label class="ci-check">
+            <input v-model="form.fail_closed" type="checkbox" data-testid="custom-inbound-fail-closed" />
+            <span>{{ tr('目标失效时阻断 (Fail-Closed)') }}</span>
+          </label>
+        </div>
+
+        <p v-if="formError" class="field-error small" role="alert" data-testid="custom-inbound-error">
+          <Icon name="alert" :size="13" /><span>{{ formError }}</span>
+        </p>
+      </div>
+    </EditorDialog>
+  </SettingsSection>
+</template>
+
+<style scoped>
+.ci-head-actions,
+.ci-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ci-item {
+  gap: 10px;
+}
+.ci-item.disabled {
+  opacity: 0.7;
+}
+.ci-item-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ci-badge {
+  font-size: 11px;
+  line-height: 1.4;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+.ci-badge.warn {
+  background: var(--fair-soft);
+  color: var(--fair-ink);
+}
+.ci-note {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 6px 0 0;
+}
+.ci-note.warn {
+  color: var(--fair-ink);
+}
+.ci-drift-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+.ci-toggles {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ci-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-sm);
+  color: var(--text);
+  cursor: pointer;
+}
+</style>

@@ -23,6 +23,9 @@ const snap = computed(() => store.snapshot.value)
 const dns = computed(() => current.value.dns)
 const dnsOverrideOn = computed(() => snap.value.settings.dns_override)
 const busy = computed(() => Boolean(store.busy.settings))
+const isDesktopTakeover = computed(() => !store.isAndroid.value && !store.isIos.value && !snap.value.packet_tunnel)
+const isWindowsTakeover = computed(() => isDesktopTakeover.value && store.isWindows.value)
+const rustKernel = computed(() => store.displayedKernel.value.id === 'rust')
 
 function saveDns(patch: Partial<DnsSettings>) {
   return save({ dns: { ...dns.value, ...patch } })
@@ -510,6 +513,10 @@ const dnsAdvancedCount = computed(() => {
   if (d.ipv6 !== dnsDefaults.ipv6) count += 1
   if (d.prefer_h3 !== dnsDefaults.prefer_h3) count += 1
   if (d.cache_algorithm !== dnsDefaults.cache_algorithm) count += 1
+  if (isWindowsTakeover.value && d.sync_nrpt) count += 1
+  if (isDesktopTakeover.value && d.intercept_dot_doq_853) count += 1
+  if (isDesktopTakeover.value && d.fail_closed) count += 1
+  if (isDesktopTakeover.value && d.block_ipv6) count += 1
   return count
 })
 const dnsAdvancedSummary = computed(() =>
@@ -544,6 +551,7 @@ const resetScope = computed(() => ({
     tr('IPv6 解析'),
     tr('DoH 优先 HTTP/3'),
     tr('缓存算法'),
+    ...(isDesktopTakeover.value ? [tr('透明 DNS 与防泄漏增强')] : []),
   ],
   keeps: [tr('DNS 覆写开关'), tr('域名嗅探')],
 }))
@@ -821,6 +829,80 @@ async function resetDns() {
           @update:model-value="(algo) => saveDns({ cache_algorithm: algo })"
         />
       </SettingsRow>
+      <template v-if="isDesktopTakeover">
+        <div class="dns-adv-subhead" data-testid="dns-adv-group-leak">{{ tr('透明 DNS 与防泄漏增强') }}</div>
+        <SettingsRow
+          v-if="isWindowsTakeover"
+          :title="tr('同步 Windows NRPT 分流 DNS')"
+          :description="rustKernel
+            ? tr('自动同步系统 NRPT 规则（如 Tailscale MagicDNS / 企业 VPN），优先级：自定义 > NRPT > 内置')
+            : tr('仅 Billow Rust 版原生支持 Windows NRPT 同步与系统 DNS 缓存联动')"
+          :badge="!rustKernel ? tr('Rust 专属') : undefined"
+          setting="dns-sync-nrpt"
+          data-testid="dns-sync-nrpt-row"
+        >
+          <Toggle
+            :model-value="Boolean(dns.sync_nrpt)"
+            :label="tr('同步 Windows NRPT 分流 DNS')"
+            :disabled="busy"
+            data-testid="dns-sync-nrpt"
+            @update:model-value="(on) => saveDns({ sync_nrpt: on })"
+          />
+        </SettingsRow>
+        <SettingsRow
+          :title="tr('拦截 853 端口加密 DNS 旁路')"
+          :description="rustKernel
+            ? tr('在 TUN 数据面拦截 UDP/TCP 853（DoT / DoQ）旁路查询并刷新系统 DNS 缓存；53/853 永不直连')
+            : tr('仅 Billow Rust 版原生支持 TUN 数据面 853 拦截')"
+          :badge="!rustKernel ? tr('Rust 专属') : undefined"
+          setting="dns-intercept-853"
+          data-testid="dns-intercept-853-row"
+        >
+          <Toggle
+            :model-value="Boolean(dns.intercept_dot_doq_853)"
+            :label="tr('拦截 853 端口加密 DNS 旁路')"
+            :disabled="busy"
+            data-testid="dns-intercept-853"
+            @update:model-value="(on) => saveDns({ intercept_dot_doq_853: on })"
+          />
+        </SettingsRow>
+        <SettingsRow
+          :title="tr('严格 DNS Fail-Closed')"
+          :description="rustKernel
+            ? tr('上游 DNS 异常或不可达时严格阻断请求，绝不回退直连解析')
+            : tr('仅 Billow Rust 版原生支持严格 DNS Fail-Closed')"
+          :badge="!rustKernel ? tr('Rust 专属') : undefined"
+          setting="dns-fail-closed"
+          data-testid="dns-fail-closed-row"
+        >
+          <Toggle
+            :model-value="Boolean(dns.fail_closed)"
+            :label="tr('严格 DNS Fail-Closed')"
+            :disabled="busy"
+            data-testid="dns-fail-closed"
+            @update:model-value="(on) => saveDns({ fail_closed: on })"
+          />
+        </SettingsRow>
+        <SettingsRow
+          :title="isWindowsTakeover ? tr('三层 IPv6 防泄漏阻断') : tr('IPv6 防泄漏阻断')"
+          :description="rustKernel
+            ? (isWindowsTakeover
+              ? tr('TUN 数据面阻断 + DNS AAAA 抑制 + 原生 WFP 规则三层联动，优先于任何 IPv6 直连白名单')
+              : tr('TUN 数据面阻断 + DNS AAAA 抑制双层联动，优先于任何 IPv6 直连白名单'))
+            : tr('仅 Billow Rust 版原生支持数据面与 AAAA 联动 IPv6 阻断')"
+          :badge="!rustKernel ? tr('Rust 专属') : undefined"
+          setting="dns-block-ipv6"
+          data-testid="dns-block-ipv6-row"
+        >
+          <Toggle
+            :model-value="Boolean(dns.block_ipv6)"
+            :label="isWindowsTakeover ? tr('三层 IPv6 防泄漏阻断') : tr('IPv6 防泄漏阻断')"
+            :disabled="busy"
+            data-testid="dns-block-ipv6"
+            @update:model-value="(on) => saveDns({ block_ipv6: on })"
+          />
+        </SettingsRow>
+      </template>
       <ResetSection name="dns" :title="tr('恢复 DNS 默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetDns" />
     </SettingsSection>
 

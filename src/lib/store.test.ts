@@ -1325,4 +1325,94 @@ describe('node retest, unused group and custom rule hints (R8–R10)', () => {
     expect(skipStore.nodeDelaySamples('REJECT')).toEqual([])
     expect(skipStore.nodeDelaySamples('PASS')).toEqual([])
   })
+
+  it('wires R4–R11 store actions (custom inbounds, WSL 2, LAN guard, unlock-all, exit guard, CLI shims, MCP)', async () => {
+    const { store, settle } = await open({ os: 'windows', smart: true })
+
+    // Defaults: active capabilities stay off.
+    expect(store.lanGuard.value.settings.enabled).toBe(false)
+    expect(store.exitGuard.value.config.enabled).toBe(false)
+    expect(store.mcpStatus.value.httpEnabled).toBe(false)
+    expect(store.mcpStatus.value.permissionTier).toBe('readonly')
+
+    // Custom inbounds & WSL 2 proxy
+    await settle(
+      store.setCustomInbounds([
+        {
+          id: 'in-1',
+          name: 'Dev-JP',
+          enabled: true,
+          protocol: 'mixed',
+          port: 7895,
+          allow_lan: false,
+          udp: true,
+          bypass_lan: true,
+          target_type: 'group',
+          target: '节点选择',
+          fail_closed: true,
+        },
+      ]),
+    )
+    expect(store.snapshot.value.settings.custom_inbounds).toHaveLength(1)
+
+    await settle(
+      store.setWslProxy({
+        enabled: true,
+        port: 7898,
+        target_type: 'default',
+        target: null,
+        bypass_lan: true,
+        udp: true,
+        fail_closed: true,
+      }),
+    )
+    expect(store.snapshot.value.settings.wsl_proxy?.enabled).toBe(true)
+
+    // LAN exposure guard
+    await store.setLanGuard({
+      enabled: true,
+      policy: 'trusted_only',
+      trusted_ssids: ['Home-5G'],
+      trusted_gateways: [],
+      trusted_cidrs: [],
+      trusted_interfaces: [],
+      trusted_dns_suffixes: [],
+      allow_private_and_domain: false,
+    })
+    expect(store.lanGuard.value.status.narrowed).toBe(true)
+
+    // CLI shims
+    await store.setCliShims({
+      version: 1,
+      pathEnabled: true,
+      shims: [
+        {
+          name: 'claude',
+          enabled: true,
+          target: '节点选择',
+          strict: true,
+          inheritChildren: true,
+          allowQuic: false,
+          bypassTailscale: false,
+          bypassLan: false,
+          prependArgs: [],
+        },
+      ],
+    })
+    expect(store.cliShims.value.pathEnabled).toBe(true)
+    expect(store.cliShims.value.shims[0]?.name).toBe('claude')
+
+    // MCP server config & token reset
+    const mcpNext = await store.setMcpConfig({ httpEnabled: true, permissionTier: 'controlled_write' })
+    expect(mcpNext?.httpEnabled).toBe(true)
+    expect(mcpNext?.httpListenAddr).toMatch(/^127\.0\.0\.1:/)
+    const reset = await store.mcpResetToken()
+    expect(reset?.tokenMasked).toContain('blw_****')
+
+    // Emergency unlock-all resets kill switch & preserves LAN guard
+    await settle(store.saveSettings({ persistent_kill_switch: true }))
+    const report = await settle(store.emergencyUnlockAll())
+    expect(report?.lan_guard_preserved).toBe(true)
+    expect(store.snapshot.value.settings.persistent_kill_switch).toBe(false)
+  })
 })

@@ -757,4 +757,73 @@ describe('RulesView & ConnectionsView linkage, overview bar & batch disconnect (
     expect(closeSpy).toHaveBeenCalledWith(['b1', 'b2'])
     expect(wrapper.findAll('[data-testid="connection-row"]').map((r) => r.attributes('data-connection-id'))).toEqual(['b3'])
   })
+
+  it('renders process-tree view on Billow Rust and shows graceful degradation notice on Mihomo (R10)', async () => {
+    const rustBackend = createDemoBackend({ os: 'windows', smart: true })
+    const rustStore = createStore(rustBackend)
+    await rustStore.start()
+    await rustStore.connect()
+    rustStore.snapshot.value = {
+      ...rustStore.snapshot.value,
+      connected: true,
+      kernel_running: true,
+      engine: 'rust',
+      connections: [makeConn('p1', 'api.openai.com', 'cursor.exe')],
+      connection_total: 1,
+    }
+    pollFixture(rustBackend, rustStore)
+    const rustWrapper = mount(ConnectionsView, {
+      attachTo: document.body,
+      global: { provide: { [STORE]: rustStore } },
+    })
+    cleanups.push(() => {
+      rustWrapper.unmount()
+      rustStore.stop()
+    })
+    await flushPromises()
+
+    // Diagnostics panel renders structured attribution events on Rust kernel in details view.
+    await vi.waitFor(() => {
+      expect(rustWrapper.find('[data-testid="conn-diagnostics-panel"]').exists()).toBe(true)
+    })
+
+    // Open filter drawer and switch to Process Tree view.
+    await rustWrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+    await flushPromises()
+    await rustWrapper.get('[data-testid="connection-view-mode"] [data-value="process-tree"]').trigger('click')
+    await flushPromises()
+    expect(rustWrapper.find('[data-testid="connection-process-tree"]').exists()).toBe(true)
+
+    // Mihomo edition degrades gracefully without crashing.
+    localStorage.clear()
+    const mihomoBackend = createDemoBackend({ os: 'windows' })
+    const mihomoStore = createStore(mihomoBackend)
+    await mihomoStore.start()
+    await mihomoStore.connect()
+    mihomoStore.snapshot.value = {
+      ...mihomoStore.snapshot.value,
+      connected: true,
+      kernel_running: true,
+      engine: 'mihomo',
+      connections: [makeConn('m1', 'example.com', 'curl.exe')],
+      connection_total: 1,
+    }
+    pollFixture(mihomoBackend, mihomoStore)
+    const mihomoWrapper = mount(ConnectionsView, {
+      attachTo: document.body,
+      global: { provide: { [STORE]: mihomoStore } },
+    })
+    cleanups.push(() => {
+      mihomoWrapper.unmount()
+      mihomoStore.stop()
+    })
+    await flushPromises()
+    await mihomoWrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+    await flushPromises()
+    await mihomoWrapper.get('[data-testid="connection-view-mode"] [data-value="process-tree"]').trigger('click')
+    await flushPromises()
+    await vi.waitFor(() => {
+      expect(mihomoWrapper.get('[data-testid="connection-process-tree"]').text()).toContain('Billow Rust')
+    })
+  })
 })

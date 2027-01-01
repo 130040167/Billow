@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { parseHttpUrl } from '../../lib/httpUrl'
+import ExitGuardPanel from '../../components/ExitGuardPanel.vue'
 import Icon from '../../components/Icon.vue'
 import Segmented from '../../components/Segmented.vue'
 import Toggle from '../../components/Toggle.vue'
@@ -10,11 +11,14 @@ import SettingsSection from '../../components/settings/SettingsSection.vue'
 import { tr } from '../../lib/i18n'
 import { useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
+import { useServerMode } from '../../lib/webSession'
 import { subscriptionUserAgent } from '../../lib/subscription'
 import type { NodeTestMode } from '../../lib/types'
 
 defineProps<{ compact?: boolean }>()
 const store = useStore()
+const serverMode = useServerMode()
+const showExitGuard = computed(() => !store.isAndroid.value && !store.isIos.value && !serverMode.value)
 const { current, save } = useSettingsSave()
 const snap = computed(() => store.snapshot.value)
 const settings = computed(() => snap.value.settings)
@@ -444,6 +448,15 @@ const nodesAdvancedSummary = computed(() => tr('测速细节与节点检测'))
         @update:model-value="(on) => save({ node_probe: on })"
       />
     </SettingsRow>
+  </SettingsSection>
+
+  <SettingsSection
+    v-if="showExitGuard"
+    :title="tr('AI 与出口风控守护')"
+    data-setting="exit-guard"
+    data-testid="nodes-exit-guard-section"
+  >
+    <ExitGuardPanel :compact="compact" />
   </SettingsSection>
 
   <EditorDialog

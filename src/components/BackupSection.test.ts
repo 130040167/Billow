@@ -286,4 +286,62 @@ describe('BackupSection', () => {
       )
     })
   })
+
+  it('supports sanitized plaintext export, new R2-R11 app_settings diff labels and three-phase restore journal status (R12)', async () => {
+    const { backend } = await setup()
+    const exportSanitizedSpy = vi
+      .spyOn(backend, 'exportSanitizedPlaintext')
+      .mockResolvedValue('/tmp/billow-sanitized.json')
+    vi.spyOn(backend, 'restoreJournalStatus').mockResolvedValue({
+      restore_id: 'restore-1',
+      started_ms: 1_700_000_000_000,
+      updated_ms: 1_700_000_001_000,
+      phase: 'rolled_back',
+      backup_label: 'backup-r12.json',
+      protection_snapshot_id: 'snap-protect-1',
+      error: 'staged write failed',
+    })
+    vi.spyOn(backend, 'diffBackupText').mockResolvedValue({
+      has_changes: true,
+      categories: [
+        {
+          category: 'app_settings',
+          changed: true,
+          local_count: 4,
+          remote_count: 4,
+          added: [],
+          modified: ['app_routing', 'custom_inbounds', 'wsl_proxy', 'exit_guard', 'mcp_preferences'],
+          removed: [],
+          name_conflicts: [],
+        },
+      ],
+    })
+
+    // Sanitized plaintext export calls the dedicated RPC and shows exported path.
+    await click('backup-export-sanitized')
+    await vi.waitFor(() => {
+      expect(exportSanitizedSpy).toHaveBeenCalledTimes(1)
+      expect(find('[data-testid="backup-exported"]').textContent).toContain('/tmp/billow-sanitized.json')
+    })
+
+    // Diff preview renders localized labels for the new R2-R11 app_settings items.
+    await chooseFile(backupText({ names: ['备份 A'] }))
+    await vi.waitFor(() => {
+      const itemsText = find('[data-testid="backup-restore-app-settings-items"]').textContent ?? ''
+      expect(itemsText).toContain('分应用路由')
+      expect(itemsText).toContain('自定义本地入口')
+      expect(itemsText).toContain('WSL 2 代理')
+      expect(itemsText).toContain('出口风控守护')
+      expect(itemsText).toContain('MCP 偏好')
+    })
+
+    // After restore finishes, three-phase restore journal status banner is displayed.
+    await click('backup-confirm-restore')
+    await vi.waitFor(() => {
+      const journal = find('[data-testid="restore-journal-status"]')
+      expect(journal.getAttribute('data-restore-phase')).toBe('rolled_back')
+      expect(journal.textContent).toContain('已自动回滚至保护快照')
+      expect(journal.textContent).toContain('snap-protect-1')
+    })
+  })
 })

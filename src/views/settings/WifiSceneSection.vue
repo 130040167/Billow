@@ -9,13 +9,18 @@ import SettingsRow from '../../components/settings/SettingsRow.vue'
 import { tr } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import {
+  defaultNetworkContext,
   defaultWifiSceneCapabilities,
+  type InterfaceMatchMode,
   type Mode,
+  type NetworkContext,
   type SceneConditionKind,
+  type SceneMatchCondition,
   type SceneNodeSelection,
   type SceneRule,
   type WifiSceneAction,
   type WifiSceneCapabilities,
+  type WindowsNetworkCategory,
 } from '../../lib/types'
 
 /** Cross-platform multi-rule network scene automation (R11): shown on the Network page. */
@@ -32,6 +37,43 @@ const capabilities = computed<WifiSceneCapabilities>(
   () => wifi.value.capabilities ?? defaultWifiSceneCapabilities(isIosOnDemand.value ? 'ios_on_demand' : wifi.value.platform_mode),
 )
 const supportsFullRules = computed(() => capabilities.value.background_full_actions && !isIosOnDemand.value)
+const isDesktopScene = computed(() => supportsFullRules.value && !store.isAndroid.value)
+const isWindows = computed(() => store.isWindows.value && !store.snapshot.value.packet_tunnel)
+
+const liveContext = ref<NetworkContext | null>(null)
+const effectiveContext = computed<NetworkContext>(() => {
+  const ctx = liveContext.value ?? wifi.value.network_context
+  if (ctx) return ctx
+  return {
+    ...defaultNetworkContext(),
+    ssid: wifi.value.current_ssid,
+    network_kind: wifi.value.current_network_kind ?? 'unknown',
+  }
+})
+
+const supportedConditions = computed<SceneConditionKind[]>(() => {
+  if (!isDesktopScene.value) return capabilities.value.conditions
+  const base = new Set<SceneConditionKind>(capabilities.value.conditions)
+  const ordered: SceneConditionKind[] = [
+    'wifi_ssid',
+    'wired',
+    'ipv4_gateway',
+    'local_cidr',
+    'interface_name',
+    'dns_suffix',
+    ...(isWindows.value ? (['windows_network_category'] as SceneConditionKind[]) : []),
+    'composite',
+    'default_fallback',
+  ]
+  for (const c of base) {
+    if (!ordered.includes(c)) ordered.push(c)
+  }
+  return ordered.filter((c) => isWindows.value || c !== 'windows_network_category')
+})
+
+const singleConditionKinds = computed<SceneConditionKind[]>(() =>
+  supportedConditions.value.filter((c) => c !== 'composite' && c !== 'default_fallback'),
+)
 
 const WIFI_ACTIONS = computed<{ id: WifiSceneAction; label: string }[]>(() => [
   { id: 'direct', label: tr('切换直连') },
@@ -94,9 +136,43 @@ function conditionLabel(kind: SceneConditionKind): string {
       return tr('有线网络')
     case 'default_fallback':
       return tr('默认回退')
+    case 'ipv4_gateway':
+      return tr('IPv4 默认网关')
+    case 'local_cidr':
+      return tr('本地子网（CIDR）')
+    case 'interface_name':
+      return tr('网卡 / VPN 名称')
+    case 'dns_suffix':
+      return tr('DNS 后缀')
+    case 'windows_network_category':
+      return tr('Windows 网络类别')
+    case 'composite':
+      return tr('组合条件')
     default:
       return kind
   }
+}
+
+function winCategoryLabel(cat: string): string {
+  if (cat === 'public') return tr('公用网络')
+  if (cat === 'private') return tr('专用网络')
+  if (cat === 'domain') return tr('域网络')
+  return cat
+}
+
+function conditionValuesSummary(kind: SceneConditionKind, vals: string[], ifaceMode?: InterfaceMatchMode): string {
+  if (kind === 'wifi_ssid') return vals.length ? `Wi-Fi: ${vals.join(', ')}` : tr('未填写 Wi-Fi')
+  if (kind === 'ipv4_gateway') return vals.length ? `${tr('网关')}: ${vals.join(', ')}` : conditionLabel(kind)
+  if (kind === 'local_cidr') return vals.length ? `CIDR: ${vals.join(', ')}` : conditionLabel(kind)
+  if (kind === 'interface_name') {
+    const modeTag = ifaceMode === 'exact' ? tr('精确') : tr('包含')
+    return vals.length ? `${tr('网卡')} (${modeTag}): ${vals.join(', ')}` : conditionLabel(kind)
+  }
+  if (kind === 'dns_suffix') return vals.length ? `DNS: ${vals.join(', ')}` : conditionLabel(kind)
+  if (kind === 'windows_network_category') {
+    return vals.length ? vals.map(winCategoryLabel).join(' / ') : conditionLabel(kind)
+  }
+  return conditionLabel(kind)
 }
 
 function modeLabel(mode: Mode): string {
@@ -104,12 +180,18 @@ function modeLabel(mode: Mode): string {
 }
 
 function ruleSummary(rule: SceneRule): string {
-  const cond =
-    rule.condition === 'wifi_ssid'
-      ? rule.ssids.length
-        ? `Wi-Fi: ${rule.ssids.join(', ')}`
-        : tr('未填写 Wi-Fi')
-      : conditionLabel(rule.condition)
+  let cond: string
+  if (rule.condition === 'composite') {
+    const sub = rule.conditions ?? []
+    const joiner = rule.match_all === false ? ' OR ' : ' AND '
+    cond = sub.length
+      ? sub.map((c) => conditionValuesSummary(c.kind, c.values, c.interface_match_mode)).join(joiner)
+      : tr('组合条件')
+  } else if (rule.condition === 'wifi_ssid') {
+    cond = conditionValuesSummary('wifi_ssid', rule.ssids)
+  } else {
+    cond = conditionValuesSummary(rule.condition, rule.values ?? [], rule.interface_match_mode)
+  }
 
   const parts: string[] = []
   if (rule.actions.disconnect) {
@@ -131,11 +213,22 @@ function ruleSummary(rule: SceneRule): string {
   return `${cond} · ${parts.length ? parts.join(' + ') : tr('未配置动作')}`
 }
 
+async function refreshNetworkContext() {
+  if (!isDesktopScene.value) return
+  try {
+    const ctx = await store.fetchNetworkContext()
+    if (ctx) liveContext.value = ctx
+  } catch {
+    /* ignore */
+  }
+}
+
 async function refreshWifiScene() {
   if (wifiRefreshing.value) return
   wifiRefreshing.value = true
   try {
     await store.refreshWifiSceneStatus()
+    await refreshNetworkContext()
   } finally {
     wifiRefreshing.value = false
   }
@@ -288,6 +381,14 @@ const draftName = ref('')
 const draftCondition = ref<SceneConditionKind>('wifi_ssid')
 const draftSsids = ref<string[]>([])
 const draftSsidInput = ref('')
+const draftValues = ref<string[]>([])
+const draftValueInput = ref('')
+const draftIfaceMode = ref<InterfaceMatchMode>('contains')
+const draftMatchAll = ref(true)
+const draftSubConditions = ref<SceneMatchCondition[]>([])
+const draftSubKind = ref<SceneConditionKind>('ipv4_gateway')
+const draftSubValue = ref('')
+const draftSubIfaceMode = ref<InterfaceMatchMode>('contains')
 const draftDisconnect = ref(false)
 const draftProfileId = ref('')
 const draftMode = ref<'' | Mode>('')
@@ -297,8 +398,83 @@ const draftNewNode = ref('')
 const ruleError = ref<string | null>(null)
 
 const conditionOptions = computed(() =>
-  capabilities.value.conditions.map((cond) => ({ id: cond, label: conditionLabel(cond) })),
+  supportedConditions.value.map((cond) => ({ id: cond, label: conditionLabel(cond) })),
 )
+const conditionSelectOptions = computed(() =>
+  supportedConditions.value.map((cond) => ({ value: cond, label: conditionLabel(cond) })),
+)
+const subConditionSelectOptions = computed(() =>
+  singleConditionKinds.value.map((cond) => ({ value: cond, label: conditionLabel(cond) })),
+)
+const IFACE_MATCH_MODES = computed<{ id: InterfaceMatchMode; label: string }[]>(() => [
+  { id: 'contains', label: tr('包含匹配') },
+  { id: 'exact', label: tr('精确匹配') },
+])
+const COMPOSITE_LOGIC = computed<{ id: 'and' | 'or'; label: string }[]>(() => [
+  { id: 'and', label: tr('同时满足 (AND)') },
+  { id: 'or', label: tr('满足任一 (OR)') },
+])
+const WIN_CATEGORIES: { id: WindowsNetworkCategory; label: () => string }[] = [
+  { id: 'public', label: () => tr('公用网络') },
+  { id: 'private', label: () => tr('专用网络') },
+  { id: 'domain', label: () => tr('域网络') },
+]
+
+const conditionNeedsValues = (kind: SceneConditionKind) =>
+  kind === 'ipv4_gateway' ||
+  kind === 'local_cidr' ||
+  kind === 'interface_name' ||
+  kind === 'dns_suffix' ||
+  kind === 'windows_network_category'
+
+function valuePlaceholder(kind: SceneConditionKind): string {
+  switch (kind) {
+    case 'ipv4_gateway':
+      return '192.168.1.1'
+    case 'local_cidr':
+      return '192.168.10.0/24'
+    case 'interface_name':
+      return 'WLAN / utun / WireGuard'
+    case 'dns_suffix':
+      return 'corp.local'
+    default:
+      return ''
+  }
+}
+
+function liveSuggestionsFor(kind: SceneConditionKind): string[] {
+  const ctx = effectiveContext.value
+  switch (kind) {
+    case 'wifi_ssid':
+      return ctx.ssid ? [ctx.ssid] : []
+    case 'ipv4_gateway':
+      return ctx.ipv4_gateways
+    case 'local_cidr':
+      return ctx.local_cidrs
+    case 'interface_name':
+      return ctx.interface_names
+    case 'dns_suffix':
+      return ctx.dns_suffixes
+    case 'windows_network_category':
+      return ctx.windows_network_category ? [ctx.windows_network_category] : ctx.windows_network_categories
+    default:
+      return []
+  }
+}
+
+const liveContextSummary = computed(() => {
+  const ctx = effectiveContext.value
+  const parts: string[] = []
+  if (ctx.ipv4_gateways.length) parts.push(`${tr('网关')} ${ctx.ipv4_gateways[0]}`)
+  if (ctx.local_cidrs.length) parts.push(ctx.local_cidrs[0]!)
+  if (ctx.interface_names.length) parts.push(ctx.interface_names[0]!)
+  if (ctx.dns_suffixes.length) parts.push(`DNS ${ctx.dns_suffixes[0]}`)
+  if (isWindows.value && ctx.windows_network_category) {
+    parts.push(winCategoryLabel(ctx.windows_network_category))
+  }
+  return parts.join(' · ')
+})
+
 const profileOptions = computed(() => [
   { value: '', label: tr('保持当前配置') },
   ...store.snapshot.value.profiles.map((p) => ({ value: p.id, label: p.name })),
@@ -324,9 +500,17 @@ const nodesForDraftGroup = computed(() => {
 function openNewRule() {
   editingRuleId.value = null
   draftName.value = ''
-  draftCondition.value = capabilities.value.conditions[0] ?? 'wifi_ssid'
+  draftCondition.value = supportedConditions.value[0] ?? 'wifi_ssid'
   draftSsids.value = []
   draftSsidInput.value = ''
+  draftValues.value = []
+  draftValueInput.value = ''
+  draftIfaceMode.value = 'contains'
+  draftMatchAll.value = true
+  draftSubConditions.value = []
+  draftSubKind.value = 'ipv4_gateway'
+  draftSubValue.value = ''
+  draftSubIfaceMode.value = 'contains'
   draftDisconnect.value = false
   draftProfileId.value = ''
   draftMode.value = 'direct'
@@ -335,6 +519,7 @@ function openNewRule() {
   draftNewNode.value = ''
   ruleError.value = null
   ruleDialogOpen.value = true
+  void refreshNetworkContext()
 }
 
 function openEditRule(rule: SceneRule) {
@@ -343,6 +528,18 @@ function openEditRule(rule: SceneRule) {
   draftCondition.value = rule.condition
   draftSsids.value = [...rule.ssids]
   draftSsidInput.value = ''
+  draftValues.value = [...(rule.values ?? [])]
+  draftValueInput.value = ''
+  draftIfaceMode.value = rule.interface_match_mode ?? 'contains'
+  draftMatchAll.value = rule.match_all !== false
+  draftSubConditions.value = (rule.conditions ?? []).map((c) => ({
+    kind: c.kind,
+    values: [...c.values],
+    ...(c.interface_match_mode ? { interface_match_mode: c.interface_match_mode } : {}),
+  }))
+  draftSubKind.value = 'ipv4_gateway'
+  draftSubValue.value = ''
+  draftSubIfaceMode.value = 'contains'
   draftDisconnect.value = Boolean(rule.actions.disconnect)
   draftProfileId.value = rule.actions.profile_id ?? ''
   draftMode.value = rule.actions.mode ?? ''
@@ -351,6 +548,15 @@ function openEditRule(rule: SceneRule) {
   draftNewNode.value = ''
   ruleError.value = null
   ruleDialogOpen.value = true
+  void refreshNetworkContext()
+}
+
+function onChangeDraftCondition(next: SceneConditionKind) {
+  if (next === draftCondition.value) return
+  draftCondition.value = next
+  draftValues.value = []
+  draftValueInput.value = ''
+  ruleError.value = null
 }
 
 function addDraftSsid(raw?: string) {
@@ -359,6 +565,62 @@ function addDraftSsid(raw?: string) {
   if (!draftSsids.value.includes(val)) draftSsids.value = [...draftSsids.value, val]
   if (raw === undefined) draftSsidInput.value = ''
   ruleError.value = null
+}
+
+function addDraftValue(raw?: string) {
+  const val = (raw ?? draftValueInput.value).trim()
+  if (!val) return
+  if (!draftValues.value.includes(val)) draftValues.value = [...draftValues.value, val]
+  if (raw === undefined) draftValueInput.value = ''
+  ruleError.value = null
+}
+
+function toggleWinCategory(cat: WindowsNetworkCategory) {
+  if (draftValues.value.includes(cat)) {
+    draftValues.value = draftValues.value.filter((v) => v !== cat)
+  } else {
+    draftValues.value = [...draftValues.value, cat]
+  }
+  ruleError.value = null
+}
+
+function addDraftSubCondition() {
+  const kind = draftSubKind.value
+  const needsVal = kind === 'wifi_ssid' || conditionNeedsValues(kind)
+  const vals = draftSubValue.value
+    .split(/[,，;；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (needsVal && !vals.length) {
+    ruleError.value = tr('请先填写子条件匹配值')
+    return
+  }
+  draftSubConditions.value = [
+    ...draftSubConditions.value,
+    {
+      kind,
+      values: needsVal ? vals : [],
+      ...(kind === 'interface_name' ? { interface_match_mode: draftSubIfaceMode.value } : {}),
+    },
+  ]
+  draftSubValue.value = ''
+  ruleError.value = null
+}
+
+function fillLiveContextIntoDraft() {
+  const kind = draftCondition.value
+  if (kind === 'wifi_ssid') {
+    for (const s of liveSuggestionsFor('wifi_ssid')) addDraftSsid(s)
+    return
+  }
+  if (conditionNeedsValues(kind)) {
+    for (const v of liveSuggestionsFor(kind)) addDraftValue(v)
+    return
+  }
+  if (kind === 'composite') {
+    const suggestions = liveSuggestionsFor(draftSubKind.value)
+    if (suggestions.length) draftSubValue.value = suggestions.join(', ')
+  }
 }
 
 function addDraftNodeSelection() {
@@ -374,9 +636,18 @@ function addDraftNodeSelection() {
 }
 
 async function saveRuleDialog() {
-  if (draftSsidInput.value.trim()) addDraftSsid()
+  if (draftCondition.value === 'wifi_ssid' && draftSsidInput.value.trim()) addDraftSsid()
+  if (conditionNeedsValues(draftCondition.value) && draftValueInput.value.trim()) addDraftValue()
   if (draftCondition.value === 'wifi_ssid' && draftSsids.value.length === 0) {
     ruleError.value = tr('请至少添加一个 Wi-Fi 名称（SSID）')
+    return
+  }
+  if (conditionNeedsValues(draftCondition.value) && draftValues.value.length === 0) {
+    ruleError.value = tr('请至少添加一个匹配值')
+    return
+  }
+  if (draftCondition.value === 'composite' && draftSubConditions.value.length === 0) {
+    ruleError.value = tr('组合条件请至少添加一条子条件')
     return
   }
   const hasAction =
@@ -395,6 +666,11 @@ async function saveRuleDialog() {
     enabled: true,
     condition: draftCondition.value,
     ssids: draftCondition.value === 'wifi_ssid' ? [...draftSsids.value] : [],
+    ...(conditionNeedsValues(draftCondition.value) ? { values: [...draftValues.value] } : {}),
+    ...(draftCondition.value === 'interface_name' ? { interface_match_mode: draftIfaceMode.value } : {}),
+    ...(draftCondition.value === 'composite'
+      ? { conditions: draftSubConditions.value.map((c) => ({ ...c, values: [...c.values] })), match_all: draftMatchAll.value }
+      : {}),
     actions: draftDisconnect.value
       ? { disconnect: true }
       : {
@@ -533,6 +809,10 @@ onMounted(() => {
             </button>
           </div>
         </div>
+
+        <p v-if="isDesktopScene && liveContextSummary" class="muted small mono" data-testid="wifi-live-context">
+          {{ tr('实时网络上下文：{0}', { 0: liveContextSummary }) }}
+        </p>
 
         <p v-if="wifi.overridden" class="wifi-scene-note muted small" role="status" data-testid="wifi-scene-overridden">
           {{ tr('已手动切换，离开当前场景前不再自动调整') }}
@@ -699,13 +979,37 @@ onMounted(() => {
 
         <div class="field">
           <span>{{ tr('触发条件') }}</span>
+          <SelectField
+            v-if="conditionOptions.length > 4"
+            :model-value="draftCondition"
+            :options="conditionSelectOptions"
+            :sheet="compact"
+            :label="tr('触发条件')"
+            data-testid="scene-rule-condition"
+            @update:model-value="(v) => onChangeDraftCondition(String(v) as SceneConditionKind)"
+          />
           <Segmented
-            v-model="draftCondition"
+            v-else
+            :model-value="draftCondition"
             :options="conditionOptions"
             size="sm"
             :label="tr('触发条件')"
             data-testid="scene-rule-condition"
+            @update:model-value="onChangeDraftCondition"
           />
+        </div>
+
+        <div v-if="isDesktopScene && liveContextSummary" class="scene-live-ctx small" data-testid="scene-rule-live-context">
+          <span class="muted mono grow">{{ liveContextSummary }}</span>
+          <button
+            v-if="liveSuggestionsFor(draftCondition === 'composite' ? draftSubKind : draftCondition).length"
+            type="button"
+            class="btn ghost sm"
+            data-testid="scene-rule-fill-live"
+            @click="fillLiveContextIntoDraft"
+          >
+            {{ tr('填入当前网络') }}
+          </button>
         </div>
 
         <div v-if="draftCondition === 'wifi_ssid'" class="field">
@@ -737,6 +1041,109 @@ onMounted(() => {
             <span v-for="ssid in draftSsids" :key="ssid" class="trusted-ssid">
               <span class="mono">{{ ssid }}</span>
               <button type="button" class="icon-btn xs" :aria-label="tr('移除 {0}', { 0: ssid })" @click="draftSsids = draftSsids.filter((s) => s !== ssid)">
+                <Icon name="x" :size="12" />
+              </button>
+            </span>
+          </div>
+        </div>
+
+        <div v-else-if="draftCondition === 'windows_network_category'" class="field" data-testid="scene-rule-win-cat">
+          <span>{{ tr('Windows 网络类别') }}</span>
+          <div class="wifi-ssid-chips">
+            <button
+              v-for="cat in WIN_CATEGORIES"
+              :key="cat.id"
+              type="button"
+              class="chip-btn"
+              :class="{ active: draftValues.includes(cat.id) }"
+              :aria-pressed="draftValues.includes(cat.id)"
+              :data-testid="`scene-rule-win-cat-${cat.id}`"
+              @click="toggleWinCategory(cat.id)"
+            >
+              {{ cat.label() }}
+            </button>
+          </div>
+        </div>
+
+        <div v-else-if="conditionNeedsValues(draftCondition)" class="field" data-testid="scene-rule-values">
+          <span>{{ conditionLabel(draftCondition) }}</span>
+          <Segmented
+            v-if="draftCondition === 'interface_name'"
+            v-model="draftIfaceMode"
+            :options="IFACE_MATCH_MODES"
+            size="sm"
+            :label="tr('网卡匹配方式')"
+            data-testid="scene-rule-iface-mode"
+          />
+          <div class="wifi-ssid-form">
+            <input
+              v-model="draftValueInput"
+              class="input sm mono grow"
+              spellcheck="false"
+              :placeholder="valuePlaceholder(draftCondition)"
+              data-testid="scene-rule-value-input"
+              @keydown.enter.prevent="addDraftValue()"
+            />
+            <button
+              type="button"
+              class="btn sm"
+              :disabled="!draftValueInput.trim()"
+              data-testid="scene-rule-value-add"
+              @click="addDraftValue()"
+            >{{ tr('添加') }}</button>
+          </div>
+          <div v-if="draftValues.length" class="wifi-ssid-chips">
+            <span v-for="val in draftValues" :key="val" class="trusted-ssid">
+              <span class="mono">{{ val }}</span>
+              <button type="button" class="icon-btn xs" :aria-label="tr('移除 {0}', { 0: val })" @click="draftValues = draftValues.filter((v) => v !== val)">
+                <Icon name="x" :size="12" />
+              </button>
+            </span>
+          </div>
+        </div>
+
+        <div v-else-if="draftCondition === 'composite'" class="field" data-testid="scene-rule-composite">
+          <div class="scene-rules-head">
+            <span>{{ tr('组合子条件') }}</span>
+            <Segmented
+              :model-value="draftMatchAll ? 'and' : 'or'"
+              :options="COMPOSITE_LOGIC"
+              size="sm"
+              :label="tr('组合逻辑')"
+              data-testid="scene-rule-composite-logic"
+              @update:model-value="(v) => { draftMatchAll = v === 'and' }"
+            />
+          </div>
+          <div class="wifi-ssid-form">
+            <SelectField
+              :model-value="draftSubKind"
+              :options="subConditionSelectOptions"
+              :sheet="compact"
+              size="sm"
+              :label="tr('子条件类型')"
+              data-testid="scene-rule-sub-kind"
+              @update:model-value="(v) => { draftSubKind = String(v) as SceneConditionKind }"
+            />
+            <input
+              v-if="draftSubKind === 'wifi_ssid' || conditionNeedsValues(draftSubKind)"
+              v-model="draftSubValue"
+              class="input sm mono grow"
+              spellcheck="false"
+              :placeholder="draftSubKind === 'windows_network_category' ? 'public, private, domain' : valuePlaceholder(draftSubKind) || tr('逗号分隔多个值')"
+              data-testid="scene-rule-sub-value"
+              @keydown.enter.prevent="addDraftSubCondition"
+            />
+            <button
+              type="button"
+              class="btn sm"
+              data-testid="scene-rule-sub-add"
+              @click="addDraftSubCondition"
+            >{{ tr('添加') }}</button>
+          </div>
+          <div v-if="draftSubConditions.length" class="wifi-ssid-chips">
+            <span v-for="(sub, idx) in draftSubConditions" :key="`${sub.kind}-${idx}`" class="trusted-ssid">
+              <span class="small">{{ conditionValuesSummary(sub.kind, sub.values, sub.interface_match_mode) }}</span>
+              <button type="button" class="icon-btn xs" :aria-label="tr('删除')" @click="draftSubConditions.splice(idx, 1)">
                 <Icon name="x" :size="12" />
               </button>
             </span>
@@ -938,6 +1345,15 @@ onMounted(() => {
   align-items: center;
   gap: 12px;
   padding: 4px 0;
+}
+.scene-live-ctx {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: var(--radius-control);
+  background: var(--sunken);
 }
 .wifi-ssid-form {
   display: flex;

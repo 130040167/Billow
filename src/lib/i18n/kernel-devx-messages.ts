@@ -328,4 +328,328 @@ export default {
   '如需紧急恢复联网，可在「设置 › TUN 与接管」点击「紧急解除网络锁」，或在管理员终端执行 billow-service unlock-all。':
     'For emergency recovery, use "Emergency unlock" in Settings › TUN & Takeover or run "billow-service unlock-all" in an elevated terminal.',
   '确认开启': 'Confirm enable',
+
+  // T9 Settings Panes: Custom Inbounds, WSL 2, LAN Guard, Multi-Condition Scenes, WFP Kill Switch, DNS Leak Protection, CLI Shims, MCP Server & Restore Journal
+  '{0} 个工具': '{0} tools',
+  '{0} 条 WFP 规则': '{0} WFP filters',
+  '{0} 条带共享运行时过滤的应用规则已自动跳过映像级持久锁':
+    '{0} app rules with shared-runtime filters were automatically skipped from image-level persistent locks',
+  '{0} 项匹配条件': '{0} matching criteria',
+  '按 Wi-Fi、网关、CIDR、网卡、DNS 后缀或网络类别按顺序自动切换配置、模式、节点或断开':
+    'Switch profiles, mode, nodes, or disconnect by Wi-Fi, gateway, CIDR, interface, DNS suffix, or network category',
+  '按探测到的 WSL 子网自动管理入站放行规则':
+    'Automatically manage inbound allow rules for the detected WSL subnet',
+  '绑定出站目标（可选）': 'Bound outbound target (optional)',
+  '包含': 'Contains',
+  '包含匹配': 'Contains',
+  '保护快照：{0}': 'Protection snapshot: {0}',
+  '本地 Streamable HTTP 端点': 'Local Streamable HTTP endpoint',
+  '本地子网 CIDR（每行一个）': 'Local subnet CIDRs (one per line)',
+  '本地子网（CIDR）': 'Local subnet (CIDR)',
+  '编辑 CLI 托管命令': 'Edit managed CLI shim',
+  '编辑自定义本地入口': 'Edit custom local inbound',
+  '查看所有写操作与高危确认调用记录（脱敏参数与耗时）':
+    'Inspect all write operations and high-risk confirmations (redacted args & duration)',
+  '常用 AI / 开发 CLI 快速添加': 'Quick-add popular AI & developer CLIs',
+  '持久化网络锁': 'Persistent network lock',
+  '出口风控守护': 'Exit Risk Guard',
+  '窗口与托盘': 'Window & tray',
+  '此操作将立即清除所有 Billow 持久化 WFP 阻断规则，并持久化变更以下配置：':
+    'This immediately removes all persistent Billow WFP block filters and persists the following resets:',
+  '代理中': 'Proxied',
+  '待确认': 'Unconfirmed',
+  '当前网络受信任，维持已保存的局域网监听配置':
+    'Current network is trusted; keeping saved LAN listening configuration',
+  '当前网络已临时收窄至 127.0.0.1，恢复信任网络后自动放开':
+    'Temporarily narrowed to 127.0.0.1; automatically restored on a trusted network',
+  '当前未检测到已安装的 WSL 2 环境': 'No installed WSL 2 environment detected',
+  '导出不含节点密码、私钥、订阅凭据与 MCP 令牌的明文配置':
+    'Export plaintext configuration with passwords, private keys, subscription credentials, and MCP tokens stripped',
+  '逗号分隔多个值': 'Comma-separated values',
+  '独立于场景规则；在公用或未受信任网络下自动将局域网端口收窄至 127.0.0.1，不改写原开关':
+    'Independent from scene rules; narrows LAN ports to 127.0.0.1 on public/untrusted networks without altering saved switches',
+  '端口 {0} 已被入口「{1}」占用': 'Port {0} is already used by inbound "{1}"',
+  '端口 {0} 与 WSL 2 代理端口冲突，请换用其他端口':
+    'Port {0} conflicts with the WSL 2 proxy port; choose another port',
+  '端口 {0} 与现有自定义本地入口冲突':
+    'Port {0} conflicts with an existing custom local inbound',
+  '端口 {0} 与主混合端口冲突，请换用其他端口':
+    'Port {0} conflicts with the main mixed port; choose another port',
+  '端口与协议校验失败时将保持现有入口不断流':
+    'Existing inbounds stay uninterrupted if port or protocol validation fails',
+  '多本地代理入口': 'Multiple local proxy inbounds',
+  '防护策略': 'Protection policy',
+  '防泄漏离线时放行内网白名单直连': 'Allow LAN whitelist direct while offline',
+  '放行局域网直连': 'Bypass LAN to Direct',
+  '分应用路由': 'App routing',
+  '复制代理地址': 'Copy proxy address',
+  '复制客户端配置': 'Copy client config',
+  '复制令牌': 'Copy token',
+  '复制配置': 'Copy config',
+  '高危工具调用（切配置 / TUN / Kill Switch / 入口等）将弹出二次确认，60 秒超时自动拒绝':
+    'High-risk calls (profiles / TUN / Kill Switch / inbounds) prompt for interactive confirmation and auto-deny after 60s',
+  '公用或未受信任网络下自动临时收窄局域网端口至 127.0.0.1，不改写原配置':
+    'Automatically narrow LAN ports to 127.0.0.1 on public or untrusted networks without changing saved settings',
+  '公用网络': 'Public network',
+  '供 Claude Code / Cursor / Codex 直接拉起，经当前用户本机受鉴权 IPC 通信，不开放网络端口':
+    'Spawned directly by Claude Code / Cursor / Codex over local user-authenticated IPC with no listening network port',
+  '供本地 AI 客户端直接拉起，经当前用户本机受鉴权 IPC 通信，不开放网络端口':
+    'Spawned by local AI clients over user-authenticated local IPC with no open network port',
+  '固定出站目标': 'Fixed outbound target',
+  '关闭全局与按应用持久化 Kill Switch': 'Disable global and per-app persistent Kill Switch',
+  '管理最多 16 个独立 Mixed / SOCKS5 / HTTP 本地入口并绑定出站目标':
+    'Manage up to 16 independent Mixed / SOCKS5 / HTTP local inbounds with dedicated outbound targets',
+  '含专用/域网络': 'Includes Private/Domain',
+  '基于微软原生用户态 WFP，服务停止、崩溃或系统重启后仍持续阻断直连泄漏':
+    'Uses native Windows user-mode WFP to block direct leaks across service stop, crash, or reboot',
+  '基于微软原生用户态 WFP（零新增驱动），服务停止、崩溃或系统重启后仍持续阻断直连泄漏':
+    'Uses native Windows user-mode WFP (zero extra drivers) to block direct leaks across service stop, crash, or reboot',
+  '记录所有写操作与高危调用，敏感凭据已自动脱敏':
+    'Records all write operations and high-risk calls with sensitive credentials automatically redacted',
+  '监听端口': 'Listen port',
+  '监听端口必须是 1–65535 之间的整数': 'Listen port must be an integer between 1 and 65535',
+  '监听中': 'Listening',
+  '检测到 Windows 防火墙入站规则漂移（缺失 {0} / 过期 {1}）':
+    'Windows Firewall inbound rule drift detected ({0} missing / {1} stale)',
+  '检测到公用网络或启动尚未确认信任态时自动收窄':
+    'Automatically narrow on public networks or before startup trust is confirmed',
+  '阶段 1/3 · 已创建保护快照': 'Phase 1/3 · Protection snapshot created',
+  '阶段 2/3 · 暂存写入中': 'Phase 2/3 · Staged write in progress',
+  '阶段 3/3 · 已校验提交': 'Phase 3/3 · Verified & committed',
+  '节点：{0}': 'Node: {0}',
+  '仅 Billow Rust 版原生支持 TUN 数据面 853 拦截':
+    'TUN data-plane port 853 interception is native to Billow Rust only',
+  '仅 Billow Rust 版原生支持 Windows NRPT 同步与系统 DNS 缓存联动':
+    'Windows NRPT sync and DNS resolver cache flushing are native to Billow Rust only',
+  '仅 Billow Rust 版原生支持数据面与 AAAA 联动 IPv6 阻断':
+    'Data-plane and AAAA-coupled IPv6 blocking is native to Billow Rust only',
+  '仅 Billow Rust 版原生支持严格 DNS Fail-Closed':
+    'Strict DNS Fail-Closed is native to Billow Rust only',
+  '仅 Billow Rust 版原生支持自动识别 VPN 虚拟网卡；Mihomo 版请使用下方排除网段':
+    'Automatic VPN adapter exclusion is native to Billow Rust; use custom exclude CIDRs below on Mihomo',
+  '仅公用网络防护': 'Public networks only',
+  '仅回环端口': 'Loopback port only',
+  '仅信任网络允许': 'Trusted networks only',
+  '仅在命中下方信任网络条件时开放局域网共享':
+    'Allow LAN sharing only when matching the trusted network criteria below',
+  '紧急解除网络锁': 'Emergency unlock',
+  '精确': 'Exact',
+  '精确匹配': 'Exact match',
+  '精细分应用路由与副通道': 'Per-app routing & split-lanes',
+  '局域网暴露防护': 'LAN exposure guard',
+  '局域网暴露防护生效中：开放局域网的自定义入口已临时收窄至 127.0.0.1，原配置未改动':
+    'LAN exposure guard active: LAN-exposed custom inbounds are temporarily narrowed to 127.0.0.1 without changing saved settings',
+  '局域网防护': 'LAN guard',
+  '局域网与私有地址直连绕过': 'Bypass LAN & private addresses to Direct',
+  '开发者与自动化': 'Developer & Automation',
+  '开启持久化 WFP 网络锁？': 'Enable persistent WFP network lock?',
+  '开启后将通过微软原生用户态 WFP 安装持久化阻断过滤器（无需新增内核驱动）。':
+    'This installs persistent block filters via native Windows user-mode WFP (no extra kernel driver required).',
+  '可选认证（留空免认证）': 'Optional authentication (leave blank to disable)',
+  '可一键填入当前实时网络上下文': 'Fill from the live network context in one click',
+  '拦截 853 端口加密 DNS 旁路': 'Intercept port 853 encrypted DNS bypass',
+  '拦截 UDP/TCP 853（DoT/DoQ）加密旁路并刷新系统 DNS 缓存':
+    'Intercept UDP/TCP port 853 (DoT/DoQ) bypasses and flush system DNS cache',
+  '立即解除网络锁': 'Unlock network now',
+  '例如：AI 开发专用': 'e.g. AI Dev Dedicated',
+  '留空跟随默认分流': 'Leave blank to follow default rules',
+  '满足任一条件即视为受信任网络，可恢复已保存的局域网共享监听':
+    'Matching any criterion marks the network as trusted and restores saved LAN listeners',
+  '每行一个 CIDR 网段，配合自动排除活跃 VPN 虚拟网卡减少路由冲突':
+    'One CIDR per line; works with automatic VPN adapter exclusion to prevent route conflicts',
+  '命令「{0}」已在托管列表中': 'Command "{0}" is already managed',
+  '命令名称': 'Command name',
+  '命令名称不能包含空格或路径分隔符': 'Command name cannot contain spaces or path separators',
+  '模式：{0}': 'Mode: {0}',
+  '默认档位：仅允许查询状态、连接、规则、日志与只读诊断，禁止任何写入操作':
+    'Default tier: read-only queries and diagnostics only; all write actions are denied',
+  '默认工作目录（可选）': 'Default working directory (optional)',
+  '默认关闭；仅按权重放行全局内网白名单交集，53/853/IPv6 阻断仍优先':
+    'Off by default; allows only the global LAN whitelist intersection while keeping 53/853/IPv6 blocks higher priority',
+  '默认关闭；仅按权重放行全局内网白名单交集，Block 规则与 53/853/IPv6 阻断绝对优先':
+    'Off by default; allows only the global LAN whitelist intersection while Block rules and 53/853/IPv6 blocks remain strictly higher priority',
+  '默认关闭；强制仅监听 127.0.0.1 并要求 Bearer Token 鉴权':
+    'Off by default; bound strictly to 127.0.0.1 with mandatory Bearer Token auth',
+  '默认关闭；强制仅监听 127.0.0.1 并要求 Bearer Token 鉴权（严禁暴露明文密钥与静默解锁）':
+    'Off by default; bound strictly to 127.0.0.1 with Bearer Token auth (never exposes plaintext secrets or silent unlock-all)',
+  '默认关闭；巡检出口国家、ChatGPT/Claude/Gemini 可用性与风险漂移，支持告警、熔断、切备与桌面通知':
+    'Off by default; monitors exit country, ChatGPT/Claude/Gemini availability, and drift with alerting, circuit break, failover, and desktop notifications',
+  '目标：{0}': 'Target: {0}',
+  '内核通用设置': 'General kernel settings',
+  '内网直连白名单': 'LAN direct whitelist',
+  '配置局域网信任网络': 'Configure trusted LAN networks',
+  '启用代理': 'Enable proxy',
+  '启用代理托管（取消则以直通模式运行）': 'Enable proxy shim (uncheck to run in passthrough mode)',
+  '启用用户 PATH 托管目录': 'Enable user PATH shim directory',
+  '前置参数（空格分隔，可选）': 'Prepend arguments (space-separated, optional)',
+  '切换直通': 'Switch to passthrough',
+  '清除全部 Billow 持久化 WFP 规则并重置持久网络锁与 Block 规则（亦可管理员执行 billow-service unlock-all）':
+    'Clear all persistent Billow WFP filters and reset persistent locks & Block rules (also available via elevated billow-service unlock-all)',
+  '清除全部持久化 WFP 规则并重置网络锁与 Block 规则（billow-service unlock-all）':
+    'Clear all persistent WFP filters and reset locks & Block rules (billow-service unlock-all)',
+  '请输入本地入口名称': 'Enter a name for the local inbound',
+  '请输入命令名称，例如 claude': 'Enter a command name, e.g. claude',
+  '请先开启「Windows 持久化 WFP 网络锁」': 'Enable "Windows Persistent WFP Network Lock" first',
+  '请先填写子条件匹配值': 'Enter values for the sub-condition first',
+  '请选择或填写固定出站目标': 'Select or enter a fixed outbound target',
+  '请至少添加一个匹配值': 'Add at least one matching value',
+  '确认紧急解除网络锁？': 'Confirm emergency network unlock?',
+  '如需紧急恢复联网，请点击「紧急解除网络锁」或在管理员终端执行 billow-service unlock-all。':
+    'For emergency connectivity recovery, click "Emergency unlock" or run "billow-service unlock-all" in an elevated terminal.',
+  '入口名称': 'Inbound name',
+  '入口名称「{0}」已存在': 'Inbound name "{0}" already exists',
+  '三层 IPv6 防泄漏阻断': 'Three-layer IPv6 leak block',
+  '三层权限档位、脱敏响应与高危确认门禁，支持 stdio 与本地 HTTP 传输':
+    'Three-tier permissions, redacted responses, and high-risk confirmation gate over stdio and local HTTP',
+  '上游 DNS 解析异常时严格阻断，不回退直连':
+    'Strictly block when upstream DNS fails instead of falling back to Direct',
+  '上游 DNS 异常或不可达时严格阻断请求，绝不回退直连解析':
+    'Strictly block requests when upstream DNS fails or is unreachable; never fall back to Direct',
+  '实时网络上下文：{0}': 'Live network context: {0}',
+  '首页与收藏': 'Home & favorites',
+  '受控写操作': 'Controlled write',
+  '受信任 Wi-Fi（SSID，每行一个）': 'Trusted Wi-Fi SSIDs (one per line)',
+  '受信任网络': 'Trusted network',
+  '数据面阻断 + AAAA 抑制（Windows 含 WFP 三层联动），优先于 IPv6 白名单':
+    'Data-plane block + AAAA suppression (plus WFP on Windows); takes precedence over IPv6 whitelists',
+  '宿主机与局域网直连绕过': 'Bypass host & LAN to Direct',
+  '添加 CLI 托管命令': 'Add managed CLI shim',
+  '添加命令': 'Add command',
+  '添加入口': 'Add inbound',
+  '填入当前网络': 'Fill current network',
+  '停用网络场景自动化（保留局域网暴露防护）':
+    'Disable network scene automation (LAN exposure guard is preserved)',
+  '停用已启用的 Block 应用规则并将默认阻止策略重置为直连':
+    'Disable active Block app rules and reset Default Block policy to Direct',
+  '同步 Windows NRPT 分流 DNS': 'Sync Windows NRPT split DNS',
+  '同步防火墙': 'Sync firewall',
+  '同步系统 NRPT 规则，优先级：自定义 > NRPT > 内置':
+    'Sync system NRPT rules with priority: Custom > NRPT > Built-in',
+  '统计与隐私偏好': 'Stats & privacy preferences',
+  '透明 DNS 与防泄漏增强': 'Transparent DNS & leak protection',
+  '脱敏明文导出': 'Sanitized plaintext export',
+  '脱敏明文导出仅在桌面端或支持文件保存的环境可用':
+    'Sanitized plaintext export is available only on desktop or environments supporting file save',
+  '外观与语言': 'Appearance & language',
+  '完整运维控制': 'Full ops',
+  '网关': 'Gateway',
+  '网卡': 'Interface',
+  '网卡 / VPN 名称': 'Interface / VPN name',
+  '网卡 / VPN 名称（每行一个）': 'Interface / VPN names (one per line)',
+  '网卡匹配方式': 'Interface match mode',
+  '网络场景': 'Network scenes',
+  '为 claude、codex、git、curl 等常用 CLI 创建透明代理托管入口':
+    'Create transparent proxied shims for common CLIs such as claude, codex, git, and curl',
+  '未检测到': 'Not detected',
+  '未配置信任条件': 'No trusted criteria configured',
+  '无头服务端环境默认拒绝高危写操作，以防止无人值守风险':
+    'Headless server environments deny high-risk write actions by default',
+  '显示新令牌': 'Show new token',
+  '新增自定义本地入口': 'Add custom local inbound',
+  '信任网络条件': 'Trusted network criteria',
+  '需认证': 'Auth required',
+  '严格 DNS Fail-Closed': 'Strict DNS Fail-Closed',
+  '严格防泄漏模式 (--strict，禁用 DIRECT 回退并阻断 IPv6)':
+    'Strict leak-proof mode (--strict: disables DIRECT fallback and blocks IPv6)',
+  '一旦后台服务停止、崩溃、引擎离线或系统重启，受控网络将保持阻断以杜绝真实 IP 泄漏。':
+    'If the background service stops, crashes, goes offline, or reboots, protected traffic stays blocked to prevent real IP leaks.',
+  '一键复制命令': 'Copy export command',
+  '已导出脱敏明文备份（已剥离密码、私钥与令牌）':
+    'Sanitized plaintext backup exported (passwords, keys, and tokens stripped)',
+  '已复制 MCP Bearer Token': 'MCP Bearer Token copied',
+  '已复制 MCP HTTP 客户端配置（含新令牌）': 'MCP HTTP client config copied (with new token)',
+  '已复制 MCP HTTP 客户端配置（令牌已脱敏，如需明文请先重置令牌）':
+    'MCP HTTP client config copied (token redacted; reset token to copy plaintext)',
+  '已复制 MCP stdio 客户端配置': 'MCP stdio client config copied',
+  '已复制 WSL 环境变量命令': 'WSL environment export command copied',
+  '已复制本地入口代理地址': 'Local inbound proxy URL copied',
+  '已复制终端命令': 'Terminal command copied',
+  '已启用 {0} / {1} 个（上限 16 个），可绑定不同策略组或节点并独立鉴权':
+    '{0} / {1} enabled (max 16) with independent outbound binding and authentication',
+  '已清除 {0} 条持久化 WFP 规则，关闭 {1} 条按应用锁与 {2} 条 Block 规则，局域网暴露防护已保留。':
+    'Removed {0} persistent WFP filters, disabled {1} per-app locks and {2} Block rules; LAN exposure guard preserved.',
+  '已收窄': 'Narrowed',
+  '已收窄至本机': 'Narrowed to localhost',
+  '已托管 {0} 个命令（{1} 个代理中），开启 PATH 后新开终端自动生效':
+    '{0} commands managed ({1} proxied); enable PATH to apply in new terminals',
+  '已自动回滚至保护快照': 'Automatically rolled back to protection snapshot',
+  '隐藏令牌': 'Hide token',
+  '域网络': 'Domain network',
+  '允许 UDP 转发': 'Allow UDP relay',
+  '允许 UDP/443 QUIC 走代理': 'Allow UDP/443 QUIC over proxy',
+  '允许局域网访问（Windows 自动同步防火墙）': 'Allow LAN access (auto-syncs Windows Firewall)',
+  '允许切节点、测速、编辑规则/托管与暂停守卫；高危系统接管操作仍受拒绝':
+    'Allows node switch, speed tests, editing rules/shims, and pausing guards; high-risk takeover ops remain denied',
+  '在 TUN 数据面拦截 UDP/TCP 853（DoT / DoQ）旁路查询并刷新系统 DNS 缓存；53/853 永不直连':
+    'Intercept UDP/TCP 853 (DoT/DoQ) bypasses in TUN data plane and flush system DNS cache; ports 53/853 never bypass Direct',
+  '在「规则 › 应用」管理逐应用规则、MSIX、共享运行时过滤与大流量副通道':
+    'Manage per-app rules, MSIX, shared-runtime filters, and split-lanes in Rules › Apps',
+  '在用户 PATH 目录生成透明入口，可通过 billow shim sync 同步二进制':
+    'Generates transparent shims in user PATH; synchronize binaries via billow shim sync',
+  '暂无 MCP 审计记录': 'No MCP audit entries yet',
+  '这些企业 VPN 或虚拟网卡网段将绕过 Billow TUN 直通原网卡':
+    'These corporate VPN or virtual adapter subnets bypass Billow TUN via their native interface',
+  '支持最多 16 个独立 Mixed / SOCKS5 / HTTP 本地入口，互不干扰':
+    'Up to 16 independent Mixed / SOCKS5 / HTTP local proxy listeners',
+  '直通模式': 'Passthrough',
+  '只读观测': 'Read-only',
+  '指定目标二进制路径（可选）': 'Target binary path override (optional)',
+  '重新探测 WSL 2': 'Re-detect WSL 2',
+  '重新同步': 'Resync',
+  '重置令牌': 'Reset token',
+  '专用网络': 'Private network',
+  '自定义本地入口': 'Custom local inbounds',
+  '自定义不走 TUN 的企业 VPN 或私有网段': 'Custom corporate VPN or private subnets excluded from TUN',
+  '自动排除活跃 VPN 虚拟网卡': 'Auto-exclude active VPN adapters',
+  '自动识别并绕过 Tailscale / WireGuard / 企业 VPN 虚拟网卡路由，降低并存冲突':
+    'Auto-detect and bypass active Tailscale / WireGuard / corporate VPN adapter routes to avoid conflicts',
+  '自动识别并绕过活跃 VPN 虚拟网卡路由，降低共存冲突':
+    'Auto-detect and bypass active VPN virtual adapter routes to reduce conflicts',
+  '自动探测 WSL 2 网络模式与宿主机虚拟网卡，流量独立标注为「WSL 代理」':
+    'Auto-detect WSL 2 network mode and host virtual adapter; traffic is labeled "WSL Proxy"',
+  '自动探测 WSL 2 NAT/Mirrored 模式与虚拟网卡，一键复制 Shell 代理变量':
+    'Auto-detect WSL 2 NAT/Mirrored mode & virtual adapter with one-click Shell proxy export',
+  '自动同步系统 NRPT 规则（如 Tailscale MagicDNS / 企业 VPN），优先级：自定义 > NRPT > 内置':
+    'Auto-sync system NRPT split-DNS rules (Tailscale MagicDNS / corporate VPN); priority: Custom > NRPT > Built-in',
+  '自动信任 Windows 专用网络与域网络': 'Automatically trust Windows Private & Domain networks',
+  '子进程自动继承会话代理': 'Inherit proxy session in child processes',
+  '子条件类型': 'Sub-condition type',
+  '组合逻辑': 'Combination logic',
+  '组合条件': 'Composite condition',
+  '组合条件请至少添加一条子条件': 'Add at least one sub-condition for a composite rule',
+  '组合子条件': 'Composite sub-conditions',
+  '最多支持 16 个自定义本地入口': 'At most 16 custom local inbounds are supported',
+  'CLI 命令托管（Shim）': 'CLI Command Shims',
+  'CLI 命令托管与 MCP 运维服务': 'CLI command shims & MCP ops server',
+  'CLI 托管': 'CLI shims',
+  'CLI stdio 传输（billow mcp）': 'CLI stdio transport (billow mcp)',
+  'DNS 后缀': 'DNS suffix',
+  'DNS 后缀（每行一个）': 'DNS suffixes (one per line)',
+  'IPv4 默认网关': 'IPv4 default gateway',
+  'IPv4 默认网关（每行一个）': 'IPv4 default gateways (one per line)',
+  'IPv6 防泄漏阻断': 'IPv6 leak block',
+  'MCP 偏好': 'MCP preferences',
+  'MCP 权限档位': 'MCP permission tier',
+  'MCP 审计日志': 'MCP audit log',
+  'MCP 运维服务': 'MCP Ops Server',
+  'MCP 运维服务（仅回环 HTTP 与权限控制）': 'MCP Ops Server (loopback HTTP & permission control)',
+  'MCP HTTP 端口': 'MCP HTTP port',
+  'MCP HTTP 端口必须是 1024–65535 之间的整数': 'MCP HTTP port must be an integer between 1024 and 65535',
+  'PATH 未启用': 'PATH disabled',
+  'PATH 已启用': 'PATH enabled',
+  'Rust 专属': 'Rust only',
+  'TUN 数据面阻断 + DNS AAAA 抑制 + 原生 WFP 规则三层联动，优先于任何 IPv6 直连白名单':
+    'Three-layer block (TUN data plane + DNS AAAA suppression + native WFP); takes precedence over IPv6 whitelists',
+  'TUN 数据面阻断 + DNS AAAA 抑制双层联动，优先于任何 IPv6 直连白名单':
+    'Two-layer block (TUN data plane + DNS AAAA suppression); takes precedence over IPv6 whitelists',
+  'VPN / 私网排除网段': 'VPN / private exclude CIDRs',
+  'VPN 共存路由排除': 'VPN coexistence route exclusions',
+  'Windows 持久化 WFP 网络锁': 'Windows Persistent WFP Network Lock',
+  'Windows 防火墙同步': 'Windows Firewall sync',
+  'Windows 网络类别': 'Windows network category',
+  'WSL 2 代理': 'WSL 2 proxy',
+  'WSL 2 代理通道': 'WSL 2 proxy channel',
+  'WSL 出站目标': 'WSL outbound target',
+  'WSL 混合端口': 'WSL mixed port',
+  'WSL 终端环境变量命令': 'WSL terminal export command',
 } satisfies Record<string, string>

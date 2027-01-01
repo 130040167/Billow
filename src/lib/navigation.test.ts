@@ -25,10 +25,25 @@ describe('navigation places', () => {
   it('opens the first tab when the tab is missing or unknown, and Home for anything unknown', () => {
     expect(resolveTarget('activity')).toEqual({ page: 'activity', tab: 'connections' })
     expect(resolveTarget({ page: 'rules', tab: 'logs' })).toEqual({ page: 'rules', tab: 'running' })
+    expect(resolveTarget({ page: 'rules', tab: 'apps' })).toEqual({ page: 'rules', tab: 'apps' })
     expect(resolveTarget({ page: 'home', tab: 'logs' })).toEqual({ page: 'home' })
     for (const target of ['nope', '', 'toString', '__proto__', null, undefined, { page: 'nope' as PageId }]) {
       expect(resolveTarget(target)).toEqual({ page: 'home' })
     }
+  })
+
+  it('keeps the top-level primary navigation strictly lean with zero new pages and adds Rules › Apps (R1, R3)', () => {
+    expect(PAGES.map((p) => p.id)).toEqual([
+      'home',
+      'proxies',
+      'profiles',
+      'rules',
+      'activity',
+      'diagnostics',
+      'settings',
+      'apps',
+    ])
+    expect(PAGE_TABS.rules).toEqual(['running', 'custom', 'apps', 'sets'])
   })
 })
 

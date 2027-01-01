@@ -755,4 +755,74 @@ describe('HomeView quick actions: speed area, retest, pin and the group menu', (
       localStorage.clear()
     }
   })
+
+  it('displays Exit Guard alert banner on Home and supports adopting baseline and pausing 30 minutes (R9)', async () => {
+    const { wrapper, store, backend } = await mountHome({ os: 'windows', smart: true })
+    const adoptSpy = vi.spyOn(backend, 'exitGuardAdoptBaseline')
+    const pauseSpy = vi.spyOn(backend, 'exitGuardPause')
+
+    // Default off: no Exit Guard banner rendered.
+    expect(wrapper.find('[data-testid="exit-guard-banner"]').exists()).toBe(false)
+
+    // Inject an active banner alert from Exit Guard.
+    store.exitGuard.value = {
+      ...store.exitGuard.value,
+      config: { ...store.exitGuard.value.config, enabled: true },
+      status: {
+        ...store.exitGuard.value.status,
+        enabled: true,
+        bannerAlerts: [
+          {
+            ruleId: 'guard-ai',
+            ruleName: 'AI 出口守卫',
+            phase: 'alerting',
+            severity: 'warning',
+            summary: '当前出口国家 HK 不在白名单 JP 内',
+            violations: [{ kind: 'country_not_allowed', actual: 'HK', allowed: ['JP'] }],
+            currentNode: '香港 01',
+            currentIp: '203.0.113.9',
+            currentCountry: 'HK',
+            canAdoptBaseline: true,
+            circuitBroken: false,
+            circuitBreakDegraded: false,
+            timestampMs: Date.now(),
+          },
+        ],
+      },
+    }
+    await flushPromises()
+
+    const banner = wrapper.get('[data-testid="exit-guard-banner"]')
+    expect(banner.text()).toContain('AI 出口守卫')
+
+    await wrapper.get('[data-testid="exit-guard-adopt-baseline"]').trigger('click')
+    await flushPromises()
+    expect(adoptSpy).toHaveBeenCalledWith('guard-ai')
+
+    // Re-seed alert and test Pause 30m.
+    store.exitGuard.value = {
+      ...store.exitGuard.value,
+      status: {
+        ...store.exitGuard.value.status,
+        bannerAlerts: [
+          {
+            ruleId: 'guard-ai',
+            ruleName: 'AI 出口守卫',
+            phase: 'alerting',
+            severity: 'warning',
+            summary: '出口漂移',
+            violations: [],
+            canAdoptBaseline: true,
+            circuitBroken: false,
+            circuitBreakDegraded: false,
+            timestampMs: Date.now(),
+          },
+        ],
+      },
+    }
+    await flushPromises()
+    await wrapper.get('[data-testid="exit-guard-pause-30m"]').trigger('click')
+    await flushPromises()
+    expect(pauseSpy).toHaveBeenCalledWith('guard-ai', 1800)
+  })
 })

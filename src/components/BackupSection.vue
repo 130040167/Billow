@@ -18,6 +18,8 @@ import {
   type ProfileNameConflictPolicy,
   type RemoteBackup,
   type RemoteBackupDetail,
+  type RestoreJournal,
+  type RestorePhase,
   type SyncConflictResolution,
   type WebdavSettings,
 } from '../lib/types'
@@ -67,9 +69,11 @@ function saveCachedEncryptedNames(map: Record<string, boolean>) {
 const fileInput = ref<HTMLInputElement | null>(null)
 const passphraseInputEl = ref<HTMLInputElement | null>(null)
 const exporting = ref(false)
+const exportingSanitized = ref(false)
 const exported = ref<string | null>(null)
 const copiedPath = ref(false)
 const localError = ref<string | null>(null)
+const restoreJournal = ref<RestoreJournal | null>(null)
 let copiedPathTimer: ReturnType<typeof setTimeout> | null = null
 
 // Optional passphrase encryption for local export and WebDAV upload (R9); never persisted.
@@ -212,6 +216,74 @@ function categoryDiffSummaryText(cat: CategoryDiff): string {
     cat.modified.length && tr('变更 {0}', { 0: cat.modified.length }),
     cat.removed.length && tr('已移除 {0} 项', { 0: cat.removed.length }),
   ].filter(Boolean).join(' · ') || tr('有变更')
+}
+
+function appSettingsDiffItemLabel(key: string): string {
+  switch (key) {
+    case 'app_routing':
+      return tr('分应用路由')
+    case 'lan_bypass_whitelist':
+      return tr('内网直连白名单')
+    case 'custom_inbounds':
+      return tr('自定义本地入口')
+    case 'wsl_proxy':
+      return tr('WSL 2 代理')
+    case 'kill_switch':
+      return tr('持久化网络锁')
+    case 'wifi_scene':
+      return tr('网络场景')
+    case 'lan_guard':
+      return tr('局域网防护')
+    case 'cli_shims':
+      return tr('CLI 托管')
+    case 'exit_guard':
+      return tr('出口风控守护')
+    case 'mcp_preferences':
+      return tr('MCP 偏好')
+    case 'dns':
+      return 'DNS'
+    case 'tun':
+      return 'TUN'
+    case 'system_proxy':
+      return tr('系统代理')
+    case 'outbound_mode':
+      return tr('出站模式')
+    case 'kernel_general':
+      return tr('内核通用设置')
+    case 'appearance':
+      return tr('外观与语言')
+    case 'tray_and_window':
+      return tr('窗口与托盘')
+    case 'hotkeys':
+      return tr('快捷键')
+    case 'favorites_and_home':
+      return tr('首页与收藏')
+    case 'privacy_and_stats':
+      return tr('统计与隐私偏好')
+    default:
+      return key
+  }
+}
+
+function restorePhaseLabel(phase: RestorePhase): string {
+  switch (phase) {
+    case 'snapshot_taken':
+      return tr('阶段 1/3 · 已创建保护快照')
+    case 'staged_write':
+      return tr('阶段 2/3 · 暂存写入中')
+    case 'verified_commit':
+      return tr('阶段 3/3 · 已校验提交')
+    case 'rolled_back':
+      return tr('已自动回滚至保护快照')
+  }
+}
+
+async function refreshRestoreJournal() {
+  try {
+    restoreJournal.value = await store.restoreJournalStatus()
+  } catch {
+    restoreJournal.value = null
+  }
 }
 
 function toggleRestoreCategory(category: BackupCategory) {
@@ -694,6 +766,7 @@ function reason(error: unknown): string {
 
 onMounted(async () => {
   void store.refreshSyncStatus()
+  void refreshRestoreJournal()
   try {
     const info = await store.backend.webdavSettings()
     savedAccount.value = { ...info }
@@ -735,6 +808,26 @@ async function onExport() {
     if (path) exported.value = path
   } finally {
     exporting.value = false
+  }
+}
+
+async function onExportSanitized() {
+  if (exportingSanitized.value) return
+  exportingSanitized.value = true
+  localError.value = null
+  copiedPath.value = false
+  try {
+    const path = await store.exportSanitizedPlaintext()
+    if (path) {
+      exported.value = path
+      store.toast(tr('已导出脱敏明文备份（已剥离密码、私钥与令牌）'), 'success')
+    } else {
+      store.toast(tr('脱敏明文导出仅在桌面端或支持文件保存的环境可用'), 'info')
+    }
+  } catch (error) {
+    localError.value = reason(error)
+  } finally {
+    exportingSanitized.value = false
   }
 }
 
@@ -1261,6 +1354,7 @@ async function confirmRestore() {
     exported.value = null
   } finally {
     restoring.value = false
+    void refreshRestoreJournal()
   }
 }
 
@@ -1308,6 +1402,17 @@ function backupTitle(item: RemoteBackup): string {
       </button>
       <button
         type="button"
+        class="btn ghost sm"
+        :title="tr('导出不含节点密码、私钥、订阅凭据与 MCP 令牌的明文配置')"
+        data-testid="backup-export-sanitized"
+        :disabled="exportingSanitized"
+        @click="onExportSanitized"
+      >
+        <span v-if="exportingSanitized" class="spinner xs" aria-hidden="true" />
+        <Icon v-else name="shield" :size="14" />{{ tr('脱敏明文导出') }}
+      </button>
+      <button
+        type="button"
         class="btn sm"
         :title="t('backup.importDetail')"
         data-testid="backup-import"
@@ -1317,6 +1422,28 @@ function backupTitle(item: RemoteBackup): string {
         <Icon name="upload" :size="15" />{{ t('backup.importTitle') }}
       </button>
     </SettingsRow>
+    <div
+      v-if="restoreJournal"
+      class="srow srow-info backup-feedback-row"
+      data-testid="restore-journal-status"
+      :data-restore-phase="restoreJournal.phase"
+    >
+      <div
+        class="backup-journal-banner small"
+        :class="{ warn: restoreJournal.phase === 'rolled_back', ok: restoreJournal.phase === 'verified_commit' }"
+        role="status"
+      >
+        <Icon :name="restoreJournal.phase === 'rolled_back' ? 'alert' : 'shield'" :size="14" />
+        <div class="grow min0">
+          <div class="strong">{{ restorePhaseLabel(restoreJournal.phase) }}</div>
+          <div class="muted">
+            {{ restoreJournal.backup_label || restoreJournal.restore_id }}
+            <span v-if="restoreJournal.protection_snapshot_id"> · {{ tr('保护快照：{0}', { 0: restoreJournal.protection_snapshot_id }) }}</span>
+            <span v-if="restoreJournal.error"> · {{ restoreJournal.error }}</span>
+          </div>
+        </div>
+      </div>
+    </div>
     <SettingsRow
       :title="tr('手动备份加密')"
       :description="tr('作用于本地导出与 WebDAV 手动上传；口令仅本次会话有效，不用于自动同步')"
@@ -1959,6 +2086,13 @@ function backupTitle(item: RemoteBackup): string {
             <div class="backup-diff-main">
               <span class="small strong">{{ categoryLabel(cat.category) }}</span>
               <span class="muted small">{{ categoryDiffSummaryText(cat) }}</span>
+              <span
+                v-if="cat.category === 'app_settings' && cat.modified.length"
+                class="muted small backup-diff-items"
+                data-testid="webdav-conflict-app-settings-items"
+              >
+                {{ cat.modified.map(appSettingsDiffItemLabel).join(' · ') }}
+              </span>
               <span v-if="cat.name_conflicts.length" class="small backup-diff-conflict">
                 {{ tr('同名冲突：{0}', { 0: cat.name_conflicts.join('、') }) }}
               </span>
@@ -2509,6 +2643,13 @@ function backupTitle(item: RemoteBackup): string {
                 <span class="muted small">
                   {{ categoryDiffSummaryText(diff) }}
                 </span>
+                <span
+                  v-if="cat === 'app_settings' && diff.modified.length"
+                  class="muted small backup-diff-items"
+                  data-testid="backup-restore-app-settings-items"
+                >
+                  {{ diff.modified.map(appSettingsDiffItemLabel).join(' · ') }}
+                </span>
                 <span v-if="diff.name_conflicts.length" class="small backup-diff-conflict">
                   {{ tr('同名冲突：{0}', { 0: diff.name_conflicts.join('、') }) }}
                 </span>
@@ -2660,6 +2801,24 @@ function backupTitle(item: RemoteBackup): string {
 }
 .backup-banner.ok {
   color: var(--good-ink);
+}
+.backup-journal-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--sunken);
+}
+.backup-journal-banner.ok > svg {
+  color: var(--good-ink);
+}
+.backup-journal-banner.warn > svg {
+  color: var(--fair-ink);
+}
+.backup-diff-items {
+  overflow-wrap: anywhere;
 }
 .backup-note {
   display: inline-flex;

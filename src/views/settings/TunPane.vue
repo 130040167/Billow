@@ -168,8 +168,18 @@ onBeforeUnmount(() => {
   if (deviceDirty.value) commitDevice(true)
 })
 
-// ── List editors: DNS hijack and the two route lists (R32).
-type ListKey = 'dns_hijack' | 'route_exclude_address' | 'route_address'
+const appRoutingSummary = computed(() => {
+  const cfg = store.appRouting.value
+  if (!cfg.enabled) return tr('前往配置')
+  return tr('{0} 条规则', { 0: cfg.rules.length })
+})
+
+function openAppRulesPage() {
+  store.go({ page: 'rules', tab: 'apps' })
+}
+
+// ── List editors: DNS hijack, route lists and VPN exclude CIDRs (R32, R2).
+type ListKey = 'dns_hijack' | 'route_exclude_address' | 'route_address' | 'vpn_exclude_cidrs'
 const editing = ref<ListKey | null>(null)
 const ROUTES = computed(() => [
   {
@@ -201,6 +211,17 @@ const editor = computed(() => {
       testid: 'tun-dns-hijack',
     }
   }
+  if (key === 'vpn_exclude_cidrs') {
+    return {
+      title: tr('VPN / 私网排除网段'),
+      subtitle: tr('这些企业 VPN 或虚拟网卡网段将绕过 Billow TUN 直通原网卡'),
+      items: tun.value.vpn_exclude_cidrs ?? [],
+      placeholder: '10.10.0.0/16\n100.64.0.0/10',
+      hint: tr('每行一个 CIDR 网段，配合自动排除活跃 VPN 虚拟网卡减少路由冲突'),
+      validate: isCidrEntry,
+      testid: 'tun-vpn-exclude-cidrs',
+    }
+  }
   const route = ROUTES.value.find((item) => item.key === key)!
   return {
     title: route.title,
@@ -219,7 +240,9 @@ async function saveList(items: string[]) {
   if (!key) return
   const saved = key === 'dns_hijack'
     ? await saveTun({ dns_hijack: items })
-    : await saveTun({ [key]: items.length ? items : null })
+    : key === 'vpn_exclude_cidrs'
+      ? await saveTun({ vpn_exclude_cidrs: items })
+      : await saveTun({ [key]: items.length ? items : null })
   if (saved) editing.value = null
 }
 function routeValue(key: 'route_exclude_address' | 'route_address', config: string[] | null): string {
@@ -242,6 +265,7 @@ const resetScope = computed(() =>
           tr('严格路由'),
           tr('不走 TUN 的地址'),
           tr('只让这些地址走 TUN'),
+          tr('VPN 共存路由排除'),
           tr('自动选择出口网卡'),
           tr('DNS 劫持'),
           'MTU',
@@ -263,6 +287,8 @@ const tunAdvancedCount = computed(() => {
   if (t.strict_route !== tunDefaults.strict_route) count += 1
   if (!store.isAndroid.value && t.route_exclude_address != null) count += 1
   if (!store.isAndroid.value && t.route_address != null) count += 1
+  if (!store.isAndroid.value && t.auto_exclude_vpn) count += 1
+  if (!store.isAndroid.value && (t.vpn_exclude_cidrs?.length ?? 0) > 0) count += 1
   if (t.auto_detect_interface !== tunDefaults.auto_detect_interface) count += 1
   if (JSON.stringify(t.dns_hijack) !== JSON.stringify(tunDefaults.dns_hijack)) count += 1
   if (t.mtu !== tunDefaults.mtu && t.mtu !== 0) count += 1
@@ -776,6 +802,17 @@ watch(
           data-testid="desktop-app-split-open"
           @open="openDesktopAppSplitDialog"
         />
+        <SettingsRow
+          v-if="splitSupported"
+          nav
+          nested
+          :title="tr('精细分应用路由与副通道')"
+          :description="tr('在「规则 › 应用」管理逐应用规则、MSIX、共享运行时过滤与大流量副通道')"
+          :value="appRoutingSummary"
+          setting="app-routing-entry"
+          data-testid="open-app-rules-page"
+          @open="openAppRulesPage"
+        />
       </div>
       <ResetSection v-if="isAppleTunnel" name="tun" :title="tr('恢复 TUN 默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetTun" />
     </SettingsSection>
@@ -811,6 +848,32 @@ watch(
           :setting="route.setting"
           :data-testid="`open-${route.setting}`"
           @open="editing = route.key"
+        />
+        <SettingsRow
+          :title="tr('自动排除活跃 VPN 虚拟网卡')"
+          :description="rustKernel
+            ? tr('自动识别并绕过 Tailscale / WireGuard / 企业 VPN 虚拟网卡路由，降低并存冲突')
+            : tr('仅 Billow Rust 版原生支持自动识别 VPN 虚拟网卡；Mihomo 版请使用下方排除网段')"
+          :badge="!rustKernel ? tr('Rust 专属') : undefined"
+          setting="tun-auto-exclude-vpn"
+          data-testid="tun-auto-exclude-vpn-row"
+        >
+          <Toggle
+            :model-value="Boolean(tun.auto_exclude_vpn)"
+            :label="tr('自动排除活跃 VPN 虚拟网卡')"
+            :disabled="busy"
+            data-testid="tun-auto-exclude-vpn"
+            @update:model-value="(on) => saveTun({ auto_exclude_vpn: on })"
+          />
+        </SettingsRow>
+        <SettingsRow
+          nav
+          :title="tr('VPN / 私网排除网段')"
+          :description="tr('自定义不走 TUN 的企业 VPN 或私有网段')"
+          :value="listSummary(tun.vpn_exclude_cidrs, tr('未设置'))"
+          setting="tun-vpn-exclude-cidrs"
+          data-testid="open-tun-vpn-exclude-cidrs"
+          @open="editing = 'vpn_exclude_cidrs'"
         />
       </template>
       <SettingsRow :title="tr('自动选择出口网卡')" :description="tr('关闭后可能造成流量回环')" setting="tun-auto-detect">

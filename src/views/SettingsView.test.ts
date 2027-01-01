@@ -12,8 +12,8 @@ afterEach(() => {
 
 describe('settings after the site-wide reduction (2026-12-28, R7)', () => {
 
-  it('finds, opens and highlights every one of the 110 indexed settings from search on some platform', async () => {
-    expect(SETTINGS_INDEX).toHaveLength(110)
+  it('finds, opens and highlights every one of the 128 indexed settings from search on some platform', async () => {
+    expect(SETTINGS_INDEX).toHaveLength(128)
     const reached = new Set<string>()
     for (const [name, options, compact] of [
       ['Windows', { os: 'windows' }, false],
@@ -428,6 +428,257 @@ describe('SettingsView & panes (T7)', () => {
 
       await wrapper.get('[data-testid="external-controller-copy-zashboard"]').trigger('click')
       expect(copySpy).toHaveBeenCalledWith(expect.stringContaining('board.zash.run.place'), expect.any(String))
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+})
+
+describe('T9 settings integration, platform/kernel gating & R1–R12 workflows', () => {
+  it('enforces platform and dual-kernel visibility gating and default-off active capabilities (R1, R2, R5, R8, R9, R11)', async () => {
+    // macOS + Mihomo: Windows-only settings hidden; Rust-only items clearly marked; active capabilities default OFF.
+    const macBackend = createDemoBackend({ os: 'macos' })
+    const macStore = createStore(macBackend)
+    const macWrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: macStore } },
+    })
+    try {
+      macStore.start()
+      await flushPromises()
+
+      // Active capabilities default OFF.
+      expect(macStore.snapshot.value.settings.persistent_kill_switch).toBeFalsy()
+      expect(macStore.snapshot.value.settings.wsl_proxy?.enabled).toBeFalsy()
+      expect(macStore.lanGuard.value.settings.enabled).toBe(false)
+      expect(macStore.exitGuard.value.config.enabled).toBe(false)
+      expect(macStore.mcpStatus.value.httpEnabled).toBe(false)
+      expect(macStore.mcpStatus.value.permissionTier).toBe('readonly')
+
+      // NetworkPane: WSL 2 hidden on macOS; Custom Inbounds & LAN Guard visible.
+      macStore.settingsTab.value = 'network'
+      await flushPromises()
+      expect(macWrapper.find('[data-testid="wsl-proxy-section"]').exists()).toBe(false)
+      expect(macWrapper.find('[data-testid="custom-inbounds-section"]').exists()).toBe(true)
+      expect(macWrapper.find('[data-testid="lan-guard-section"]').exists()).toBe(true)
+
+      // TunPane: Windows persistent WFP & emergency unlock hidden on macOS; VPN auto-exclude marked Rust-only on Mihomo.
+      macStore.settingsTab.value = 'tun'
+      await flushPromises()
+      expect(macWrapper.find('[data-testid="persistent-kill-switch-row"]').exists()).toBe(false)
+      expect(macWrapper.find('[data-testid="emergency-unlock-all-row"]').exists()).toBe(false)
+      expect(macWrapper.find('[data-testid="open-app-rules-page"]').exists()).toBe(true)
+      expect(macWrapper.get('[data-testid="tun-auto-exclude-vpn-row"]').text()).toContain('Rust 专属')
+
+      // DnsPane: Windows NRPT hidden on macOS; 853/Fail-Closed/IPv6 marked Rust-only on Mihomo.
+      macStore.settingsTab.value = 'dns'
+      await flushPromises()
+      expect(macWrapper.find('[data-testid="dns-sync-nrpt-row"]').exists()).toBe(false)
+      expect(macWrapper.get('[data-testid="dns-intercept-853-row"]').text()).toContain('Rust 专属')
+      expect(macWrapper.get('[data-testid="dns-fail-closed-row"]').text()).toContain('Rust 专属')
+      expect(macWrapper.get('[data-testid="dns-block-ipv6-row"]').text()).toContain('Rust 专属')
+    } finally {
+      macWrapper.unmount()
+      macStore.stop()
+    }
+
+    // Windows + Rust: all Windows-only items visible and no Rust-only degradation badge.
+    const winBackend = createDemoBackend({ os: 'windows', smart: true })
+    const winStore = createStore(winBackend)
+    const winWrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: winStore } },
+    })
+    try {
+      winStore.start()
+      await flushPromises()
+
+      winStore.settingsTab.value = 'network'
+      await flushPromises()
+      expect(winWrapper.find('[data-testid="wsl-proxy-section"]').exists()).toBe(true)
+
+      winStore.settingsTab.value = 'tun'
+      await flushPromises()
+      expect(winWrapper.find('[data-testid="persistent-kill-switch-row"]').exists()).toBe(true)
+      expect(winWrapper.find('[data-testid="emergency-unlock-all-row"]').exists()).toBe(true)
+      expect(winWrapper.get('[data-testid="tun-auto-exclude-vpn-row"]').text()).not.toContain('Rust 专属')
+
+      winStore.settingsTab.value = 'dns'
+      await flushPromises()
+      expect(winWrapper.find('[data-testid="dns-sync-nrpt-row"]').exists()).toBe(true)
+      expect(winWrapper.get('[data-testid="dns-sync-nrpt-row"]').text()).not.toContain('Rust 专属')
+      expect(winWrapper.get('[data-testid="dns-block-ipv6-row"]').text()).toContain('三层')
+    } finally {
+      winWrapper.unmount()
+      winStore.stop()
+    }
+  })
+
+  it('manages custom local inbounds, WSL 2 proxy, LAN exposure guard and multi-condition network scenes in NetworkPane (R4, R5, R7)', async () => {
+    const backend = createDemoBackend({ os: 'windows', smart: true })
+    const store = createStore(backend)
+    const copySpy = vi.spyOn(store, 'copyText').mockResolvedValue(true)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      store.settingsTab.value = 'network'
+      await flushPromises()
+
+      // Custom Local Inbounds: port conflict validation & valid creation.
+      await wrapper.get('[data-testid="custom-inbound-add"]').trigger('click')
+      await flushPromises()
+      document.body.querySelector<HTMLInputElement>('[data-testid="custom-inbound-name"]')!.value = 'AI-Dev'
+      document.body.querySelector<HTMLInputElement>('[data-testid="custom-inbound-name"]')!.dispatchEvent(new Event('input', { bubbles: true }))
+      const portEl = document.body.querySelector<HTMLInputElement>('[data-testid="custom-inbound-port"]')!
+      portEl.value = '7890'
+      portEl.dispatchEvent(new Event('input', { bubbles: true }))
+      document.body.querySelector<HTMLElement>('[data-testid="custom-inbound-save"]')!.click()
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="custom-inbound-error"]')?.textContent).toContain('混合端口冲突')
+
+      portEl.value = '7892'
+      portEl.dispatchEvent(new Event('input', { bubbles: true }))
+      document.body.querySelector<HTMLElement>('[data-testid="custom-inbound-save"]')!.click()
+      await vi.waitFor(() => {
+        expect(wrapper.findAll('[data-testid="custom-inbound-item"]')).toHaveLength(1)
+      })
+      expect(wrapper.get('[data-testid="custom-inbound-item"]').text()).toContain('AI-Dev')
+
+      // WSL 2 Proxy Channel: enable and copy Shell export command.
+      await wrapper.get('[data-testid="wsl-proxy-toggle"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="wsl-copy-env"]').exists()).toBe(true)
+      })
+      await wrapper.get('[data-testid="wsl-copy-env"]').trigger('click')
+      expect(copySpy).toHaveBeenCalledWith(expect.stringContaining('socks5h://'), expect.any(String))
+
+      // LAN Exposure Guard: enable & switch policy to trusted_only without modifying saved allow_lan.
+      const savedAllowLanBefore = store.snapshot.value.settings.allow_lan
+      await wrapper.get('[data-testid="lan-guard-toggle"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="lan-guard-policy-row"]').exists()).toBe(true)
+      })
+      await wrapper.get('[data-testid="lan-guard-policy"] [data-value="trusted_only"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(store.lanGuard.value.status.narrowed).toBe(true)
+      })
+      expect(store.snapshot.value.settings.allow_lan).toBe(savedAllowLanBefore)
+
+      // Multi-condition network scene: enable, open editor, pick ipv4_gateway, fill live context & save.
+      await wrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="wifi-live-context"]').text()).toContain('192.168.10.1')
+      await wrapper.get('[data-testid="wifi-scene-rule-add"]').trigger('click')
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="scene-rule-live-context"]')?.textContent).toContain('192.168.10.1')
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('supports Windows persistent WFP Kill Switch confirmation, offline LAN whitelist, emergency unlock-all, and DNS/Nodes/General panels (R2, R6, R8, R9, R11)', async () => {
+    const backend = createDemoBackend({ os: 'windows', smart: true })
+    const store = createStore(backend)
+    const notifSpy = vi.spyOn(backend, 'testDesktopNotification')
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+
+      // TunPane: persistent WFP Kill Switch confirm -> offline LAN whitelist -> emergency unlock-all report.
+      store.settingsTab.value = 'tun'
+      await flushPromises()
+      await wrapper.get('[data-testid="persistent-kill-switch-toggle"]').trigger('click')
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="persistent-kill-switch-confirm"]')).not.toBeNull()
+      document.body.querySelector<HTMLElement>('[data-testid="persistent-kill-switch-confirm-enable"]')!.click()
+      await vi.waitFor(() => {
+        expect(store.snapshot.value.settings.persistent_kill_switch).toBe(true)
+        expect(wrapper.find('[data-testid="kill-switch-offline-lan-row"]').exists()).toBe(true)
+      })
+
+      await wrapper.get('[data-testid="kill-switch-offline-lan-toggle"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(store.snapshot.value.settings.kill_switch_offline_lan_whitelist).toBe(true)
+      })
+
+      await wrapper.get('[data-testid="emergency-unlock-all-btn"]').trigger('click')
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="emergency-unlock-confirm"]')).not.toBeNull()
+      document.body.querySelector<HTMLElement>('[data-testid="emergency-unlock-confirm-btn"]')!.click()
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="emergency-unlock-report"]').exists()).toBe(true)
+        expect(store.snapshot.value.settings.persistent_kill_switch).toBe(false)
+      })
+
+      // DnsPane: toggle NRPT, 853, Fail-Closed, IPv6 block sequentially as each save completes.
+      store.settingsTab.value = 'dns'
+      await flushPromises()
+      await wrapper.get('[data-testid="dns-sync-nrpt"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(store.snapshot.value.settings.dns.sync_nrpt).toBe(true)
+        expect(store.busy.settings).toBeFalsy()
+      })
+      await wrapper.get('[data-testid="dns-intercept-853"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(store.snapshot.value.settings.dns.intercept_dot_doq_853).toBe(true)
+        expect(store.busy.settings).toBeFalsy()
+      })
+      await wrapper.get('[data-testid="dns-fail-closed"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(store.snapshot.value.settings.dns.fail_closed).toBe(true)
+        expect(store.busy.settings).toBeFalsy()
+      })
+      await wrapper.get('[data-testid="dns-block-ipv6"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(store.snapshot.value.settings.dns.block_ipv6).toBe(true)
+        expect(store.busy.settings).toBeFalsy()
+      })
+
+      // NodesPane: Exit Guard default OFF + desktop notification test button.
+      store.settingsTab.value = 'nodes'
+      await flushPromises()
+      expect(wrapper.find('[data-testid="nodes-exit-guard-section"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="exit-guard-test-notif"]').trigger('click')
+      await flushPromises()
+      expect(notifSpy).toHaveBeenCalledTimes(1)
+
+      // GeneralPane: CLI Shims quick add + passthrough toggle; MCP Server tier, loopback HTTP & token reset.
+      store.settingsTab.value = 'general'
+      await flushPromises()
+      await wrapper.get('[data-testid="cli-shim-quick-claude"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="cli-shim-item"][data-shim-name="claude"]').exists()).toBe(true)
+      })
+      await wrapper.get('[data-testid="cli-shim-mode-toggle"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(wrapper.get('[data-testid="cli-shim-item"]').text()).toContain('直通模式')
+      })
+
+      await wrapper.get('[data-testid="mcp-http-toggle"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(wrapper.get('[data-testid="mcp-http-url"]').text()).toContain('http://127.0.0.1:')
+      })
+      await wrapper.get('[data-testid="mcp-reset-token"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(wrapper.get('[data-testid="mcp-token-display"]').text()).toContain('blw_****')
+      })
+      await wrapper.get('[data-testid="mcp-audit-open"]').trigger('click')
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="mcp-audit-modal"]')).not.toBeNull()
     } finally {
       wrapper.unmount()
       store.stop()
