@@ -643,6 +643,37 @@ pub(super) async fn association_task(
         .await;
 }
 
+/// Whether a proxy protocol carries UDP associations in the tunnel data plane
+/// (covering both stream-framed UDP/UoT and datagram-oriented transports).
+pub(super) fn protocol_supports_udp(protocol: &Protocol) -> bool {
+    stream_udp(protocol) || datagram_udp_supported(protocol)
+}
+
+fn datagram_udp_supported(protocol: &Protocol) -> bool {
+    match protocol {
+        Protocol::Socks5(option) => option.udp,
+        Protocol::Shadowsocks(option) => option.udp,
+        Protocol::Trojan(option) => option.udp,
+        Protocol::TrustTunnel(option) => option.udp,
+        Protocol::Sudoku(option) => option.udp,
+        Protocol::Snell(option) => option.udp,
+        Protocol::GostRelay(option) => option.udp,
+        Protocol::Ssr(option) => option.udp,
+        Protocol::Masque(option) => option.udp,
+        Protocol::ShadowQuic(_) => true,
+        // Hysteria v1, Hysteria2 and TUIC always enable UDP in the pinned
+        // outbound. Hysteria v1 uses the `udp=1` session with QUIC datagrams;
+        // TUIC `udp-over-stream` opens one stream per destination below.
+        Protocol::Tailscale(option) => option.udp,
+        Protocol::Hysteria(_) | Protocol::Hysteria2(_) | Protocol::Tuic(_) => true,
+        // WireGuard states the UDP capability with `udp`; OpenVPN always
+        // carries UDP in the pinned outbound.
+        Protocol::Wireguard(option) => option.udp,
+        Protocol::OpenVpn(_) => true,
+        _ => false,
+    }
+}
+
 async fn association_task_inner(
     session: Arc<crate::engine::SessionContext>,
     proxy: Arc<Proxy>,
@@ -666,29 +697,7 @@ async fn association_task_inner(
     let timeout = session.limits.dial_timeout;
     let tls = session.runtime.tls.clone();
     let family = proxy.type_name();
-    let supported = match &proxy.protocol {
-        Protocol::Socks5(option) => option.udp,
-        Protocol::Shadowsocks(option) => option.udp,
-        Protocol::Trojan(option) => option.udp,
-        Protocol::TrustTunnel(option) => option.udp,
-        Protocol::Sudoku(option) => option.udp,
-        Protocol::Snell(option) => option.udp,
-        Protocol::GostRelay(option) => option.udp,
-        Protocol::Ssr(option) => option.udp,
-        Protocol::Masque(option) => option.udp,
-        Protocol::ShadowQuic(_) => true,
-        // Hysteria v1, Hysteria2 and TUIC always enable UDP in the pinned
-        // outbound. Hysteria v1 uses the `udp=1` session with QUIC datagrams;
-        // TUIC `udp-over-stream` opens one stream per destination below.
-        Protocol::Tailscale(option) => option.udp,
-        Protocol::Hysteria(_) | Protocol::Hysteria2(_) | Protocol::Tuic(_) => true,
-        // WireGuard states the UDP capability with `udp`; OpenVPN always
-        // carries UDP in the pinned outbound.
-        Protocol::Wireguard(option) => option.udp,
-        Protocol::OpenVpn(_) => true,
-        _ => false,
-    };
-    if !supported {
+    if !datagram_udp_supported(&proxy.protocol) {
         inner.note_udp_unsupported(name, family);
         return;
     }

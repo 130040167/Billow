@@ -118,7 +118,7 @@ pub(super) fn active_vpn_adapters(own_device: &str) -> Vec<VpnAdapterInfo> {
                     if let Some(sa) = crate::dns::system::windows::socket_address(&u.Address) {
                         let plen = u.OnLinkPrefixLength;
                         let max = if sa.is_ipv4() { 32 } else { 128 };
-                        if plen > 0 && plen <= max {
+                        if plen > 1 && plen <= max {
                             prefixes.push(format!("{}/{}", sa.ip(), plen));
                         }
                     }
@@ -157,7 +157,10 @@ pub(super) fn active_vpn_adapters(own_device: &str) -> Vec<VpnAdapterInfo> {
         };
         for row in rows {
             let plen = row.DestinationPrefix.PrefixLength;
-            if plen == 0 || row.Loopback {
+            // Skip `/0` default and `/1` split-default routes (e.g. OpenVPN
+            // `def1`, WireGuard, Tailscale Exit Node) so excluding VPN routes
+            // cannot subtract away Billow's entire TUN route coverage.
+            if plen <= 1 || row.Loopback {
                 continue;
             }
             let luid = unsafe { row.InterfaceLuid.Value };

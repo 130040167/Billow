@@ -3914,22 +3914,29 @@ impl ResolverState {
         }
         let (name, qtype, resolver) = key;
         let servers = match resolver {
-            Resolver::Bootstrap => Some(self.default.as_ref()),
+            Resolver::Bootstrap => Some(Cow::Borrowed(self.default.as_ref())),
             Resolver::Direct if !self.direct.is_empty() => {
-                let policy = self
-                    .direct_follow_policy
-                    .then(|| self.policy_for(&self.policies, name))
-                    .flatten();
-                Some(policy.unwrap_or(&self.direct))
+                let policy = if self.direct_follow_policy {
+                    self.policy_for(&self.policies, name)
+                        .map(Cow::Borrowed)
+                        .or_else(|| self.nrpt_servers_for(name).map(Cow::Owned))
+                } else {
+                    None
+                };
+                Some(policy.unwrap_or_else(|| Cow::Borrowed(self.direct.as_slice())))
             }
-            Resolver::Proxy => self.policy_for(&self.proxy_policies, name).or_else(|| {
-                (!self.proxy_server.is_empty()).then_some(self.proxy_server.as_slice())
-            }),
+            Resolver::Proxy => self
+                .policy_for(&self.proxy_policies, name)
+                .map(Cow::Borrowed)
+                .or_else(|| {
+                    (!self.proxy_server.is_empty())
+                        .then_some(Cow::Borrowed(self.proxy_server.as_slice()))
+                }),
             _ => None,
         };
         path.push(key.clone());
         let attempt = DNS_QUERY_PATH.scope(path, async {
-            match servers {
+            match servers.as_deref() {
                 Some(servers) => self.query_servers(servers, name, *qtype, edns).await,
                 None => self.exchange_uncached(name, *qtype, edns).await,
             }
@@ -4353,13 +4360,19 @@ impl DnsService {
             return Ok(ListenerAnswer::Local(Message::empty_answer(0)));
         }
         let host = lowercase_name(q.name.trim_end_matches('.'));
+        // Domains routed to Windows NRPT (and not overridden by a higher-priority
+        // custom `nameserver-policy`) bypass Fake-IP so the OS/client resolves the
+        // real intranet/Tailscale IP directly from the NRPT server (R2).
+        let skip_fake_ip_for_nrpt =
+            self.resolver.policy_for(&self.resolver.policies, &host).is_none()
+                && self.resolver.nrpt_servers_for(&host).is_some();
         let mut message: Option<Message> = None;
         let mapping_generation = {
             let mut enhancer = self
                 .enhancer
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if enhancer.fake_enabled() && !enhancer.should_skip(&host) {
+            if enhancer.fake_enabled() && !enhancer.should_skip(&host) && !skip_fake_ip_for_nrpt {
                 match q.qtype {
                     TYPE_A | TYPE_AAAA => {
                         message = Some(enhancer.issue_fake_ip(&host, q).unwrap_or_else(|error| {
@@ -5730,6 +5743,145 @@ mod r2_dns_tests {
         let msg = parse_message(&r_fake_a, &q_fake_a).unwrap();
         assert_eq!(msg.ips().len(), 1);
         assert!(msg.ips()[0].is_ipv4());
+
+        kernel.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn fake_ip_bypasses_for_nrpt_unless_overridden_by_custom_policy() {
+        let main_addr = spawn_mock_udp_dns(Ipv4Addr::new(192, 0, 2, 10)).await;
+        let nrpt_addr = spawn_mock_udp_dns(Ipv4Addr::new(10, 42, 0, 2)).await;
+        let custom_addr = spawn_mock_udp_dns(Ipv4Addr::new(198, 51, 100, 9)).await;
+
+        let yaml = format!(
+            concat!(
+                "mixed-port: 0\n",
+                "ipv6: false\n",
+                "dns:\n",
+                "  enable: true\n",
+                "  enhanced-mode: fake-ip\n",
+                "  fake-ip-range: 198.18.0.1/16\n",
+                "  nameserver: ['udp://{main_addr}']\n",
+                "  nameserver-policy:\n",
+                "    'override.corp.internal': 'udp://{custom_addr}'\n",
+            ),
+            main_addr = main_addr,
+            custom_addr = custom_addr,
+        );
+        let (mut kernel, _) =
+            crate::Kernel::start_from_yaml(&yaml, None, crate::Limits::default()).unwrap();
+        let dns = kernel.dns().unwrap();
+
+        dns.set_nrpt_rules(vec![nrpt::NrptRule {
+            rule_id: "corp-nrpt".into(),
+            namespaces: vec![".corp.internal".into()],
+            servers: vec![nrpt_addr],
+        }]);
+
+        // 1) NRPT-matched intranet domain must skip Fake-IP and return real NRPT IP.
+        let q_nrpt = build_query(
+            21,
+            &Question {
+                name: "git.corp.internal".into(),
+                qtype: TYPE_A,
+            },
+            0,
+        )
+        .unwrap();
+        let r_nrpt = dns.answer_query(&q_nrpt).await;
+        let nrpt_ips = parse_message(&r_nrpt, &q_nrpt).unwrap().ips();
+        assert_eq!(nrpt_ips, [IpAddr::V4(Ipv4Addr::new(10, 42, 0, 2))]);
+        assert!(!dns.is_fake_ip(nrpt_ips[0]));
+
+        // 2) Custom `nameserver-policy` overrides NRPT (Custom > NRPT): stays on
+        // Fake-IP in fake-ip mode while upstream lookups resolve via custom policy.
+        let q_override = build_query(
+            22,
+            &Question {
+                name: "override.corp.internal".into(),
+                qtype: TYPE_A,
+            },
+            0,
+        )
+        .unwrap();
+        let r_override = dns.answer_query(&q_override).await;
+        let override_ips = parse_message(&r_override, &q_override).unwrap().ips();
+        assert_eq!(override_ips.len(), 1);
+        assert!(
+            dns.is_fake_ip(override_ips[0]),
+            "custom policy overrides NRPT; Fake-IP still applies unless fake-ip-filter skips it"
+        );
+        assert_eq!(
+            dns.lookup_ip("override.corp.internal").await,
+            [IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))]
+        );
+
+        // 3) Ordinary public domain still receives Fake-IP.
+        let q_public = build_query(
+            23,
+            &Question {
+                name: "public.example".into(),
+                qtype: TYPE_A,
+            },
+            0,
+        )
+        .unwrap();
+        let r_public = dns.answer_query(&q_public).await;
+        let public_ips = parse_message(&r_public, &q_public).unwrap().ips();
+        assert_eq!(public_ips.len(), 1);
+        assert!(dns.is_fake_ip(public_ips[0]));
+
+        kernel.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_nameserver_follow_policy_honors_custom_gt_nrpt_gt_direct() {
+        let main_addr = spawn_mock_udp_dns(Ipv4Addr::new(192, 0, 2, 1)).await;
+        let direct_addr = spawn_mock_udp_dns(Ipv4Addr::new(192, 0, 2, 4)).await;
+        let nrpt_addr = spawn_mock_udp_dns(Ipv4Addr::new(10, 88, 0, 5)).await;
+        let custom_addr = spawn_mock_udp_dns(Ipv4Addr::new(192, 0, 2, 6)).await;
+
+        let yaml = format!(
+            concat!(
+                "mixed-port: 0\n",
+                "ipv6: false\n",
+                "dns:\n",
+                "  enable: true\n",
+                "  nameserver: ['udp://{main_addr}']\n",
+                "  direct-nameserver: ['udp://{direct_addr}']\n",
+                "  direct-nameserver-follow-policy: true\n",
+                "  nameserver-policy:\n",
+                "    'override.corp.internal': 'udp://{custom_addr}'\n",
+            ),
+            main_addr = main_addr,
+            direct_addr = direct_addr,
+            custom_addr = custom_addr,
+        );
+        let (mut kernel, _) =
+            crate::Kernel::start_from_yaml(&yaml, None, crate::Limits::default()).unwrap();
+        let dns = kernel.dns().unwrap();
+
+        dns.set_nrpt_rules(vec![nrpt::NrptRule {
+            rule_id: "corp-nrpt".into(),
+            namespaces: vec![".corp.internal".into()],
+            servers: vec![nrpt_addr],
+        }]);
+
+        // 1) Custom `nameserver-policy` beats NRPT and direct-nameserver.
+        assert_eq!(
+            dns.resolve_direct("override.corp.internal").await.unwrap(),
+            [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 6))]
+        );
+        // 2) NRPT beats direct-nameserver when `direct-nameserver-follow-policy: true`.
+        assert_eq!(
+            dns.resolve_direct("api.corp.internal").await.unwrap(),
+            [IpAddr::V4(Ipv4Addr::new(10, 88, 0, 5))]
+        );
+        // 3) Unmatched falls back to direct-nameserver.
+        assert_eq!(
+            dns.resolve_direct("plain.example").await.unwrap(),
+            [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 4))]
+        );
 
         kernel.stop().unwrap();
     }

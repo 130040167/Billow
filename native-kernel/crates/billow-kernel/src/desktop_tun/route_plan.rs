@@ -99,7 +99,9 @@ pub fn is_vpn_interface_name(name: &str, description: &str, own_device: &str) ->
 }
 
 /// Collect validated, deduplicated CIDR prefixes from active VPN adapters
-/// (excluding `/0` default routes, loopback, unspecified, and multicast ranges).
+/// (excluding `/0` default and `/1` split-default routes such as `0.0.0.0/1`,
+/// `128.0.0.0/1`, `::/1`, `8000::/1`, as well as loopback, unspecified, and
+/// multicast ranges).
 pub fn collect_vpn_exclude_prefixes(
     adapters: &[VpnAdapterInfo],
     own_device: &str,
@@ -118,7 +120,7 @@ pub fn collect_vpn_exclude_prefixes(
             let Ok(net) = raw.trim().parse::<IpNet>() else {
                 continue;
             };
-            if net.prefix() == 0 {
+            if net.prefix() <= 1 {
                 continue;
             }
             let ip = net.network();
@@ -2191,5 +2193,86 @@ mod tests {
         assert!(v6_routes
             .iter()
             .any(|r| r.contains("2606:4700:4700::1111".parse().unwrap())));
+    }
+
+    #[test]
+    fn vpn_auto_exclude_ignores_slash_1_split_default_routes() {
+        let adapters = vec![VpnAdapterInfo {
+            name: "OpenVPN".into(),
+            description: "OpenVPN Wintun".into(),
+            is_virtual_tunnel: true,
+            prefixes: vec![
+                "0.0.0.0/0".into(),
+                "0.0.0.0/1".into(),
+                "128.0.0.0/1".into(),
+                "::/0".into(),
+                "::/1".into(),
+                "8000::/1".into(),
+                "10.8.0.2/24".into(),
+                "fd00:8::2/64".into(),
+            ],
+        }];
+
+        let vpn_excludes = collect_vpn_exclude_prefixes(&adapters, "Billow");
+        assert_eq!(vpn_excludes, vec!["10.8.0.0/24", "fd00:8::/64"]);
+
+        let mut tun = TunConfig::default();
+        tun.enable = true;
+        tun.auto_route = true;
+        let addresses = DeviceAddresses {
+            v4: "198.18.0.1/30".parse().unwrap(),
+            v6: vec!["fdfe:dcba:9876::1/126".parse().unwrap()],
+        };
+        let default = DefaultRoute {
+            interface: "Ethernet".into(),
+            gateway: Some("192.168.1.1".parse().unwrap()),
+        };
+
+        let route_plan = plan_with_extra_excludes(
+            Platform::Windows,
+            "Billow",
+            &tun,
+            &addresses,
+            Some(&default),
+            1500,
+            &vpn_excludes,
+        )
+        .unwrap();
+
+        let v4_routes: Vec<IpNet> = route_plan
+            .up
+            .iter()
+            .filter(|cmd| cmd.args.get(1).map(String::as_str) == Some("ipv4"))
+            .filter_map(|cmd| {
+                cmd.args
+                    .iter()
+                    .find_map(|a| a.strip_prefix("prefix="))
+                    .and_then(|p| p.parse().ok())
+            })
+            .collect();
+        let v6_routes: Vec<IpNet> = route_plan
+            .up
+            .iter()
+            .filter(|cmd| cmd.args.get(1).map(String::as_str) == Some("ipv6"))
+            .filter_map(|cmd| {
+                cmd.args
+                    .iter()
+                    .find_map(|a| a.strip_prefix("prefix="))
+                    .and_then(|p| p.parse().ok())
+            })
+            .collect();
+
+        // /1 split-default routes must not wipe out Billow's IPv4/IPv6 TUN coverage.
+        assert!(v4_routes.iter().any(|r| r.contains("1.1.1.1".parse().unwrap())));
+        assert!(v4_routes.iter().any(|r| r.contains("203.0.113.5".parse().unwrap())));
+        assert!(v6_routes
+            .iter()
+            .any(|r| r.contains("2606:4700:4700::1111".parse().unwrap())));
+        assert!(v6_routes
+            .iter()
+            .any(|r| r.contains("fc00::1".parse().unwrap())));
+        // The VPN's actual tunnel subnets are still excluded.
+        assert!(!v4_routes.iter().any(|r| r.contains("10.8.0.5".parse().unwrap())));
+        assert!(!v6_routes.iter().any(|r| r.contains("fd00:8::5".parse().unwrap())));
     }
 }

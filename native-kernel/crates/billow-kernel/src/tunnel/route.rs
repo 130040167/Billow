@@ -39,6 +39,7 @@ pub(crate) struct RoutedTcp {
 /// A refused flow with the reason the extension logs and reports.
 pub(crate) struct RouteFailure {
     pub reason: String,
+    pub udp_unsupported: bool,
 }
 
 /// The destination a device flow asks for: the packet address, mapped back
@@ -88,6 +89,39 @@ pub(crate) fn is_protected_dns_port(port: u16) -> bool {
     port == 53 || port == 853
 }
 
+fn is_direct_selected(selected: &Selected) -> bool {
+    match selected {
+        Selected::Direct => true,
+        Selected::Proxy { proxy, .. } => matches!(proxy.protocol, Protocol::Direct),
+        _ => false,
+    }
+}
+
+/// Enforce R2's never-direct-on-53/853 redline across both primary and backup
+/// candidates of a [`DialPlan`]. Returns `Err(port)` if `primary` is DIRECT;
+/// otherwise strips any DIRECT `backup` candidate so Smart/race fallback can
+/// never leak DNS traffic directly.
+pub(crate) fn enforce_dns_port_policy(
+    plan: &mut DialPlan,
+    port: u16,
+    never_direct_dns_ports: bool,
+) -> Result<(), u16> {
+    if !never_direct_dns_ports || !is_protected_dns_port(port) {
+        return Ok(());
+    }
+    if is_direct_selected(&plan.primary.selected) {
+        return Err(port);
+    }
+    if plan
+        .backup
+        .as_ref()
+        .is_some_and(|backup| is_direct_selected(&backup.selected))
+    {
+        plan.backup = None;
+    }
+    Ok(())
+}
+
 /// Rule decision plus group resolution for `target`.
 pub(super) async fn decide_udp(
     policy: RuleDialPolicy<'_>,
@@ -97,38 +131,46 @@ pub(super) async fn decide_udp(
 ) -> Result<(DialPlan, RuleChoice), RouteFailure> {
     let (rule, plan) = policy.evaluate(target, cached_owner).await;
     if matches!(rule.action, Action::Reject | Action::RejectDrop) {
-        return Err(RouteFailure { reason: format!("{rule} (rule)") });
-    }
-    let plan = plan.map_err(|error| RouteFailure {
-        reason: format!("group resolution for {rule}: {error}"),
-    })?;
-    let candidate = &plan.primary;
-    let is_direct = match &candidate.selected {
-        Selected::Direct => true,
-        Selected::Proxy { proxy, .. } => matches!(proxy.protocol, Protocol::Direct),
-        _ => false,
-    };
-    if never_direct_dns_ports && is_direct && is_protected_dns_port(target.port) {
         return Err(RouteFailure {
-            reason: format!(
-                "{rule} (DNS port {} direct bypass forbidden)",
-                target.port
-            ),
+            reason: format!("{rule} (rule)"),
+            udp_unsupported: false,
         });
     }
+    let mut plan = plan.map_err(|error| {
+        let udp_unsupported = matches!(
+            error,
+            crate::groups::GroupError::UdpDisabled
+                | crate::groups::GroupError::SmartUdpDisabled(_)
+        );
+        RouteFailure {
+            reason: format!("group resolution for {rule}: {error}"),
+            udp_unsupported,
+        }
+    })?;
+    if let Err(port) = enforce_dns_port_policy(&mut plan, target.port, never_direct_dns_ports) {
+        return Err(RouteFailure {
+            reason: format!("{rule} (DNS port {port} direct bypass forbidden)"),
+            udp_unsupported: false,
+        });
+    }
+    let candidate = &plan.primary;
     let refusal = match &candidate.selected {
-        Selected::Reject => Some("group member: REJECT".to_owned()),
-        Selected::RejectDrop => Some("group member: REJECT-DROP".to_owned()),
+        Selected::Reject => Some(("group member: REJECT".to_owned(), false)),
+        Selected::RejectDrop => Some(("group member: REJECT-DROP".to_owned(), false)),
         _ if candidate.selected.proxy_protocol().is_some_and(Protocol::closes_stream) => {
-            Some(format!("group member: {}", candidate.leaf))
+            Some((format!("group member: {}", candidate.leaf), false))
         }
-        _ if rule.matched_rule() && policy.groups.path_disables_udp(&candidate.path) => {
-            Some(format!("group {} sets disable-udp", candidate.path.join("->")))
-        }
+        _ if rule.matched_rule() && policy.groups.path_disables_udp(&candidate.path) => Some((
+            format!("group {} sets disable-udp", candidate.path.join("->")),
+            true,
+        )),
         _ => None,
     };
-    if let Some(reason) = refusal {
-        return Err(RouteFailure { reason: format!("{rule} ({reason})") });
+    if let Some((reason, udp_unsupported)) = refusal {
+        return Err(RouteFailure {
+            reason: format!("{rule} ({reason})"),
+            udp_unsupported,
+        });
     }
     Ok((plan, rule.choice()))
 }
@@ -154,18 +196,12 @@ pub(crate) async fn dial_tcp(
     if matches!(decision.action, Action::Reject | Action::RejectDrop) {
         return Err(TcpRouteFailure::Refused(format!("{decision} (rule)")));
     }
-    let plan = plan.map_err(|error| {
+    let mut plan = plan.map_err(|error| {
         TcpRouteFailure::Refused(format!("group resolution for {decision}: {error}"))
     })?;
-    let is_direct = match &plan.primary.selected {
-        Selected::Direct => true,
-        Selected::Proxy { proxy, .. } => matches!(proxy.protocol, Protocol::Direct),
-        _ => false,
-    };
-    if never_direct_dns_ports && is_direct && is_protected_dns_port(target.port) {
+    if let Err(port) = enforce_dns_port_policy(&mut plan, target.port, never_direct_dns_ports) {
         return Err(TcpRouteFailure::Refused(format!(
-            "{decision} (DNS port {} direct bypass forbidden)",
-            target.port
+            "{decision} (DNS port {port} direct bypass forbidden)"
         )));
     }
     match plan.primary.selected {

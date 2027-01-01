@@ -3311,6 +3311,25 @@ async fn select_udp_plan(
             if route::is_protected_dns_port(dst.port()) && inner.never_direct_dns_ports() {
                 inner.stats.dns_bypass_blocked.fetch_add(1, Ordering::Relaxed);
             }
+            if dst.port() == 443 && failure.udp_unsupported {
+                let rule_allow = inner.quic_allow_override(target, true);
+                match crate::sniff::decide_quic_443(
+                    443,
+                    true,
+                    inner.drop_quic_by_default(),
+                    rule_allow,
+                    false,
+                ) {
+                    crate::sniff::QuicDecision::DropFallback => {
+                        inner.stats.quic_dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    crate::sniff::QuicDecision::DropUdpUnsupported => {
+                        inner.stats.unsupported_protocols.fetch_add(1, Ordering::Relaxed);
+                        inner.stats.quic_dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    crate::sniff::QuicDecision::Allow => {}
+                }
+            }
             tracing::info!(%dst, reason = %failure.reason, "tunnel UDP refused");
             inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
             None
@@ -3621,22 +3640,33 @@ async fn forward_routed_udp(
         Some(proxy) => {
             if datagram.dst.port() == 443 {
                 let rule_allow = inner.quic_allow_override(&target, true);
+                let upstream_supports_udp = udp::protocol_supports_udp(&proxy.protocol);
                 match crate::sniff::decide_quic_443(
                     443,
                     true,
                     inner.drop_quic_by_default(),
                     rule_allow,
-                    true,
+                    upstream_supports_udp,
                 ) {
                     crate::sniff::QuicDecision::Allow => {}
-                    crate::sniff::QuicDecision::DropFallback
-                    | crate::sniff::QuicDecision::DropUdpUnsupported => {
+                    crate::sniff::QuicDecision::DropFallback => {
                         inner.stats.quic_dropped.fetch_add(1, Ordering::Relaxed);
                         inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
                         tracing::debug!(
                             dst = %datagram.dst,
                             proxy = %proxy.name,
                             "tunnel UDP/443 QUIC dropped for TCP fallback"
+                        );
+                        return false;
+                    }
+                    crate::sniff::QuicDecision::DropUdpUnsupported => {
+                        inner.note_udp_unsupported(&proxy.name, proxy.type_name());
+                        inner.stats.quic_dropped.fetch_add(1, Ordering::Relaxed);
+                        inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(
+                            dst = %datagram.dst,
+                            proxy = %proxy.name,
+                            "tunnel UDP/443 QUIC dropped because upstream proxy does not support UDP"
                         );
                         return false;
                     }

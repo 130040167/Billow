@@ -252,7 +252,7 @@ struct ActivityEntry {
 
 struct TrackerState {
     live: LruCache<u32, LiveEntry>,
-    tombstones: LruCache<u32, TombstoneEntry>,
+    tombstones: LruCache<ProcessKey, TombstoneEntry>,
     sessions: HashMap<String, CliSession>,
     activity: HashMap<ProcessKey, ActivityEntry>,
 }
@@ -311,12 +311,45 @@ impl ProcessLineageTracker {
             meta.redacted_cmdline = meta.cmdline.as_deref().map(redact_cmdline);
         }
         let pid = meta.pid;
-        if let Some(existing) = state.live.get_mut(&pid) {
-            if existing.meta.creation_time == meta.creation_time || meta.creation_time == 0 {
+        let promote_existing = match state.live.get_mut(&pid) {
+            Some(existing)
+                if existing.meta.creation_time == meta.creation_time
+                    || meta.creation_time == 0
+                    || existing.meta.creation_time == 0 =>
+            {
+                if meta.creation_time == 0 {
+                    meta.creation_time = existing.meta.creation_time;
+                }
                 existing.meta = meta;
                 existing.last_seen = now;
                 return;
             }
+            Some(existing) if existing.meta.creation_time > meta.creation_time => {
+                // Out-of-order observation of an older exited process after PID
+                // reuse: keep the newer live process and preserve the older
+                // instance in the tombstone cache if absent.
+                let old_key = meta.key();
+                if state.tombstones.peek(&old_key).is_none() {
+                    state.tombstones.put(
+                        old_key,
+                        TombstoneEntry {
+                            meta,
+                            exited_at: now,
+                            rule_id: None,
+                            target: None,
+                            origin: MatchOrigin::Default,
+                            session_id: None,
+                            job_id: None,
+                        },
+                    );
+                }
+                return;
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if promote_existing {
+            Self::promote_to_tombstone_locked(state, pid, now);
         }
         state.live.put(
             pid,
@@ -342,8 +375,9 @@ impl ProcessLineageTracker {
 
     fn promote_to_tombstone_locked(state: &mut TrackerState, pid: u32, now: Instant) {
         if let Some(entry) = state.live.pop(&pid) {
+            let key = entry.meta.key();
             state.tombstones.put(
-                pid,
+                key,
                 TombstoneEntry {
                     meta: entry.meta,
                     exited_at: now,
@@ -379,13 +413,29 @@ impl ProcessLineageTracker {
                 return;
             }
         }
-        if let Some(entry) = state.tombstones.get_mut(&key.pid) {
-            if entry.meta.creation_time == key.creation_time || key.creation_time == 0 {
-                entry.rule_id = rule_id;
-                entry.target = target;
-                entry.origin = origin;
-                entry.session_id = session_id;
-                entry.job_id = job_id;
+        if let Some(entry) = state.tombstones.get_mut(&key) {
+            entry.rule_id = rule_id;
+            entry.target = target;
+            entry.origin = origin;
+            entry.session_id = session_id;
+            entry.job_id = job_id;
+            return;
+        }
+        if key.creation_time == 0 {
+            let latest_key = state
+                .tombstones
+                .iter()
+                .filter(|(k, _)| k.pid == key.pid)
+                .map(|(&k, _)| k)
+                .max_by_key(|k| k.creation_time);
+            if let Some(tomb_key) = latest_key {
+                if let Some(entry) = state.tombstones.get_mut(&tomb_key) {
+                    entry.rule_id = rule_id;
+                    entry.target = target;
+                    entry.origin = origin;
+                    entry.session_id = session_id;
+                    entry.job_id = job_id;
+                }
             }
         }
     }
@@ -564,11 +614,19 @@ impl ProcessLineageTracker {
             if should_promote {
                 Self::promote_to_tombstone_locked(&mut state, ppid, now);
             }
-            if let Some(tomb) = state.tombstones.get(&ppid).cloned() {
-                if tomb.meta.creation_time == 0
-                    || child_creation_time == 0
-                    || tomb.meta.creation_time <= child_creation_time
-                {
+            let best_tomb_key = state
+                .tombstones
+                .iter()
+                .filter(|(k, _)| {
+                    k.pid == ppid
+                        && (k.creation_time == 0
+                            || child_creation_time == 0
+                            || k.creation_time <= child_creation_time)
+                })
+                .map(|(&k, _)| k)
+                .max_by_key(|k| k.creation_time);
+            if let Some(tomb_key) = best_tomb_key {
+                if let Some(tomb) = state.tombstones.get(&tomb_key).cloned() {
                     if inherited_rule.is_none() {
                         if let Some(rule_id) = &tomb.rule_id {
                             inherited_rule = Some((
@@ -591,13 +649,18 @@ impl ProcessLineageTracker {
 
         // Strict priority adjudication for registered Job / CLI / Shim sessions:
         // 1) Active Windows nested Job Object match (strict sessions win ties,
-        //    then newest session).
+        //    then newest session, then deterministic `session_id` tie-breaker).
         // 2) Direct or ancestor CLI / Shim session match (closest ancestor wins;
-        //    strict wins ties).
+        //    strict wins ties, then newest session, then `session_id`).
         let mut best_job: Option<&CliSession> = None;
         for session in state.sessions.values() {
             let Some(job_id) = session.job_id.as_deref() else { continue };
-            let matched = in_job(leaf.pid, job_id)
+            let is_session_root = leaf.pid == session.root_pid
+                && (session.root_creation_time == 0
+                    || leaf.creation_time == 0
+                    || leaf.creation_time == session.root_creation_time);
+            let matched = ((is_session_root || session.inherit_children)
+                && in_job(leaf.pid, job_id))
                 || chain.iter().enumerate().any(|(depth, node)| {
                     (depth == 0 || session.inherit_children)
                         && node.pid == session.root_pid
@@ -609,7 +672,8 @@ impl ProcessLineageTracker {
                 let replace = match best_job {
                     None => true,
                     Some(prev) => {
-                        (session.strict, session.created_at_ms) > (prev.strict, prev.created_at_ms)
+                        (session.strict, session.created_at_ms, session.session_id.as_str())
+                            > (prev.strict, prev.created_at_ms, prev.session_id.as_str())
                     }
                 };
                 if replace {
@@ -645,8 +709,17 @@ impl ProcessLineageTracker {
                         None => true,
                         Some((prev_depth, prev)) => {
                             // Closer ancestor wins; at equal depth strict wins.
-                            (std::cmp::Reverse(depth), session.strict, session.created_at_ms)
-                                > (std::cmp::Reverse(prev_depth), prev.strict, prev.created_at_ms)
+                            (
+                                std::cmp::Reverse(depth),
+                                session.strict,
+                                session.created_at_ms,
+                                session.session_id.as_str(),
+                            ) > (
+                                std::cmp::Reverse(prev_depth),
+                                prev.strict,
+                                prev.created_at_ms,
+                                prev.session_id.as_str(),
+                            )
                         }
                     };
                     if replace {
@@ -699,15 +772,15 @@ impl ProcessLineageTracker {
     }
 
     fn prune_expired_tombstones_locked(state: &mut TrackerState, now: Instant, ttl: Duration) {
-        let expired: Vec<u32> = state
+        let expired: Vec<ProcessKey> = state
             .tombstones
             .iter()
-            .filter_map(|(&pid, entry)| {
-                (now.saturating_duration_since(entry.exited_at) >= ttl).then_some(pid)
+            .filter_map(|(&key, entry)| {
+                (now.saturating_duration_since(entry.exited_at) >= ttl).then_some(key)
             })
             .collect();
-        for pid in expired {
-            if let Some(removed) = state.tombstones.pop(&pid) {
+        for key in expired {
+            if let Some(removed) = state.tombstones.pop(&key) {
                 state.activity.remove(&removed.meta.key());
             }
         }
@@ -733,7 +806,7 @@ impl ProcessLineageTracker {
         }
 
         let mut nodes: BTreeMap<ProcessKey, RawNode> = BTreeMap::new();
-        let mut pid_to_key: HashMap<u32, ProcessKey> = HashMap::new();
+        let mut pid_to_keys: HashMap<u32, Vec<ProcessKey>> = HashMap::new();
 
         for (_, entry) in state.live.iter() {
             let key = entry.meta.key();
@@ -751,7 +824,7 @@ impl ProcessLineageTracker {
                     top_domains: top_domains_for(act),
                 },
             );
-            pid_to_key.insert(entry.meta.pid, key);
+            pid_to_keys.entry(entry.meta.pid).or_default().push(key);
         }
         for (_, entry) in state.tombstones.iter() {
             let key = entry.meta.key();
@@ -772,29 +845,37 @@ impl ProcessLineageTracker {
                     top_domains: top_domains_for(act),
                 },
             );
-            pid_to_key.entry(entry.meta.pid).or_insert(key);
+            pid_to_keys.entry(entry.meta.pid).or_default().push(key);
         }
 
-        // Link children to their parent key (respecting creation_time ordering
-        // and preventing cycles).
+        // Link children to their matching parent instance (selecting the latest
+        // instance of `ppid` created at or before the child so PID reuse keeps
+        // surviving descendants attached to their tombstone parent).
         let mut children_map: HashMap<ProcessKey, Vec<ProcessKey>> = HashMap::new();
         let mut has_parent: HashSet<ProcessKey> = HashSet::new();
         for (&key, node) in &nodes {
             let Some(ppid) = node.meta.ppid.filter(|&p| p != 0 && p != key.pid) else {
                 continue;
             };
-            let Some(&parent_key) = pid_to_key.get(&ppid) else {
+            let Some(candidates) = pid_to_keys.get(&ppid) else {
                 continue;
             };
-            if parent_key == key {
+            let parent_key = candidates
+                .iter()
+                .copied()
+                .filter(|&candidate| {
+                    candidate != key
+                        && (candidate.creation_time == 0
+                            || key.creation_time == 0
+                            || candidate.creation_time <= key.creation_time)
+                })
+                .max_by_key(|&candidate| {
+                    let is_live = nodes.get(&candidate).is_some_and(|n| !n.tombstone);
+                    (candidate.creation_time, is_live)
+                });
+            let Some(parent_key) = parent_key else {
                 continue;
-            }
-            if parent_key.creation_time != 0
-                && key.creation_time != 0
-                && parent_key.creation_time > key.creation_time
-            {
-                continue;
-            }
+            };
             children_map.entry(parent_key).or_default().push(key);
             has_parent.insert(key);
         }
@@ -1183,5 +1264,154 @@ mod tests {
         std::thread::sleep(Duration::from_millis(10));
         let snap = tracker.snapshot_tree();
         assert_eq!(snap.total_nodes, 0);
+    }
+
+    #[test]
+    fn pid_reuse_promotes_old_live_entry_to_tombstone_and_preserves_tree() {
+        let tracker = ProcessLineageTracker::new();
+        let ide = meta(100, 1000, Some(1), "cursor.exe");
+        let shell = meta(200, 2000, Some(100), "cmd.exe");
+        let grandchild = meta(300, 3000, Some(200), "mcp-server.exe");
+        let reused_pid = meta(200, 9000, Some(1), "unrelated.exe");
+
+        tracker.observe_live(ide.clone());
+        tracker.observe_live(shell.clone());
+        tracker.record_rule_match(
+            ide.key(),
+            Some("rule-cursor".into()),
+            Some("JP-Group".into()),
+            MatchOrigin::Direct,
+            None,
+            None,
+        );
+        tracker.record_rule_match(
+            shell.key(),
+            Some("rule-shell".into()),
+            Some("JP-Group".into()),
+            MatchOrigin::Parent,
+            None,
+            None,
+        );
+
+        // Intermediate shell exits without an explicit mark_exited call, and
+        // Windows immediately reuses PID 200 for an unrelated process.
+        tracker.observe_live(reused_pid.clone());
+
+        // Surviving grandchild resolves its lineage: OS sees reused PID 200
+        // (creation_time 9000 > 3000), so resolver must bridge via the
+        // auto-promoted tombstone (200, 2000) -> ide (100, 1000).
+        let lineage = tracker.resolve_lineage_with(
+            grandchild.clone(),
+            |pid| match pid {
+                200 => Some(reused_pid.clone()),
+                100 => Some(ide.clone()),
+                _ => None,
+            },
+            |_, _| false,
+        );
+        assert_eq!(lineage.chain.len(), 3);
+        assert_eq!(lineage.chain[0].pid, 300);
+        assert_eq!(lineage.chain[1].pid, 200);
+        assert_eq!(lineage.chain[1].creation_time, 2000);
+        assert!(lineage.chain[1].tombstone);
+        assert_eq!(lineage.chain[2].pid, 100);
+        assert_eq!(lineage.matched_rule_id.as_deref(), Some("rule-shell"));
+        assert_eq!(lineage.origin, MatchOrigin::Tombstone);
+
+        // Process tree snapshot must attach grandchild (300, 3000) under
+        // tombstone shell (200, 2000) under ide (100, 1000), while keeping
+        // reused unrelated.exe (200, 9000) as a separate root!
+        let snap = tracker.snapshot_tree();
+        assert_eq!(snap.total_nodes, 4);
+        let ide_tree = snap
+            .trees
+            .iter()
+            .find(|n| n.pid == 100 && n.creation_time == 1000)
+            .expect("ide root present");
+        assert_eq!(ide_tree.children.len(), 1);
+        let shell_node = &ide_tree.children[0];
+        assert_eq!(shell_node.pid, 200);
+        assert_eq!(shell_node.creation_time, 2000);
+        assert!(shell_node.tombstone);
+        assert_eq!(shell_node.children.len(), 1);
+        assert_eq!(shell_node.children[0].pid, 300);
+        assert!(!shell_node.children[0].tombstone);
+
+        let unrelated_tree = snap
+            .trees
+            .iter()
+            .find(|n| n.pid == 200 && n.creation_time == 9000)
+            .expect("reused PID present as separate root");
+        assert!(!unrelated_tree.tombstone);
+        assert!(unrelated_tree.children.is_empty());
+    }
+
+    #[test]
+    fn job_session_respects_no_children_and_deterministic_tie_breaker() {
+        let tracker = ProcessLineageTracker::new();
+        let parent = meta(100, 1000, Some(1), "cli-root.exe");
+        let child = meta(300, 3000, Some(100), "spawned.exe");
+
+        // Job session with inherit_children = false must only match root_pid,
+        // NOT a child even if Windows reports the child inside the Job object.
+        tracker.register_session(CliSession {
+            session_id: "job-no-children".into(),
+            root_pid: 100,
+            root_creation_time: 1000,
+            job_id: Some("job-nc".into()),
+            origin: MatchOrigin::Job,
+            target: Some("ProxyNoChildren".into()),
+            strict: true,
+            fail_closed: true,
+            allow_quic: false,
+            inherit_children: false,
+            bypass_tailscale: false,
+            bypass_lan: false,
+            rule_id: None,
+            created_at_ms: 100,
+        });
+
+        let child_lineage = tracker.resolve_lineage_with(
+            child.clone(),
+            |pid| (pid == 100).then(|| parent.clone()),
+            |_, job| job == "job-nc",
+        );
+        assert_ne!(child_lineage.origin, MatchOrigin::Job);
+        assert!(child_lineage.session_id.is_none());
+
+        let root_lineage = tracker.resolve_lineage_with(
+            parent.clone(),
+            |_| None,
+            |pid, job| pid == 100 && job == "job-nc",
+        );
+        assert_eq!(root_lineage.origin, MatchOrigin::Job);
+        assert_eq!(root_lineage.session_id.as_deref(), Some("job-no-children"));
+
+        // Equal strictness + equal created_at_ms must pick deterministically by session_id.
+        let tracker2 = ProcessLineageTracker::new();
+        for sid in ["job-a", "job-z", "job-m"] {
+            tracker2.register_session(CliSession {
+                session_id: sid.into(),
+                root_pid: 100,
+                root_creation_time: 1000,
+                job_id: Some(format!("handle-{sid}")),
+                origin: MatchOrigin::Job,
+                target: Some(format!("Target-{sid}")),
+                strict: true,
+                fail_closed: true,
+                allow_quic: false,
+                inherit_children: true,
+                bypass_tailscale: false,
+                bypass_lan: false,
+                rule_id: None,
+                created_at_ms: 500,
+            });
+        }
+        let resolved = tracker2.resolve_lineage_with(
+            child,
+            |pid| (pid == 100).then(|| parent.clone()),
+            |_, _| true,
+        );
+        assert_eq!(resolved.session_id.as_deref(), Some("job-z"));
     }
 }

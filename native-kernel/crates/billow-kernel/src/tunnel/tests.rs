@@ -1182,3 +1182,261 @@ async fn quic_443_default_drop_and_per_rule_allow_hook() {
     tunnel.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn never_direct_dns_ports_strips_direct_backup_candidate() {
+    let dir = std::env::temp_dir().join(format!("billow-dns-backup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = concat!(
+        "mixed-port: 0\n",
+        "proxies:\n",
+        "  - {name: p1, type: socks5, server: 127.0.0.1, port: 1, udp: true}\n",
+        "  - {name: p2, type: socks5, server: 127.0.0.1, port: 2, udp: true}\n",
+        "  - {name: p-direct, type: direct}\n",
+        "proxy-groups:\n",
+        "  - name: SmartMix\n",
+        "    type: smart\n",
+        "    proxies: [p1, DIRECT]\n",
+        "rules:\n",
+        "  - DST-PORT,5301,p1\n",
+        "  - DST-PORT,5302,p2\n",
+        "  - DST-PORT,5303,DIRECT\n",
+        "  - DST-PORT,5304,p-direct\n",
+        "  - MATCH,SmartMix\n",
+    );
+    let tunnel = Tunnel::start(
+        yaml,
+        dir.clone(),
+        TunnelOptions {
+            never_direct_dns_ports: true,
+            ..TunnelOptions::default()
+        },
+        None,
+    )
+    .expect("tunnel starts");
+    let session = tunnel.inner.session().unwrap();
+
+    let candidate_for_port = |port: u16| {
+        let session = session.clone();
+        async move {
+            let mut target = route::device_target(
+                &session,
+                SocketAddr::from(([8, 8, 8, 8], port)),
+                SocketAddr::from(([198, 18, 0, 2], 53_000)),
+                NetworkKind::Udp,
+                0,
+                "",
+                Some(IpAddr::from([8, 8, 8, 8])),
+            );
+            route::decide_udp(session.rule_policy(), &mut target, None, false)
+                .await
+                .ok()
+                .expect("plan resolves")
+                .0
+                .primary
+        }
+    };
+
+    let c_p1 = candidate_for_port(5301).await;
+    let c_p2 = candidate_for_port(5302).await;
+    let c_direct = candidate_for_port(5303).await;
+    let c_proto_direct = candidate_for_port(5304).await;
+
+    // 1) Unit check on enforce_dns_port_policy: proxy primary + DIRECT / Protocol::Direct backup.
+    for port in [53u16, 853u16] {
+        let mut plan_direct_backup = crate::groups::DialPlan {
+            primary: c_p1.clone(),
+            backup: Some(c_direct.clone()),
+        };
+        assert!(route::enforce_dns_port_policy(&mut plan_direct_backup, port, true).is_ok());
+        assert!(
+            plan_direct_backup.backup.is_none(),
+            "DIRECT backup must be stripped on protected DNS port {port}"
+        );
+
+        let mut plan_proto_direct_backup = crate::groups::DialPlan {
+            primary: c_p1.clone(),
+            backup: Some(c_proto_direct.clone()),
+        };
+        assert!(route::enforce_dns_port_policy(&mut plan_proto_direct_backup, port, true).is_ok());
+        assert!(
+            plan_proto_direct_backup.backup.is_none(),
+            "Protocol::Direct proxy backup must be stripped on protected DNS port {port}"
+        );
+
+        // Non-DIRECT proxy backup must be preserved.
+        let mut proxy_backup_plan = crate::groups::DialPlan {
+            primary: c_p1.clone(),
+            backup: Some(c_p2.clone()),
+        };
+        assert!(route::enforce_dns_port_policy(&mut proxy_backup_plan, port, true).is_ok());
+        assert!(proxy_backup_plan.backup.is_some());
+    }
+
+    // Non-DNS port keeps DIRECT backup intact.
+    let mut https_plan = crate::groups::DialPlan {
+        primary: c_p1.clone(),
+        backup: Some(c_direct.clone()),
+    };
+    assert!(route::enforce_dns_port_policy(&mut https_plan, 443, true).is_ok());
+    assert!(https_plan.backup.is_some());
+
+    // 2) End-to-end Smart group decide_udp on port 53/853 never exposes DIRECT
+    // in either primary or backup.
+    for port in [53u16, 853u16] {
+        let mut target = route::device_target(
+            &session,
+            SocketAddr::from(([8, 8, 8, 8], port)),
+            SocketAddr::from(([198, 18, 0, 2], 53_000)),
+            NetworkKind::Udp,
+            0,
+            "",
+            Some(IpAddr::from([8, 8, 8, 8])),
+        );
+        if let Ok((plan, _)) = route::decide_udp(session.rule_policy(), &mut target, None, true).await {
+            assert!(!matches!(plan.primary.selected, crate::groups::Selected::Direct));
+            assert!(
+                !plan
+                    .backup
+                    .as_ref()
+                    .is_some_and(|b| matches!(b.selected, crate::groups::Selected::Direct)),
+                "decide_udp must never return a DIRECT backup for port {port}"
+            );
+        }
+    }
+
+    tunnel.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn quic_443_drops_when_upstream_proxy_does_not_support_udp() {
+    let dir = std::env::temp_dir().join(format!("billow-quic-noudp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = concat!(
+        "mixed-port: 0\n",
+        "proxies:\n",
+        "  - {name: zt, type: zerotier, network: 8056c2e21c000001, udp: true}\n",
+        "  - {name: socks-udp, type: socks5, server: 127.0.0.1, port: 1, udp: true}\n",
+        "  - {name: socks-tcp, type: socks5, server: 127.0.0.1, port: 2, udp: false}\n",
+        "  - {name: http-p, type: http, server: 127.0.0.1, port: 3}\n",
+        "proxy-groups:\n",
+        "  - name: SmartTcpOnly\n",
+        "    type: smart\n",
+        "    proxies: [socks-tcp]\n",
+        "rules:\n",
+        "  - DST-PORT,443,zt\n",
+        "  - MATCH,SmartTcpOnly\n",
+    );
+    let tunnel = Tunnel::start(
+        yaml,
+        dir.clone(),
+        TunnelOptions {
+            // Even when QUIC is allowed by policy, an upstream without tunnel UDP
+            // transport must hit QuicDecision::DropUdpUnsupported and record both
+            // quic_dropped and unsupported_protocols counters.
+            drop_quic_by_default: false,
+            ..TunnelOptions::default()
+        },
+        None,
+    )
+    .expect("tunnel starts");
+
+    // 1) Direct unit check on protocol_supports_udp helper.
+    let session = tunnel.inner.session().unwrap();
+    for (name, expected) in [
+        ("socks-udp", true),
+        ("socks-tcp", false),
+        ("http-p", false),
+        ("zt", false),
+    ] {
+        let proxy = session
+            .runtime
+            .config
+            .proxies
+            .iter()
+            .find(|p| p.name == name)
+            .expect(name);
+        assert_eq!(
+            udp::protocol_supports_udp(&proxy.protocol),
+            expected,
+            "protocol_supports_udp mismatch for {name}"
+        );
+    }
+
+    // 2) End-to-end forward_routed_udp path: ZeroTier advertises udp_enabled=true
+    // at config/group level so it reaches forward_routed_udp, where
+    // protocol_supports_udp returns false -> QuicDecision::DropUdpUnsupported.
+    let quic_pkt = ipstack::build_udp_packet(
+        IpAddr::from([198, 18, 0, 2]),
+        IpAddr::from([93, 184, 216, 34]),
+        52_100,
+        443,
+        b"quic-over-non-udp-tunnel-proxy",
+        64,
+    )
+    .unwrap();
+    assert_eq!(tunnel.ingest(&quic_pkt), Ingest::Accepted);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tunnel.stats().quic_dropped == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stats = tunnel.stats();
+    assert_eq!(stats.quic_dropped, 1);
+    assert_eq!(stats.unsupported_protocols, 1);
+
+    tunnel.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn quic_443_drops_when_group_disables_udp() {
+    let dir = std::env::temp_dir().join(format!("billow-quic-noudp-grp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = concat!(
+        "mixed-port: 0\n",
+        "proxies:\n",
+        "  - {name: socks-udp, type: socks5, server: 127.0.0.1, port: 1, udp: true}\n",
+        "proxy-groups:\n",
+        "  - name: NoUdpGroup\n",
+        "    type: smart\n",
+        "    disable-udp: true\n",
+        "    proxies: [socks-udp]\n",
+        "rules:\n",
+        "  - MATCH,NoUdpGroup\n",
+    );
+    let tunnel = Tunnel::start(
+        yaml,
+        dir.clone(),
+        TunnelOptions {
+            drop_quic_by_default: false,
+            ..TunnelOptions::default()
+        },
+        None,
+    )
+    .expect("tunnel starts");
+
+    let quic_pkt = ipstack::build_udp_packet(
+        IpAddr::from([198, 18, 0, 2]),
+        IpAddr::from([93, 184, 216, 36]),
+        52_101,
+        443,
+        b"quic-over-disable-udp-group",
+        64,
+    )
+    .unwrap();
+    assert_eq!(tunnel.ingest(&quic_pkt), Ingest::Accepted);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tunnel.stats().quic_dropped == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stats = tunnel.stats();
+    assert_eq!(stats.quic_dropped, 1);
+    assert_eq!(stats.unsupported_protocols, 1);
+
+    tunnel.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
