@@ -202,27 +202,8 @@
   box-shadow: var(--card-shadow);
   transition: border-color var(--dur-base) var(--ease), box-shadow var(--dur-base) var(--ease);
 }
-/* Restrained top sheen that harmonizes with the active palette (never a harsh green bar) */
-.home-hero-card::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  right: 0;
-  left: 0;
-  height: 1.5px;
-  background: linear-gradient(90deg, transparent 0%, var(--hero-state-accent) 18%, var(--hero-state-accent) 82%, transparent 100%);
-  opacity: 0.32;
-  transition: background var(--dur-base) var(--ease), opacity var(--dur-base) var(--ease);
-  pointer-events: none;
-}
-.home-hero-card.state-idle::before {
-  opacity: 0;
-}
-.home-hero-card.state-bare::before {
-  opacity: 0.65;
-}
 
-/* Restrained festive red-gold ribbon & warm corner sheen for the New Year palette (R13). */
+/* Subtle warm gold corner sheen for the New Year palette (R13). */
 :root[data-palette='newyear'] .home-hero-card {
   background-image:
     radial-gradient(
@@ -231,16 +212,6 @@
       transparent 62%
     ),
     linear-gradient(180deg, var(--hero-state-tint) 0%, transparent 56%);
-}
-:root[data-palette='newyear'] .home-hero-card:is(.state-idle, .state-proxy, .state-tun)::before {
-  height: 2px;
-  background: linear-gradient(90deg, transparent 0%, var(--grad-a) 14%, var(--grad-b) 50%, var(--grad-a) 86%, transparent 100%);
-}
-:root[data-palette='newyear'] .home-hero-card.state-idle::before {
-  opacity: 0.42;
-}
-:root[data-palette='newyear'] .home-hero-card:is(.state-proxy, .state-tun)::before {
-  opacity: 0.78;
 }
 @media (prefers-contrast: more), (forced-colors: active) {
   :root[data-palette='newyear'] .home-hero-card {
