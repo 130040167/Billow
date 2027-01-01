@@ -191,6 +191,10 @@ cargo test --manifest-path native-kernel/Cargo.toml --locked   # 运行 Billow R
 
 浏览器预览支持在 URL 后追加 `?demo=ios`、`?demo=android` 预览移动端布局，或 `?demo=empty` 预览空状态引导。
 
+## 内核性能基准
+
+运行 `npm run bench:kernel -- --help` 查看参数。[横评指南](tool/kernel-performance/README.md)提供 Billow Rust、Mihomo、sing-box 和 Concord 的单独测试及同机对照命令，生成带版本号的 Markdown 报告和 JSON 数据。
+
 ## 致谢
 
 - [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)：Mihomo 版代理内核与生态规范

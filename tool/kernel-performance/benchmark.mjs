@@ -64,7 +64,8 @@ async function identifyInputs(paths) {
 }
 
 export async function startKernel(engine, mixedPort, configPath, dir, env = process.env) {
-  const args = CLI_PROFILES[engine.engine].runArgs(dir, configPath, mixedPort)
+  const profile = engine.profile ?? CLI_PROFILES[engine.engine]
+  const args = profile.runArgs(dir, configPath, mixedPort)
   const launchAt = performance.now()
   const child = spawn(engine.path, args, { cwd: dir, env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true })
   let stderr = ''
@@ -271,7 +272,7 @@ async function measureAction(port, fixture, action, wantedExit, expected) {
   return { acknowledgementMs, status: response.status, expectedResponse: response.ok === expected, firstRequest, toUsableMs: performance.now() - start }
 }
 
-async function measureSample(engine, fixture, workload, round) {
+export async function measureSample(engine, fixture, workload, round) {
   const dir = await mkdtemp(join(tmpdir(), 'billow-bench-'))
   const output = { engine: engine.id, round }
   let kernel
@@ -281,9 +282,9 @@ async function measureSample(engine, fixture, workload, round) {
     while (controller === mixed) controller = await reservePort()
     const secret = randomBytes(20).toString('hex')
     const settings = { mixed, controller, secret, upstream: fixture.primary.port, alternate: fixture.alternate.port, rules: workload.rules }
-    const configPath = join(dir, 'config.yaml')
-    const normalConfig = configText({ ...settings, rules: 0 })
-    const largeConfig = configText(settings)
+    const configPath = join(dir, engine.profile?.configName ?? 'config.yaml')
+    const render = engine.profile?.configText ?? configText
+    const largeConfig = render(settings)
     const start = async (config) => {
       await writeFile(configPath, config)
       kernel = await startKernel(engine, mixed, configPath, dir)
@@ -291,7 +292,24 @@ async function measureSample(engine, fixture, workload, round) {
       if (!request.ok) throw new Error(`proxy did not become usable: ${request.error}`)
       return { toUsableMs: performance.now() - kernel.launchAt, firstRequest: request }
     }
-    output.startup = await start(normalConfig)
+    if (workload.bulk) {
+      await start(largeConfig)
+      await delay(workload.idleMs)
+      const before = fixture.primary.counters.connections
+      output.rules = workload.rules
+      output.passes = []
+      for (const direction of round % 2 ? ['download', 'upload'] : ['upload', 'download']) {
+        const other = direction === 'download' ? 'upload' : 'download'
+        output.passes.push({
+          [direction]: await measureDirection(mixed, fixture, direction),
+          [other]: await measureDirection(mixed, fixture, other),
+        })
+      }
+      output.relayConnections = fixture.primary.counters.connections - before
+      output.running = !kernel.failure()
+      return output
+    }
+    output.startup = await start(render({ ...settings, rules: 0 }))
     output.startup.process = await sampleResources(kernel.pid, controller, secret)
     const stoppedAt = performance.now()
     output.stop = await kernel.stop()
@@ -310,15 +328,17 @@ async function measureSample(engine, fixture, workload, round) {
     output.lifecycle = []
     for (let cycle = 0; cycle < workload.cycles; cycle += 1) {
       const selection = await measureAction(mixed, fixture, () => control(controller, secret, '/proxies/benchmark', { method: 'PUT', body: { name: 'alternate' } }), 'alternate', true)
-      const badConfig = 'proxies: [\n'
-      const directConfig = configText({ ...settings, selection: 'primary' })
-      const reloadConfig = (payload) => control(controller, secret, '/configs?force=true', { method: 'PUT', body: { payload } })
-      const failedReload = await measureAction(mixed, fixture, () => reloadConfig(badConfig), 'alternate', false)
-      const reload = await measureAction(mixed, fixture, () => reloadConfig(directConfig), 'primary', true)
-      const restored = await reloadConfig(largeConfig)
+      const cycleResult = { selection }
+      if (engine.profile?.reload !== false) {
+        const directConfig = render({ ...settings, selection: 'primary' })
+        const reloadConfig = (payload) => control(controller, secret, '/configs?force=true', { method: 'PUT', body: { payload } })
+        cycleResult.failedReload = await measureAction(mixed, fixture, () => reloadConfig('proxies: [\n'), 'alternate', false)
+        cycleResult.reload = await measureAction(mixed, fixture, () => reloadConfig(directConfig), 'primary', true)
+        cycleResult.restoreStatus = (await reloadConfig(largeConfig)).status
+      }
       const reset = await measureAction(mixed, fixture, () => control(controller, secret, '/proxies/benchmark', { method: 'PUT', body: { name: 'primary' } }), 'primary', true)
       await delay(workload.idleMs)
-      output.lifecycle.push({ selection, failedReload, reload, restoreStatus: restored.status, reset, after: await resources() })
+      output.lifecycle.push({ ...cycleResult, reset, after: await resources() })
     }
     output.running = !kernel.failure()
   } catch (error) {

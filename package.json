@@ -10,6 +10,7 @@
     "build": "node tool/prepare_runtime.mjs && vue-tsc --noEmit && vite build",
     "prepare:runtime": "node tool/prepare_runtime.mjs --desktop",
     "test": "vitest run",
+    "bench:kernel": "node tool/kernel-performance/compare.mjs",
     "ui:shots": "node tool/ui-shots.mjs",
     "tauri": "tauri",
     "build:macos": "tauri build",
