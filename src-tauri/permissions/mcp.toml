@@ -32,3 +32,8 @@ commands.allow = ["mcp_audit_logs"]
 identifier = "allow-mcp-respond-confirmation"
 description = "Submits the user's approve/reject decision for a high-risk MCP confirmation modal."
 commands.allow = ["mcp_respond_confirmation"]
+
+[[permission]]
+identifier = "allow-mcp-pending-confirmations"
+description = "Lists currently pending high-risk MCP confirmation requests for lightweight window hydration."
+commands.allow = ["mcp_pending_confirmations"]

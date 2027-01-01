@@ -311,6 +311,83 @@ fn billow_server_mcp_default_off_and_headless_security_boundaries() {
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["error"]["code"], -32003);
 
+    // 7b. Tier 2 `billow_save_app_routing` MUST NOT alter `kill_switch` rules (P1 boundary).
+    let (st, _, body) = http_request(
+        mcp_addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &auth_header),
+        ],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "billow_save_app_routing",
+                "arguments": {
+                    "config": {
+                        "enabled": true,
+                        "rules": [{
+                            "id": "ks-attempt",
+                            "name": "Cursor",
+                            "enabled": true,
+                            "action": "proxy",
+                            "kill_switch": true,
+                            "process_paths": ["C:\\Apps\\Cursor.exe"]
+                        }]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    );
+    assert_eq!(st, 200);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["result"]["isError"], true);
+    assert!(
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Kill Switch")
+    );
+
+    // 7c. `billow_close_connections` handles both single `id` and all connections cleanly,
+    // and `billow_match_rule` maps `{host, port, network, process}` into `input`.
+    let (st, _, body) = http_request(
+        mcp_addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &auth_header),
+        ],
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"billow_close_connections","arguments":{"id":"conn-123"}}}"#,
+    );
+    assert_eq!(st, 200);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["result"]["isError"], false);
+
+    let (st, _, body) = http_request(
+        mcp_addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &auth_header),
+        ],
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"billow_match_rule","arguments":{"host":"example.com","port":443,"network":"tcp"}}}"#,
+    );
+    assert_eq!(st, 200);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    // Kernel is not connected in test, so it reports a kernel/profile error, NOT a parameter error!
+    let msg = v["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        !msg.contains("缺少") && !msg.contains("参数 input"),
+        "billow_match_rule parameter mapping failed: {body}"
+    );
+
     // 8. Audit log persisted and exposed via RPC.
     let (st, _, body) = http_request(
         web_addr,
@@ -324,10 +401,24 @@ fn billow_server_mcp_default_off_and_headless_security_boundaries() {
     );
     assert_eq!(st, 200);
     let logs: Vec<Value> = serde_json::from_str(&body).unwrap();
-    assert!(logs.len() >= 3);
-    assert_eq!(logs[0]["decision"], "denied_forbidden");
-    assert_eq!(logs[1]["decision"], "denied_headless");
-    assert_eq!(logs[2]["decision"], "denied_permission");
+    let decisions: Vec<&str> = logs
+        .iter()
+        .filter_map(|e| e["decision"].as_str())
+        .collect();
+    assert!(decisions.contains(&"executed"), "decisions={decisions:?}");
+    assert!(decisions.contains(&"error"), "decisions={decisions:?}");
+    assert!(
+        decisions.contains(&"denied_forbidden"),
+        "decisions={decisions:?}"
+    );
+    assert!(
+        decisions.contains(&"denied_headless"),
+        "decisions={decisions:?}"
+    );
+    assert!(
+        decisions.contains(&"denied_permission"),
+        "decisions={decisions:?}"
+    );
     assert!(dir.join("mcp-audit.jsonl").is_file());
 
     // 9. Resetting token immediately invalidates the old Bearer token (401).

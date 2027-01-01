@@ -255,6 +255,7 @@
     "allow-mcp-reset-token",
     "allow-mcp-audit-logs",
     "allow-mcp-respond-confirmation",
+    "allow-mcp-pending-confirmations",
     { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://github.com/sakullla/Billow" }, { "url": "https://tailscale.com/kb/1105/other-vpns" }] }
   ]
 }

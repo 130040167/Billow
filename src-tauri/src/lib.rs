@@ -11439,15 +11439,13 @@ fn emergency_unlock_all(app: AppHandle) -> Result<win_service::UnlockAllReport, 
             dirs.push(d);
         }
     }
-    let report = match win_service::unlock_all(&dirs) {
-        Ok(r) => r,
-        Err(_) => {
-            // Even when the Windows service is unavailable or on non-Windows,
-            // perform the persisted state reset so the user is never trapped.
-            let mut fallback = win_service::reset_persisted_state_for_unlock_all(&dirs);
-            win_service::finalize_unlock_all_messages(&mut fallback);
-            fallback
-        }
+    #[cfg(target_os = "windows")]
+    let report = win_service::unlock_all(&dirs)?;
+    #[cfg(not(target_os = "windows"))]
+    let report = {
+        let mut fallback = win_service::reset_persisted_state_for_unlock_all(&dirs);
+        win_service::finalize_unlock_all_messages(&mut fallback);
+        fallback
     };
 
     // Synchronize live in-memory settings (disable persistent KS, disable Block app rules,
@@ -11852,6 +11850,13 @@ fn mcp_respond_confirmation(
     Ok(store.server.confirm_gate().respond(request_id.trim(), approved))
 }
 
+#[tauri::command(async)]
+fn mcp_pending_confirmations(app: AppHandle) -> Vec<mcp::McpConfirmRequest> {
+    app.try_state::<McpStore>()
+        .map(|s| s.server.confirm_gate().list_pending())
+        .unwrap_or_default()
+}
+
 struct DesktopMcpBackend {
     app: AppHandle,
 }
@@ -11948,7 +11953,11 @@ impl mcp::McpBackend for DesktopMcpBackend {
                     let ProfileSession { book, runtime, .. } = s;
                     let r = book.rules(runtime);
                     let snap = book.snapshot();
-                    (r, snap.visual_rules, snap.settings.app_routing)
+                    (
+                        r,
+                        snap.visual_rules,
+                        mcp::sanitize_app_routing_for_mcp(snap.settings.app_routing),
+                    )
                 });
                 Ok(json!({
                     "rules": rules_snap,
@@ -12183,6 +12192,11 @@ impl mcp::McpBackend for DesktopMcpBackend {
                         .ok_or_else(|| "missing required parameter `config`".to_string())?,
                 )
                 .map_err(|e| format!("invalid app routing config: {e}"))?;
+                let current_cfg = with_profile(app, |s| s.book.snapshot().settings.app_routing);
+                mcp::validate_controlled_write_app_routing_no_kill_switch_change(
+                    &current_cfg,
+                    &cfg,
+                )?;
                 let snap = set_app_routing(app.clone(), cfg)?;
                 Ok(json!({ "ok": true, "ruleCount": snap.settings.app_routing.rules.len() }))
             }
@@ -12612,16 +12626,20 @@ fn dispatch_local_ipc_request(app: &AppHandle, raw: &str) -> Option<String> {
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("cli-{}-{}", root_pid, diagnostics::now_ms()));
-            let (endpoint, is_rust, tun_active, mixed_port) = with_profile(app, |s| {
-                let snap = s.book.snapshot();
-                (
-                    ProfileBook::controller_of(&mut s.runtime),
-                    s.book.engine() == Engine::Rust && snap.kernel_running,
-                    snap.tun && snap.connected,
-                    snap.mixed_port.unwrap_or(7890),
-                )
-            });
-            if is_rust && tun_active {
+            let (endpoint, kernel_running, is_rust, tun_active, mixed_port) =
+                with_profile(app, |s| {
+                    let snap = s.book.snapshot();
+                    (
+                        ProfileBook::controller_of(&mut s.runtime),
+                        snap.kernel_running && snap.connected,
+                        s.book.engine() == Engine::Rust && snap.kernel_running,
+                        snap.tun && snap.connected,
+                        snap.mixed_port.unwrap_or(7890),
+                    )
+                });
+            if !kernel_running && strict {
+                Err("严格模式（--strict）要求代理内核在线，当前内核未运行，已拒绝启动".to_string())
+            } else if is_rust && tun_active {
                 if let Some(ep) = endpoint {
                     let mut body = params.clone();
                     if let Some(obj) = body.as_object_mut() {
@@ -12630,18 +12648,32 @@ fn dispatch_local_ipc_request(app: &AppHandle, raw: &str) -> Option<String> {
                     let mut job_created = false;
                     #[cfg(target_os = "windows")]
                     if strict && root_pid > 0 {
-                        if win_service::create_session_job(&session_id, root_pid, true).is_ok() {
+                        if let Ok(job_status) =
+                            win_service::create_session_job(&session_id, root_pid, true)
+                        {
                             job_created = true;
+                            if let Some(obj) = body.as_object_mut() {
+                                obj.insert("job_id".to_string(), json!(job_status.session_id));
+                            }
                         }
                     }
-                    post_kernel_session_json(&ep, "POST", "/billow/sessions", Some(&body)).map(|mut v| {
-                        if let Some(obj) = v.as_object_mut() {
-                            obj.insert("mode".to_string(), json!("tun_session"));
-                            obj.insert("session_id".to_string(), json!(session_id));
-                            obj.insert("job_bound".to_string(), json!(job_created));
+                    match post_kernel_session_json(&ep, "POST", "/billow/sessions", Some(&body)) {
+                        Ok(mut v) => {
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.insert("mode".to_string(), json!("tun_session"));
+                                obj.insert("session_id".to_string(), json!(session_id));
+                                obj.insert("job_bound".to_string(), json!(job_created));
+                            }
+                            Ok(v)
                         }
-                        v
-                    })
+                        Err(err) => {
+                            #[cfg(target_os = "windows")]
+                            if job_created {
+                                let _ = win_service::release_session_job(&session_id, false);
+                            }
+                            Err(err)
+                        }
+                    }
                 } else {
                     Err("内核控制器未就绪".to_string())
                 }
@@ -13055,7 +13087,8 @@ pub fn run() {
             set_mcp_config,
             mcp_reset_token,
             mcp_audit_logs,
-            mcp_respond_confirmation
+            mcp_respond_confirmation,
+            mcp_pending_confirmations
         ])
         .setup(move |app| {
             #[cfg(target_os = "ios")]
@@ -14798,6 +14831,7 @@ rules:
             "mcp_reset_token",
             "mcp_audit_logs",
             "mcp_respond_confirmation",
+            "mcp_pending_confirmations",
         ] {
             assert!(
                 commands.iter().any(|cmd| cmd == required),

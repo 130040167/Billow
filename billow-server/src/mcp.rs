@@ -88,10 +88,17 @@ impl McpBackend for ServerMcpBackend {
             "billow_list_rules" => {
                 let rules = state.dispatch("kernel_rules", json!({}))?;
                 let snap = state.dispatch("profile_state", json!({}))?;
+                let app_routing = serde_json::from_value::<crate::app_rules::AppRoutingConfig>(
+                    snap["settings"]["app_routing"].clone(),
+                )
+                .map(mcp_core::sanitize_app_routing_for_mcp)
+                .ok()
+                .and_then(|cfg| serde_json::to_value(cfg).ok())
+                .unwrap_or_else(|| snap["settings"]["app_routing"].clone());
                 Ok(json!({
                     "rules": rules,
                     "visualRules": snap["visual_rules"],
-                    "appRouting": snap["settings"]["app_routing"],
+                    "appRouting": app_routing,
                 }))
             }
             "billow_get_traffic_stats" => {
@@ -130,7 +137,21 @@ impl McpBackend for ServerMcpBackend {
             "billow_diagnose_exit_ip" => state.dispatch("exit_ip", json!({})),
             "billow_diagnose_service_probe" => state.dispatch("service_probe", args),
             "billow_diagnose_leak_test" => state.dispatch("leak_test", json!({})),
-            "billow_match_rule" => state.dispatch("match_rule", args),
+            "billow_match_rule" => {
+                let host = args
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing required parameter `host`".to_string())?;
+                let input = json!({
+                    "target": host,
+                    "dst_port": args.get("port").and_then(Value::as_u64),
+                    "network": args.get("network").and_then(Value::as_str).unwrap_or("tcp"),
+                    "process": args.get("process").and_then(Value::as_str),
+                });
+                state.dispatch("match_rule", json!({ "input": input }))
+            }
             // --- Tier 2: Controlled Write ---
             "billow_select_node" => state.dispatch("select_profile_node", args),
             "billow_set_mode" => state.dispatch("set_outbound_mode", args),
@@ -142,7 +163,23 @@ impl McpBackend for ServerMcpBackend {
                 }
             }
             "billow_save_visual_rules" => state.dispatch("save_visual_rules", args),
-            "billow_save_app_routing" => state.dispatch("set_app_routing", args),
+            "billow_save_app_routing" => {
+                let next_cfg: crate::app_rules::AppRoutingConfig = serde_json::from_value(
+                    args.get("config")
+                        .cloned()
+                        .ok_or_else(|| "missing required parameter `config`".to_string())?,
+                )
+                .map_err(|e| format!("invalid app routing config: {e}"))?;
+                let current_snap = state.dispatch("profile_state", json!({}))?;
+                let current_cfg: crate::app_rules::AppRoutingConfig =
+                    serde_json::from_value(current_snap["settings"]["app_routing"].clone())
+                        .unwrap_or_default();
+                mcp_core::validate_controlled_write_app_routing_no_kill_switch_change(
+                    &current_cfg,
+                    &next_cfg,
+                )?;
+                state.dispatch("set_app_routing", json!({ "config": next_cfg }))
+            }
             "billow_refresh_profile" => {
                 if let Some(id) = args.get("profileId").and_then(Value::as_str) {
                     state.dispatch("refresh_profile", json!({ "id": id }))
@@ -150,7 +187,18 @@ impl McpBackend for ServerMcpBackend {
                     state.dispatch("refresh_all_profiles", json!({}))
                 }
             }
-            "billow_close_connections" => state.dispatch("close_connections", args),
+            "billow_close_connections" => {
+                if let Some(id) = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    state.dispatch("close_connection", json!({ "id": id }))
+                } else {
+                    state.dispatch("close_connections", json!({}))
+                }
+            }
             "billow_manage_shim"
             | "billow_exit_guard_pause"
             | "billow_exit_guard_resume"

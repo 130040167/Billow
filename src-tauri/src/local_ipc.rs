@@ -999,7 +999,8 @@ mod unix_impl {
             if active_clients.load(Ordering::Acquire) >= MAX_CONCURRENT_CLIENTS {
                 continue;
             }
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+            // Do not set a short idle read timeout on long-lived `billow mcp` stdio bridges.
+            let _ = stream.set_read_timeout(None);
             let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
             let stop_c = Arc::clone(&stop);
             let handler_c = Arc::clone(&handler);

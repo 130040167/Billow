@@ -171,7 +171,12 @@ impl McpConfig {
     }
 
     /// Restores non-sensitive preferences from backup while preserving the local Bearer token.
+    /// Always resets preferences to defaults first so `None` cleanly restores default MCP state
+    /// during three-phase rollback (R12).
     pub fn apply_backup_value(&mut self, value: Option<&Value>) {
+        let preserved_token = self.bearer_token.clone();
+        *self = Self::default();
+        self.bearer_token = preserved_token;
         let Some(v) = value else {
             return;
         };
@@ -343,13 +348,13 @@ pub fn save_config(path: &Path, config: &McpConfig) -> Result<(), String> {
 // Constant-Time Bearer Auth & Host Validation
 // ---------------------------------------------------------------------------
 
-/// Constant-time byte comparison to prevent timing side-channels on Bearer tokens.
+/// Constant-time byte comparison using `usize` accumulation (no 256-byte length collision).
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = (a.len() ^ b.len()) as u8;
+    let mut diff: usize = a.len() ^ b.len();
     let max_len = a.len().max(b.len());
     for i in 0..max_len {
-        let ba = a.get(i).copied().unwrap_or(0);
-        let bb = b.get(i).copied().unwrap_or(0);
+        let ba = a.get(i).copied().unwrap_or(0) as usize;
+        let bb = b.get(i).copied().unwrap_or(0) as usize;
         diff |= ba ^ bb;
     }
     diff == 0 && !a.is_empty()
@@ -410,6 +415,10 @@ fn is_sensitive_key(key: &str) -> bool {
             | "refreshtoken"
             | "privatekey"
             | "privkey"
+            | "presharedkey"
+            | "authstr"
+            | "authkey"
+            | "authentication"
             | "apikey"
             | "passphrase"
             | "agekey"
@@ -427,16 +436,166 @@ fn is_sensitive_key(key: &str) -> bool {
             | "sharedsecret"
             | "clientsecret"
             | "wireguardprivatekey"
+            | "publickey"
     ) || norm.ends_with("password")
         || norm.ends_with("passwd")
         || norm.ends_with("secret")
         || norm.ends_with("token")
         || norm.ends_with("privatekey")
+        || norm.ends_with("presharedkey")
+        || norm.ends_with("authstr")
+        || norm.ends_with("authkey")
         || norm.ends_with("passphrase")
 }
 
-/// Redacts inline secrets from a string (URLs, Bearer headers, age/PEM keys, YAML fields, active token).
+/// Recursively redacts sensitive keys and embedded string secrets inside a parsed YAML value.
+fn redact_yaml_value(value: &mut serde_yaml::Value, active_token: Option<&str>) -> bool {
+    let mut changed = false;
+    match value {
+        serde_yaml::Value::Mapping(map) => {
+            let has_secret_sibling = map
+                .keys()
+                .filter_map(serde_yaml::Value::as_str)
+                .any(is_sensitive_key);
+            for (k, v) in map.iter_mut() {
+                if let Some(key_str) = k.as_str() {
+                    if is_sensitive_key(key_str) {
+                        if !v.is_null() && !v.is_bool() {
+                            if v.as_str() != Some(REDACTED) {
+                                *v = serde_yaml::Value::String(REDACTED.to_string());
+                                changed = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if has_secret_sibling && key_str.eq_ignore_ascii_case("username") && v.is_string() {
+                        if v.as_str() != Some(REDACTED) {
+                            *v = serde_yaml::Value::String(REDACTED.to_string());
+                            changed = true;
+                        }
+                        continue;
+                    }
+                }
+                if redact_yaml_value(v, active_token) {
+                    changed = true;
+                }
+            }
+        }
+        serde_yaml::Value::Sequence(items) => {
+            for item in items.iter_mut() {
+                if redact_yaml_value(item, active_token) {
+                    changed = true;
+                }
+            }
+        }
+        serde_yaml::Value::String(s) => {
+            let next = redact_string_secrets_non_yaml(s, active_token);
+            if next != *s {
+                *s = next;
+                changed = true;
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+/// Redacts inline secrets from a string (URLs, Bearer headers, age/PEM keys, flow/block YAML, active token).
 pub fn redact_string_secrets(input: &str, active_token: Option<&str>) -> String {
+    // 1) If the string parses as a structured YAML Mapping or Sequence (covers BOTH
+    // flow-style `{ name: x, password: "..." }` and multi-line block YAML), recursively
+    // redact it via `serde_yaml` so inline flow maps can never leak credentials.
+    let trimmed = input.trim();
+    if trimmed.contains(':')
+        && (trimmed.starts_with('{')
+            || trimmed.starts_with('[')
+            || trimmed.contains('\n')
+            || trimmed.starts_with("- "))
+    {
+        if let Ok(mut yaml_val) = serde_yaml::from_str::<serde_yaml::Value>(trimmed) {
+            if matches!(
+                yaml_val,
+                serde_yaml::Value::Mapping(_) | serde_yaml::Value::Sequence(_)
+            ) {
+                if redact_yaml_value(&mut yaml_val, active_token) {
+                    if let Ok(serialized) = serde_yaml::to_string(&yaml_val) {
+                        return redact_string_secrets_non_yaml(serialized.trim_end(), active_token);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut s = redact_string_secrets_non_yaml(input, active_token);
+    if s.contains(':') {
+        s = redact_yaml_secret_lines(&s);
+    }
+    s
+}
+
+/// Sanitizes `app_rules::AppRoutingConfig` for read-only MCP inspection: strips all
+/// secrets from cross-subscription `static_proxies[*].raw_yaml` structurally.
+pub fn sanitize_app_routing_for_mcp(
+    mut cfg: crate::app_rules::AppRoutingConfig,
+) -> crate::app_rules::AppRoutingConfig {
+    for sp in &mut cfg.static_proxies {
+        sp.raw_yaml = redact_string_secrets(&sp.raw_yaml, None);
+    }
+    cfg
+}
+
+/// Enforces the Tier 2 vs Tier 3 privilege boundary for `billow_save_app_routing` (R8, R11):
+/// Controlled-write MCP callers MUST NOT add, enable, disable, modify, or remove any rule
+/// with `kill_switch == true` (per-app persistent WFP Kill Switch requires FullOps/manual UI).
+pub fn validate_controlled_write_app_routing_no_kill_switch_change(
+    current: &crate::app_rules::AppRoutingConfig,
+    next: &crate::app_rules::AppRoutingConfig,
+) -> Result<(), String> {
+    let cur_norm = current.clone().normalized();
+    let next_norm = next.clone().normalized();
+
+    let cur_ks: Vec<&crate::app_rules::AppRule> = cur_norm
+        .rules
+        .iter()
+        .filter(|r| r.kill_switch)
+        .collect();
+    let next_ks: Vec<&crate::app_rules::AppRule> = next_norm
+        .rules
+        .iter()
+        .filter(|r| r.kill_switch)
+        .collect();
+
+    // Disabling app routing globally while any kill_switch rule exists effectively alters KS state.
+    if cur_norm.enabled != next_norm.enabled && (!cur_ks.is_empty() || !next_ks.is_empty()) {
+        return Err(
+            "安全限制：受控写操作 `billow_save_app_routing` 禁止启停包含 Kill Switch 的分应用规则集，请在桌面端手动修改"
+                .to_string(),
+        );
+    }
+
+    if cur_ks.len() != next_ks.len() {
+        return Err(
+            "安全限制：受控写操作 `billow_save_app_routing` 禁止新增、关闭或删除启用 Kill Switch 的规则，请在桌面端手动修改"
+                .to_string(),
+        );
+    }
+
+    for cur_rule in &cur_ks {
+        let matched = next_ks.iter().find(|r| r.id == cur_rule.id);
+        match matched {
+            Some(next_rule) if *next_rule == *cur_rule => {}
+            _ => {
+                return Err(format!(
+                    "安全限制：受控写操作 `billow_save_app_routing` 禁止变更已启用 Kill Switch 的规则「{}」，请在桌面端手动修改",
+                    cur_rule.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn redact_string_secrets_non_yaml(input: &str, active_token: Option<&str>) -> String {
     let mut s = input.to_string();
     if let Some(tok) = active_token.map(str::trim).filter(|t| t.len() >= 8) {
         if s.contains(tok) {
@@ -504,10 +663,6 @@ pub fn redact_string_secrets(input: &str, active_token: Option<&str>) -> String 
     // Redact URL userinfo (`scheme://user:pass@host`) and sensitive query params.
     if s.contains("://") {
         s = redact_urls_in_text(&s);
-    }
-    // Redact inline YAML secret lines if multiline or `key: value`.
-    if s.contains(':') {
-        s = redact_yaml_secret_lines(&s);
     }
     s
 }
@@ -792,7 +947,7 @@ struct PendingConfirm {
 pub struct McpConfirmGate {
     headless: bool,
     seq: AtomicU64,
-    pending: Mutex<HashMap<String, Arc<(Mutex<PendingConfirm>, Condvar)>>>,
+    pending: Mutex<HashMap<String, (McpConfirmRequest, Arc<(Mutex<PendingConfirm>, Condvar)>)>>,
     notifier: Mutex<Option<Arc<dyn Fn(McpConfirmRequest) + Send + Sync>>>,
 }
 
@@ -853,11 +1008,6 @@ impl McpConfirmGate {
         let expires_at_ms = now.saturating_add(timeout.as_millis() as u64);
 
         let waiter = Arc::new((Mutex::new(PendingConfirm { decision: None }), Condvar::new()));
-        {
-            let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-            map.insert(request_id.clone(), Arc::clone(&waiter));
-        }
-
         let req = McpConfirmRequest {
             request_id: request_id.clone(),
             client_name: client_name.to_string(),
@@ -869,6 +1019,10 @@ impl McpConfirmGate {
             created_at_ms: now,
             expires_at_ms,
         };
+        {
+            let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            map.insert(request_id.clone(), (req.clone(), Arc::clone(&waiter)));
+        }
         notify(req);
 
         let (lock, cv) = &*waiter;
@@ -906,7 +1060,7 @@ impl McpConfirmGate {
     pub fn respond(&self, request_id: &str, approved: bool) -> bool {
         let waiter = {
             let map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-            map.get(request_id).cloned()
+            map.get(request_id).map(|(_, w)| Arc::clone(w))
         };
         let Some(waiter) = waiter else {
             return false;
@@ -916,6 +1070,20 @@ impl McpConfirmGate {
         guard.decision = Some(approved);
         cv.notify_all();
         true
+    }
+
+    /// Returns all currently active pending confirmation requests (ordered oldest-first)
+    /// so lightweight mode can hydrate modals after recreating the main window (R11).
+    pub fn list_pending(&self) -> Vec<McpConfirmRequest> {
+        let now = now_ms();
+        let map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let mut items: Vec<McpConfirmRequest> = map
+            .values()
+            .filter(|(req, _)| req.expires_at_ms > now)
+            .map(|(req, _)| req.clone())
+            .collect();
+        items.sort_by_key(|r| r.created_at_ms);
+        items
     }
 }
 
@@ -2072,18 +2240,66 @@ fn read_http_request(
         }
     }
 
-    let content_len = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
-    if content_len > MAX_HTTP_BODY_BYTES {
-        return None;
-    }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut body).ok()?;
-    }
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let body = if is_chunked {
+        read_chunked_body(&mut reader, MAX_HTTP_BODY_BYTES)?
+    } else {
+        let content_len = headers
+            .get("content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        if content_len > MAX_HTTP_BODY_BYTES {
+            return None;
+        }
+        let mut buf = vec![0u8; content_len];
+        if content_len > 0 {
+            reader.read_exact(&mut buf).ok()?;
+        }
+        buf
+    };
     Some((method, path, headers, body))
+}
+
+fn read_chunked_body<R: Read>(reader: &mut BufReader<R>, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = reader.read_line(&mut size_line).ok()?;
+        if n == 0 || size_line.len() > 256 {
+            return None;
+        }
+        let size_hex = size_line
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_size = usize::from_str_radix(size_hex, 16).ok()?;
+        if chunk_size == 0 {
+            // Drain optional trailer headers until empty line.
+            loop {
+                let mut trailer = String::new();
+                let t = reader.read_line(&mut trailer).ok()?;
+                if t == 0 || trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        let next_total = out.len().checked_add(chunk_size)?;
+        if next_total > max_bytes {
+            return None;
+        }
+        let start = out.len();
+        out.resize(next_total, 0);
+        reader.read_exact(&mut out[start..]).ok()?;
+        // Consume mandatory trailing CRLF (or LF) after chunk data.
+        let mut crlf = String::new();
+        let _ = reader.read_line(&mut crlf).ok()?;
+    }
+    Some(out)
 }
 
 fn write_http_response(
@@ -2474,5 +2690,202 @@ mod tests {
         let recent = audit.read_recent(10);
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].decision, "denied_timeout");
+    }
+
+    #[test]
+    fn flow_and_block_yaml_proxy_credentials_are_redacted() {
+        let flow = r#"{ name: "jp-hy2", type: "hysteria2", server: "1.2.3.4", port: 443, password: "hy2-secret-pw", auth-str: "legacy-auth-str", auth-key: "my-auth-key", pre-shared-key: "wg-psk-val", private-key: "wg-priv-val", authentication: "user:pass123" }"#;
+        let redacted_flow = redact_string_secrets(flow, None);
+        for leaked in [
+            "hy2-secret-pw",
+            "legacy-auth-str",
+            "my-auth-key",
+            "wg-psk-val",
+            "wg-priv-val",
+            "user:pass123",
+        ] {
+            assert!(
+                !redacted_flow.contains(leaked),
+                "flow YAML leaked `{leaked}`: {redacted_flow}"
+            );
+        }
+        assert!(redacted_flow.contains("jp-hy2"));
+        assert!(redacted_flow.contains("[REDACTED]"));
+
+        let cfg = crate::app_rules::AppRoutingConfig {
+            static_proxies: vec![crate::app_rules::StaticAppProxy {
+                id: "sp-1".to_string(),
+                name: "jp-hy2".to_string(),
+                source_profile: "sub-a".to_string(),
+                raw_yaml: flow.to_string(),
+            }],
+            ..Default::default()
+        };
+        let sanitized = sanitize_app_routing_for_mcp(cfg);
+        assert!(!sanitized.static_proxies[0].raw_yaml.contains("hy2-secret-pw"));
+        assert!(!sanitized.static_proxies[0].raw_yaml.contains("wg-priv-val"));
+    }
+
+    #[test]
+    fn controlled_write_app_routing_forbids_any_kill_switch_mutation() {
+        use crate::app_rules::{AppRoutingConfig, AppRule};
+
+        let ks_rule = AppRule {
+            id: "rule-ks".to_string(),
+            name: "Cursor".to_string(),
+            enabled: true,
+            kill_switch: true,
+            process_paths: vec!["C:\\Apps\\Cursor.exe".to_string()],
+            ..Default::default()
+        };
+        let normal_rule = AppRule {
+            id: "rule-normal".to_string(),
+            name: "Chrome".to_string(),
+            enabled: true,
+            kill_switch: false,
+            process_names: vec!["chrome.exe".to_string()],
+            ..Default::default()
+        };
+
+        let base = AppRoutingConfig {
+            enabled: true,
+            rules: vec![ks_rule.clone()],
+            ..Default::default()
+        };
+
+        // Allowed: adding/editing a non-kill-switch rule while leaving ks_rule untouched.
+        let ok_next = AppRoutingConfig {
+            enabled: true,
+            rules: vec![ks_rule.clone(), normal_rule.clone()],
+            ..Default::default()
+        };
+        assert!(validate_controlled_write_app_routing_no_kill_switch_change(&base, &ok_next).is_ok());
+
+        // Forbidden: adding a new kill_switch == true rule.
+        let mut add_ks = base.clone();
+        let mut ks2 = normal_rule.clone();
+        ks2.kill_switch = true;
+        add_ks.rules.push(ks2);
+        assert!(validate_controlled_write_app_routing_no_kill_switch_change(&base, &add_ks).is_err());
+
+        // Forbidden: turning off kill_switch on existing rule.
+        let mut disable_ks = base.clone();
+        disable_ks.rules[0].kill_switch = false;
+        assert!(
+            validate_controlled_write_app_routing_no_kill_switch_change(&base, &disable_ks).is_err()
+        );
+
+        // Forbidden: deleting a kill_switch == true rule.
+        let delete_ks = AppRoutingConfig {
+            enabled: true,
+            rules: vec![],
+            ..Default::default()
+        };
+        assert!(
+            validate_controlled_write_app_routing_no_kill_switch_change(&base, &delete_ks).is_err()
+        );
+
+        // Forbidden: disabling global app_routing while a kill_switch rule is present.
+        let mut global_off = base.clone();
+        global_off.enabled = false;
+        assert!(
+            validate_controlled_write_app_routing_no_kill_switch_change(&base, &global_off).is_err()
+        );
+    }
+
+    #[test]
+    fn apply_backup_value_none_resets_preferences_while_preserving_bearer_token() {
+        let mut cfg = McpConfig {
+            stdio_enabled: false,
+            http_enabled: true,
+            http_port: 19999,
+            permission_tier: McpPermissionTier::FullOps,
+            confirm_timeout_secs: 90,
+            bearer_token: "blw_keep_this_local_token_1234567890".to_string(),
+        };
+        cfg.apply_backup_value(None);
+        assert!(cfg.stdio_enabled);
+        assert!(!cfg.http_enabled);
+        assert_eq!(cfg.http_port, DEFAULT_MCP_HTTP_PORT);
+        assert_eq!(cfg.permission_tier, McpPermissionTier::Readonly);
+        assert_eq!(cfg.confirm_timeout_secs, DEFAULT_CONFIRM_TIMEOUT_SECS);
+        assert_eq!(cfg.bearer_token, "blw_keep_this_local_token_1234567890");
+    }
+
+    #[test]
+    fn constant_time_eq_has_no_256_byte_collision_and_chunked_http_works() {
+        let a = vec![b'x'; 1];
+        let mut b = vec![b'x'; 257];
+        b[1..].fill(0);
+        assert!(!constant_time_eq(&a, &b));
+        assert!(constant_time_eq(b"hello", b"hello"));
+        assert!(!constant_time_eq(b"", b""));
+
+        // Verify Transfer-Encoding: chunked against real local HTTP server.
+        let dir = tempfile::tempdir().unwrap();
+        let srv = test_server(
+            dir.path(),
+            McpPermissionTier::Readonly,
+            Arc::new(McpConfirmGate::desktop()),
+        );
+        let token = srv.config().bearer_token;
+        let mut handle = start_local_http_server(0, Arc::clone(&srv)).unwrap();
+        let addr = handle.addr();
+
+        let part1 = r#"{"jsonrpc":"2.0","id":77,"#;
+        let part2 = r#""method":"ping","params":{}}"#;
+        let chunked = format!(
+            "{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            part1.len(),
+            part1,
+            part2.len(),
+            part2
+        );
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{chunked}",
+            addr.port()
+        );
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"));
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["id"], 77);
+        assert_eq!(v["result"], json!({}));
+        handle.stop();
+    }
+
+    #[test]
+    fn confirm_gate_lists_pending_requests_until_resolved() {
+        let gate = Arc::new(McpConfirmGate::desktop());
+        let (tx, rx) = std::sync::mpsc::channel();
+        gate.set_notifier(Arc::new(move |req| {
+            let _ = tx.send(req.request_id);
+        }));
+
+        let gate_bg = Arc::clone(&gate);
+        let handle = std::thread::spawn(move || {
+            gate_bg.request_confirmation(
+                "claude-code",
+                "stdio",
+                "billow_set_tun",
+                "Enable TUN",
+                "Changes TUN",
+                json!({ "enabled": true }),
+                Duration::from_secs(5),
+            )
+        });
+
+        let req_id = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let pending = gate.list_pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].request_id, req_id);
+        assert_eq!(pending[0].tool, "billow_set_tun");
+
+        assert!(gate.respond(&req_id, true));
+        assert_eq!(handle.join().unwrap(), ConfirmOutcome::Approved);
+        assert!(gate.list_pending().is_empty());
     }
 }
