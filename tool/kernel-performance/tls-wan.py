@@ -3,10 +3,13 @@
 Run in a fresh Linux network namespace with only lo, for example with
 sudo unshare -n python3 tls-wan.py CURRENT BASELINE MIHOMO > results.json.
 The kernel arguments are standalone release binaries for the same host.
+For unshaped local TLS only, use --profiles loopback (no namespace or tc).
 """
 
 import argparse
 import base64
+import ctypes
+import errno
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
@@ -17,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import random
 import re
 import socket
 import ssl
@@ -29,8 +33,11 @@ import uuid
 
 MIB = 1024 * 1024
 BULK = 8 * MIB
+LONG_BULK = 64 * MIB
+STEADY_REPEATS = 5
 SHORT = 1024
 SHORT_WAVE_OFFSETS = (0, 0.7, 1.4, 2.1)
+LOOPBACK_OFFSETS = (0, 0.01, 0.02, 0.03)
 SHORT_REQUESTS_PER_WAVE = 2
 UPLOAD_RESPONSE_TIMEOUT = 60
 PEER_ADDRESS = "127.0.0.2"
@@ -59,6 +66,27 @@ def port():
         return listener.getsockname()[1]
 
 
+def shadowsocks_port(reserved):
+    # Mihomo binds both transports on the peer address, even for TCP tests.
+    # Windows may issue consecutive UDP ports inside a whole range
+    # excluded from TCP. Try distinct dynamic ports across that range.
+    candidates = random.sample(range(49152, 65536), 32) if sys.platform == "win32" else [0] * 32
+    for candidate in candidates:
+        with socket.socket(type=socket.SOCK_DGRAM) as udp, socket.socket() as tcp:
+            try:
+                udp.bind((PEER_ADDRESS, candidate))
+                number = udp.getsockname()[1]
+                if number in reserved:
+                    continue
+                tcp.bind((PEER_ADDRESS, number))
+            except OSError as error:
+                if error.errno not in (errno.EADDRINUSE, errno.EACCES):
+                    raise
+                continue
+            return number
+    raise RuntimeError("unable to select a TCP and UDP port for the Shadowsocks peer")
+
+
 def netem(band, condition):
     run("tc", "qdisc", "replace", "dev", "lo", "parent", f"1:{band}",
         "handle", f"{band}0:", "netem", "limit", "4096", *condition, "rate", "24mbit")
@@ -82,11 +110,67 @@ def counters():
     ]
 
 
+def windows_affinity(mask=None):
+    # Apply only to the benchmark process. A child inherits the mask at launch.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = ctypes.c_void_p(-1)
+    if mask is not None and not kernel.SetProcessAffinityMask(handle, ctypes.c_size_t(mask)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    actual, system = ctypes.c_size_t(), ctypes.c_size_t()
+    if not kernel.GetProcessAffinityMask(handle, ctypes.byref(actual), ctypes.byref(system)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return actual.value
+
+
+def allowed_cpus():
+    if sys.platform == "win32":
+        mask = windows_affinity()
+        return {i for i in range(mask.bit_length()) if mask & (1 << i)}
+    if sys.platform == "linux":
+        return os.sched_getaffinity(0)
+    raise ValueError("CPU groups require Windows or Linux")
+
+
+def cpu_groups(groups, available):
+    result = {}
+    used = set()
+    for role, group in zip(("harness", "peer", "client"), groups, strict=True):
+        ids = [int(i) for i in group.split(",")]
+        if len(set(ids)) != len(ids) or used.intersection(ids) or not available.issuperset(ids):
+            raise ValueError("CPU groups must be disjoint subsets of available CPUs")
+        used.update(ids)
+        result[role] = sorted(ids)
+    return result
+
+
 @contextmanager
-def child(command, directory, name, ready_port):
+def affinity(cpus):
+    if not cpus:
+        yield
+        return
+    previous = allowed_cpus()
+
+    def apply(ids):
+        if sys.platform == "win32":
+            windows_affinity(sum(1 << i for i in ids))
+        else:
+            os.sched_setaffinity(0, ids)
+        if allowed_cpus() != set(ids):
+            raise RuntimeError("could not apply CPU affinity")
+
+    try:
+        apply(cpus)
+        yield
+    finally:
+        apply(previous)
+
+
+@contextmanager
+def child(command, directory, name, ready_port, cpus=None):
     with (directory / (name + ".log")).open("w+") as log:
-        proc = subprocess.Popen(command, cwd=directory, stdout=log, stderr=log,
-                                stdin=subprocess.DEVNULL)
+        with affinity(cpus):
+            proc = subprocess.Popen(command, cwd=directory, stdout=log, stderr=log,
+                                    stdin=subprocess.DEVNULL)
         try:
             for _ in range(60):
                 if proc.poll() is not None:
@@ -186,14 +270,16 @@ def request(origin, context, proxy, size, digest, started=None, upload=False):
     if upload:
         origin.uploads[token] = {"started": started, "receivedBytes": 0}
     try:
-        with socket.create_connection(("127.0.0.1", proxy), timeout=12) as raw:
-            result["proxyTcpReadyMs"] = (time.monotonic() - start) * 1000
-            raw.sendall(f"CONNECT {address} HTTP/1.1\r\nHost: {address}\r\n\r\n".encode())
-            with http.client.HTTPResponse(raw, method="CONNECT") as reply:
-                reply.begin()
-                if reply.status != 200:
-                    raise OSError(f"HTTP CONNECT status {reply.status}")
-            result["tunnelReadyMs"] = (time.monotonic() - start) * 1000
+        port = origin.server_port if proxy is None else proxy
+        with socket.create_connection(("127.0.0.1", port), timeout=12) as raw:
+            if proxy is not None:
+                result["proxyTcpReadyMs"] = (time.monotonic() - start) * 1000
+                raw.sendall(f"CONNECT {address} HTTP/1.1\r\nHost: {address}\r\n\r\n".encode())
+                with http.client.HTTPResponse(raw, method="CONNECT") as reply:
+                    reply.begin()
+                    if reply.status != 200:
+                        raise OSError(f"HTTP CONNECT status {reply.status}")
+                result["tunnelReadyMs"] = (time.monotonic() - start) * 1000
             with context.wrap_socket(raw, server_hostname="127.0.0.1") as tls:
                 result["originTlsReadyMs"] = (time.monotonic() - start) * 1000
                 method = "POST" if upload else "GET"
@@ -226,7 +312,7 @@ def request(origin, context, proxy, size, digest, started=None, upload=False):
                                 started.set()
                         result["maxBodyReadGapMs"] = max_gap * 1000
     except (OSError, http.client.HTTPException) as exc:
-        result["error"] = f"{type(exc).__name__}: {exc}"
+        result["error"] = type(exc).__name__
         if not upload and result["status"] == 200 and isinstance(exc, http.client.IncompleteRead):
             received.update(exc.partial)
             count += len(exc.partial)
@@ -249,6 +335,16 @@ def request(origin, context, proxy, size, digest, started=None, upload=False):
 
 
 def resources(pid):
+    if sys.platform == "win32":
+        script = (f"$p = Get-Process -Id {pid} -ErrorAction Stop; "
+                  "@{rssBytes=$p.WorkingSet64; peakRssBytes=$p.PeakWorkingSet64; "
+                  "cpuSeconds=$p.TotalProcessorTime.TotalSeconds} | ConvertTo-Json -Compress")
+        return json.loads(run("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script))
+    if sys.platform == "darwin":
+        rss, cpu = run("ps", "-p", str(pid), "-o", "rss=", "-o", "time=").split()
+        parts = reversed(cpu.replace("-", ":").split(":"))
+        return {"rssBytes": int(rss) * 1024,
+                "cpuSeconds": sum(float(part) * scale for part, scale in zip(parts, (1, 60, 3600, 86400)))}
     status = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines())
     stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     return {
@@ -259,12 +355,14 @@ def resources(pid):
     }
 
 
-def measure(origin, context, mixed_port, profile, digest, pid, direction):
+def measure(origin, context, mixed_port, profile, digest, pid, direction, *, size=BULK, concurrent=True):
     first_body_read = Event()
-    initial = resources(pid)
-    workers = 1 + len(SHORT_WAVE_OFFSETS) * SHORT_REQUESTS_PER_WAVE
+    initial = resources(pid) if pid is not None else None
+    shaped = profile != "loopback"
+    offsets = (SHORT_WAVE_OFFSETS if shaped else LOOPBACK_OFFSETS) if concurrent else ()
+    workers = 1 + len(offsets) * SHORT_REQUESTS_PER_WAVE
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        bulk = pool.submit(request, origin, context, mixed_port, BULK, digest[BULK],
+        bulk = pool.submit(request, origin, context, mixed_port, size, digest[size],
                            first_body_read, upload=direction == "upload")
         while not bulk.done() and not first_body_read.wait(0.05):
             pass
@@ -280,9 +378,10 @@ def measure(origin, context, mixed_port, profile, digest, pid, direction):
         launched = []
         short_queues = []
         # Keep the offered load on the same schedule when a request stalls.
-        for offset in SHORT_WAVE_OFFSETS:
+        for offset in offsets:
             time.sleep(max(0, resumed + offset - time.monotonic()))
-            short_queues.append(counters())
+            if shaped:
+                short_queues.append(counters())
             during_bulk = not bulk.done()
             elapsed = time.monotonic() - resumed
             for _ in range(SHORT_REQUESTS_PER_WAVE):
@@ -294,11 +393,59 @@ def measure(origin, context, mixed_port, profile, digest, pid, direction):
     recovery = [row["secondsFromRestore"] + row["seconds"] for row in short if row["verified"]]
     for row in short:
         del row["secondsFromRestore"]
-    time.sleep(0.5)
-    return {"before": initial, "after": resources(pid), "bulk": bulk_result, "short": short,
+    time.sleep(0.5 if pid is not None else 0.1)
+    return {"before": initial, "after": resources(pid) if pid is not None else None,
+            "bulk": bulk_result, "short": short,
             "outageApplied": interrupted,
             "secondsToFirstSuccessAfterRestore": min(recovery) if interrupted and recovery else None,
-            "shortWaveQueues": short_queues, "shapedTraffic": counters()}
+            "shortWaveQueues": short_queues, "shapedTraffic": counters() if shaped else []}
+
+
+def diagnostic_cases(round_no):
+    # Balanced order across four rounds. Each case uses a fresh connection
+    # to the same running client, after the standard 8 MiB measurement.
+    cases = [(BULK, False), (BULK, True), (LONG_BULK, False), (LONG_BULK, True)]
+    return [cases[(round_no + i) % 4] for i in (0, 1, 3, 2)]
+
+
+def verify_transfer(outcome, forwarded):
+    outcome["peerForwardedConnections"] = forwarded
+    outcome["verified"] = (outcome["bulk"]["verified"]
+                           and all(row["verified"] for row in outcome["short"])
+                           and forwarded >= 1 + len(outcome["short"]))
+
+
+def steady_order(engines, round_no):
+    # Every adjacent pair of rounds uses opposite orders. Across 2*N
+    # rounds every client occupies every slot twice.
+    start = (round_no // 2) % len(engines)
+    order = engines[start:] + engines[:start]
+    return order[::-1] if round_no % 2 else order
+
+
+def steady_batch(origin, context, mixed, digest, direction):
+    def transfer(size):
+        return request(origin, context, mixed, size, digest[size], Event(), upload=direction == "upload")
+
+    # One warmup per client process. All timed requests have their own
+    # CONNECT and TLS sessions and run sequentially without sample polling.
+    warmup = transfer(BULK)
+    transfers = [transfer(LONG_BULK) for _ in range(STEADY_REPEATS)]
+    return {"warmup": warmup, "transfers": transfers,
+            "verified": warmup["verified"] and all(t["verified"] for t in transfers)}
+
+
+def direct_controls(origin, context, digest, direction, rounds):
+    # Repeat the same schedule without CONNECT, the kernel or the encrypted peer.
+    # Keep the origin TLS handshake, Python workers and content verification.
+    controls = []
+    for round_no in range(rounds):
+        for size, concurrent in diagnostic_cases(round_no):
+            case = measure(origin, context, None, "loopback", digest, None, direction,
+                           size=size, concurrent=concurrent)
+            case["verified"] = case["bulk"]["verified"] and all(row["verified"] for row in case["short"])
+            controls.append(dict(case, round=round_no + 1))
+    return controls
 
 
 def endpoint_configs(peer_ports, cover, certificate, key):
@@ -348,37 +495,97 @@ def endpoint_configs(peer_ports, cover, certificate, key):
     return listeners, nodes
 
 
+def sing_box_config(mixed, node, domains):
+    outbound = {"tag": "node", "server": node["server"], "server_port": node["port"]}
+    if node["type"] == "ss":
+        outbound.update(type="shadowsocks", method=node["cipher"], password=node["password"])
+    elif node["type"] == "anytls":
+        outbound.update(type="anytls", password=node["password"],
+                        tls={"enabled": True, "server_name": "localhost", "insecure": True})
+    else:
+        reality = node["reality-opts"]
+        outbound.update(type=node["type"], tls={
+            "enabled": True, "server_name": "cover.test",
+            "utls": {"enabled": True, "fingerprint": "chrome"},
+            "reality": {"enabled": True, "public_key": reality["public-key"], "short_id": SHORT_ID},
+        })
+        if node["type"] == "vless":
+            outbound.update(uuid=node["uuid"], flow=node["flow"])
+        else:
+            outbound.update(password=node["password"])
+    rules = [{"domain": domains, "action": "reject"}] if domains else []
+    return {"inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": mixed}],
+            "outbounds": [outbound], "route": {"rules": rules, "final": "node"}}
+
+
+def version(name, binary):
+    flag = {"mihomo": "-v", "sing_box": "version"}.get(name, "--version")
+    banner = run(binary, flag)
+    match = re.search(r"\b[vV]?(\d+\.\d+\.\d+[\w.+-]*)", banner)
+    if not match:
+        raise RuntimeError(f"cannot identify {name} version")
+    return match[1]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("candidate", "baseline", "mihomo"):
         parser.add_argument(name, type=lambda path: Path(path).resolve(strict=True))
+    for name in ("--sing-box", "--concord"):
+        parser.add_argument(name, type=lambda path: Path(path).resolve(strict=True))
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--rules", type=int, default=0, help="exact domains before the final IP fallback")
     parser.add_argument("--outage-rounds", type=int, default=1)
-    parser.add_argument("--profiles", nargs="+", choices=PROFILES, default=list(PROFILES))
+    parser.add_argument("--profiles", nargs="+", choices=[*PROFILES, "loopback"], default=list(PROFILES))
     parser.add_argument("--protocols", nargs="+", choices=("reality-vision", "anytls", "trojan-reality", "shadowsocks"),
                         default=["reality-vision", "anytls"])
     parser.add_argument("--direction", choices=("download", "upload"), default="download")
+    parser.add_argument("--diagnose-loopback", action="store_true",
+                        help="repeat 8 and 64 MiB transfers with and without concurrent short requests")
+    parser.add_argument("--steady-loopback", action="store_true",
+                        help="warm up, then run five sequential 64 MiB transfers per client and round")
+    parser.add_argument("--cpu-groups", nargs=3, metavar=("HARNESS", "PEER", "CLIENT"),
+                        help="disjoint logical CPU lists for steady loopback, e.g. 6,7 2,3 4,5")
+    parser.add_argument("--steady-offset", type=int, default=0, help="start at this zero-based rotation index")
     args = parser.parse_args()
-    if (sys.platform != "linux"
+    shaped = "loopback" not in args.profiles
+    if args.diagnose_loopback and shaped:
+        parser.error("--diagnose-loopback requires --profiles loopback")
+    if args.steady_loopback and (shaped or args.diagnose_loopback or len(args.protocols) != 1):
+        parser.error("--steady-loopback requires --profiles loopback and one --protocols value, without diagnostics")
+    if args.steady_offset < 0 or ((args.cpu_groups or args.steady_offset) and not args.steady_loopback):
+        parser.error("CPU groups and nonnegative rotation offsets require --steady-loopback")
+    try:
+        args.cpu_groups = cpu_groups(args.cpu_groups, allowed_cpus()) if args.cpu_groups else {}
+    except ValueError as exc:
+        parser.error(str(exc))
+    if not shaped and args.profiles != ["loopback"]:
+        parser.error("run loopback separately from Linux tc profiles")
+    if shaped and (sys.platform != "linux"
             or [link["ifname"] for link in json.loads(run("ip", "-j", "link", "show"))] != ["lo"]
             or any(row["kind"] != "noqueue"
                    for row in json.loads(run("tc", "-j", "qdisc", "show", "dev", "lo")))):
         parser.error("use a fresh Linux network namespace with only an unshaped loopback interface")
     if args.rounds < 1 or args.outage_rounds < 1:
         parser.error("--rounds and --outage-rounds must be positive")
-    run("ip", "link", "set", "dev", "lo", "mtu", "1500", "up")
-    # The inbound carrier and the peer's connection to the origin must have
-    # different source addresses for Mihomo's loopback detector.
-    run("ip", "address", "add", f"{PEER_ADDRESS}/32", "dev", "lo")
-    run("ethtool", "-K", "lo", "tso", "off", "gso", "off", "gro", "off")
-    payload = hashlib.shake_256(b"billow-wan-2026-12-04").digest(BULK)
-    digest = {size: hashlib.sha256(payload[:size]).hexdigest() for size in (SHORT, BULK)}
-    engines = {name: getattr(args, name) for name in ("candidate", "baseline", "mihomo")}
+    if not 0 <= args.rules <= 100000:
+        parser.error("--rules must be between 0 and 100000")
+    if shaped:
+        run("ip", "link", "set", "dev", "lo", "mtu", "1500", "up")
+        # Separate the carrier and the origin for Mihomo's loopback detector.
+        run("ip", "address", "add", f"{PEER_ADDRESS}/32", "dev", "lo")
+        run("ethtool", "-K", "lo", "tso", "off", "gso", "off", "gro", "off")
+    sizes = (SHORT, BULK, LONG_BULK) if args.diagnose_loopback or args.steady_loopback else (SHORT, BULK)
+    payload = hashlib.shake_256(b"billow-wan-2026-12-04").digest(max(sizes))
+    digest = {size: hashlib.sha256(payload[:size]).hexdigest() for size in sizes}
+    engines = {name: getattr(args, name) for name in ("candidate", "baseline", "mihomo", "sing_box", "concord")
+               if getattr(args, name)}
+    versions = {name: version(name, binary) for name, binary in engines.items()}
     identity = {}
     for name, binary in engines.items():
         with binary.open("rb") as stream:
             identity[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-    rows, unsupported = [], {}
+    rows, unsupported, controls = [], {}, []
     with tempfile.TemporaryDirectory(prefix="billow-tls-wan-") as tmp, ThreadingHTTPServer(
         ("127.0.0.1", 0), Origin
     ) as origin:
@@ -396,24 +603,41 @@ def main():
         context = ssl.create_default_context(cafile=str(cert))
         context.minimum_version = ssl.TLSVersion.TLSv1_3
         thread = Thread(target=origin.serve_forever, daemon=True)
-        thread.start()
-        try:
-            measure_all(args, work, cert, key, origin, context, engines, digest, rows, unsupported)
-        finally:
-            origin.shutdown()
-            thread.join()
-    print(json.dumps({"platform": platform.platform(), "enginesSha256": identity,
-                      "expectedPayloadSha256": digest, "profiles": PROFILES, "direction": args.direction,
-                      "resetTcpMetricsBetweenTrials": True,
-                      "unsupportedByBaseline": unsupported, "samples": rows}, indent=2))
+        with affinity(args.cpu_groups.get("harness")):
+            thread.start()
+            try:
+                measure_all(args, work, cert, key, origin, context, engines, digest, rows, unsupported, controls)
+                if args.diagnose_loopback:
+                    controls = direct_controls(origin, context, digest, args.direction, args.rounds)
+            finally:
+                origin.shutdown()
+                thread.join()
+    ok = all(row["verified"] and all(case["verified"] for case in row.get("diagnostics", [])) for row in rows)
+    ok = ok and all(case["verified"] for case in controls)
+    if args.steady_loopback:
+        ok = ok and len(rows) == args.rounds * len(engines) and len(controls) == 2 * args.rounds
+    print(json.dumps({"platform": sys.platform, "arch": platform.machine(), "enginesSha256": identity,
+                      "cpuGroups": args.cpu_groups, "steadyOffset": args.steady_offset,
+                      "rounds": args.rounds, "steadyRepeats": STEADY_REPEATS if args.steady_loopback else 0,
+                      "versions": versions, "ok": ok, "domainCount": args.rules,
+                      "expectedPayloadSha256": digest, "profiles": PROFILES if shaped else {"loopback": []},
+                      "direction": args.direction, "resetTcpMetricsBetweenTrials": shaped,
+                      "unsupportedByBaseline": unsupported, "directControls": controls, "samples": rows}, indent=2))
+    if not ok:
+        raise SystemExit(1)
 
 
-def measure_all(args, work, cert, key, origin, context, engines, digest, rows, unsupported):
+def measure_all(args, work, cert, key, origin, context, engines, digest, rows, unsupported, controls):
     def config(mixed, level, rules, **extra):
         return {"mixed-port": mixed, "log-level": level, "rules": rules, **extra}
 
-    ports = {name: port() for name in dict.fromkeys(("reality-vision", "anytls", *args.protocols))}
+    ports = {name: port() for name in dict.fromkeys(("reality-vision", "anytls", *args.protocols))
+             if name != "shadowsocks"}
+    domains = [f"benchmark-{i}.invalid" for i in range(args.rules)]
+    client_rules = [f"DOMAIN,{domain},REJECT" for domain in domains] + ["MATCH,node"]
     cover, peer_mixed, mixed = port(), port(), port()
+    if "shadowsocks" in args.protocols:
+        ports["shadowsocks"] = shadowsocks_port({*ports.values(), cover, peer_mixed, mixed, origin.server_port})
     endpoints, nodes = endpoint_configs(ports, cover, cert, key)
     peer_home = work / "peer"
     peer_home.mkdir()
@@ -423,48 +647,84 @@ def measure_all(args, work, cert, key, origin, context, engines, digest, rows, u
     with child(["openssl", "s_server", "-accept", f"127.0.0.1:{cover}", "-tls1_3",
                 "-alpn", "h2,http/1.1", "-quiet", "-cert", cert, "-key", key],
                work, "cover", cover), child(
-        [args.mihomo, "-d", peer_home, "-f", peer_config], peer_home, "peer", peer_mixed
+        [args.mihomo, "-d", peer_home, "-f", peer_config], peer_home, "peer", peer_mixed, args.cpu_groups.get("peer")
     ):
+        if b"shadowsocks-peer listen err" in (peer_home / "peer.log").read_bytes():
+            raise RuntimeError("Mihomo could not start its Shadowsocks listener")
         cases = ((profile, protocol, round_no)
                  for profile, protocol in itertools.product(args.profiles, args.protocols)
                  for round_no in range(args.outage_rounds if profile == "outage" else args.rounds))
         for profile, protocol, round_no in cases:
             order = [engine for engine in engines if engine != "baseline" or protocol not in unsupported]
-            for engine in order[round_no % len(order):] + order[:round_no % len(order)]:
+            if args.steady_loopback:
+                order = steady_order(order, round_no + args.steady_offset)
+                controls.append(dict(steady_batch(origin, context, None, digest, args.direction),
+                                     round=round_no + 1, position="before"))
+            else:
+                order = order[round_no % len(order):] + order[:round_no % len(order)]
+            for engine in order:
                 if engine == "baseline" and protocol in unsupported:
                     continue
-                shape(ports[protocol], profile)
+                shaped = profile != "loopback"
+                if shaped:
+                    shape(ports[protocol], profile)
                 try:
                     # All engines use the same peer addresses. Do not let the
                     # previous trial's TCP metrics seed the next engine's sockets.
-                    run("ip", "tcp_metrics", "flush", "all")
+                    if shaped:
+                        run("ip", "tcp_metrics", "flush", "all")
                     with tempfile.TemporaryDirectory(dir=work) as temp:
                         home = Path(temp)
-                        client_config = write_config(home, config(
-                            mixed, "silent", ["MATCH,node"], proxies=[nodes[protocol]]))
-                        command = [engines[engine], client_config]
-                        if engine == "mihomo":
-                            command = [args.mihomo, "-d", home, "-f", client_config]
+                        node = nodes[protocol]
+                        settings = (sing_box_config(mixed, node, domains) if engine == "sing_box" else
+                                    config(mixed, "silent", client_rules, proxies=[node]))
+                        client_config = write_config(home, settings)
+                        command = [engines[engine], *{
+                            "mihomo": ["-d", home, "-f", client_config],
+                            "sing_box": ["run", "-D", home, "-c", client_config],
+                            "concord": ["run", "-d", home, "-c", client_config],
+                        }.get(engine, [client_config])]
                         with (peer_home / "peer.log").open("rb") as log:
                             log.seek(0, os.SEEK_END)
-                            with child(command, home, "client", mixed) as proc:
+                            with child(command, home, "client", mixed, args.cpu_groups.get("client")) as proc:
+                                if args.steady_loopback:
+                                    outcome = steady_batch(origin, context, mixed, digest, args.direction)
+                                    forwarded = len(receipt.findall(log.read()))
+                                    outcome["peerForwardedConnections"] = forwarded
+                                    outcome["verified"] &= forwarded >= 1 + STEADY_REPEATS
+                                    rows.append(dict(outcome, network=profile, protocol=protocol,
+                                                     round=round_no + 1, engine=engine))
+                                    print(profile, protocol, round_no + 1, engine, outcome["verified"],
+                                          file=sys.stderr, flush=True)
+                                    continue
                                 outcome = measure(origin, context, mixed, profile, digest, proc.pid, args.direction)
-                            outcome["peerForwardedConnections"] = len(receipt.findall(log.read()))
+                                verify_transfer(outcome, len(receipt.findall(log.read())))
+                                if args.diagnose_loopback:
+                                    outcome["diagnostics"] = []
+                                    for size, concurrent in diagnostic_cases(round_no):
+                                        extra = measure(origin, context, mixed, profile, digest, None, args.direction,
+                                                        size=size, concurrent=concurrent)
+                                        verify_transfer(extra, len(receipt.findall(log.read())))
+                                        outcome["diagnostics"].append(extra)
                 except KernelExited as error:
                     if engine != "baseline" or "[unsupported]" not in str(error):
                         raise
-                    unsupported[protocol] = str(error)
+                    unsupported[protocol] = "unsupported"
                     print(protocol, engine, error, file=sys.stderr, flush=True)
                     continue
                 finally:
-                    run("tc", "qdisc", "del", "dev", "lo", "root")
-                if not all(row["packets"] for row in outcome["shapedTraffic"]):
+                    if shaped:
+                        run("tc", "qdisc", "del", "dev", "lo", "root")
+                if shaped and (len(outcome["shapedTraffic"]) != 2 or not all(row["packets"] for row in outcome["shapedTraffic"])):
                     raise RuntimeError(f"{profile} {protocol} {engine}: no shaped traffic: "
                                        f"{outcome['shapedTraffic']}, {outcome['bulk']}")
                 rows.append(dict(outcome, network=profile, protocol=protocol,
                                  round=round_no + 1, engine=engine))
                 print(profile, protocol, round_no + 1, engine, outcome["bulk"]["verified"],
                       sum(row["verified"] for row in outcome["short"]), file=sys.stderr, flush=True)
+            if args.steady_loopback:
+                controls.append(dict(steady_batch(origin, context, None, digest, args.direction),
+                                     round=round_no + 1, position="after"))
 
 
 if __name__ == "__main__":

@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { configText } from './benchmark.mjs'
-import { options, roundOrder, singConfig } from './compare.mjs'
+import { configText, linuxCpuMs } from './benchmark.mjs'
+import { measureBypass, options, roundOrder, singConfig } from './compare.mjs'
+import { requestThrough, startFixture } from './loopback.mjs'
 import { comparisonReport, validateSample } from './comparison-report.mjs'
 
 test('accepts individual kernels and rejects ambiguous workloads before spawning anything', () => {
   const args = options(['--billow', 'bin with spaces/kernel', '--skip-bulk'])
-  assert.equal(args.workload.rounds, 4)
+  assert.equal(args.workload.rounds, 8)
   assert.equal(args.workload.rules, 20000)
   assert.equal(args.workload.bulkBytes, 0)
+  assert.equal(args.workload.activityMs, 8000)
+  assert.throws(() => options(['--billow', 'bin', '--seconds', '3']), /seconds/)
   assert.equal(args.inputs.length, 1)
   assert.throws(() => options([]), /内核/)
   assert.throws(() => options(['--billow', 'bin', '--rules', '0']), /rules/)
@@ -59,19 +62,68 @@ function sample() {
   return {
     engine: engine.id, round: 1, running: true, startup, largeStartup: startup,
     idle: usage, settled: usage, network: { normal: pair, delay: pair, jitter: pair },
-    active: { before: usage, samples: [usage], after: { ...usage, cpuMs: 120 },
-      requests: 128, failures: 0, deliveredBytes: 1024 ** 3, durationMs: 4000 },
+    domains: ['alternate', 'alternate', 'alternate', 'primary'].map((exit) =>
+      ({ relayConnections: 1, response: { ok: true, exit, firstByteMs: 9 } })),
+    active: { before: usage, samples: [usage, usage, usage], after: { ...usage, cpuMs: 120 },
+      requests: 128, failures: 0, deliveredBytes: 1024 ** 3, durationMs: 8000, nodeCpuPercent: 90 },
     interruption: { cut: true, refusedConnections: 1, transfer: { ok: false }, during: { ok: false }, after: { ok: true, waitMs: 8 } },
     lifecycle: Array.from({ length: 3 }, () => ({ selection: action, reset: action, after: usage })),
     failures: [],
   }
 }
 
+function control(s, bulk = false) {
+  return { ...s.network.normal, bulk, round: s.round, active: s.active }
+}
+
+test('uses Linux user and system ticks even with spaces and parentheses in comm', () => {
+  assert.equal(linuxCpuMs('1 (name ) demo) S 1 2 3 4 5 6 7 8 9 10 125 50 900', 250), 700)
+  assert.throws(() => linuxCpuMs('malformed', 100))
+})
+
+test('domain routes match in both config formats and probes include a miss with no external DNS', async (t) => {
+  const fixture = await startFixture(1024, 3)
+  t.after(() => fixture.close())
+  const options = { rules: 3, domainProbes: true }
+  assert.match(configText(options), /DOMAIN,benchmark-2.invalid,alternate/)
+  for (const split of [true, false]) {
+    assert(JSON.parse(singConfig(options, split)).route.rules.every((rule) => rule.outbound === 'alternate'))
+  }
+  assert.equal(fixture.domainProbes.length, 4)
+  for (const { authority, wantedExit } of fixture.domainProbes) {
+    const res = await requestThrough(fixture[wantedExit].port, { ...fixture, authority }, { wantedExit })
+    assert(res.ok)
+  }
+  const bypass = await measureBypass(fixture, workload, true, 1)
+  assert.equal(bypass.relayConnections, 12)
+  assert(bypass.download.transfer.ok && bypass.upload.transfer.ok)
+})
+
+test('reports round ranges and rejects failed bypass, wrong exit or a single RSS sample', () => {
+  const a = sample()
+  const b = { ...sample(), round: 2 }
+  b.active.after.cpuMs = 220
+  const report = { engines: [engine], workload: { ...workload, rounds: 2 }, samples: [a, b], controls: [control(a), control(b)] }
+  const result = comparisonReport(report)
+  assert(result.ok)
+  assert.match(result.markdown, /150\.0 \[100\.0–200\.0\]/)
+  assert.match(result.markdown, /绕过内核/)
+  report.controls[0].relayConnections = 11
+  const failed = comparisonReport(report)
+  assert(!failed.ok)
+  assert.doesNotMatch(failed.markdown, /150\.0/)
+  a.domains[0].response.exit = 'primary'
+  a.active.samples.length = 1
+  const errors = validateSample(a, workload, false)
+  assert(errors.includes('域名出口验证失败'))
+  assert(errors.includes('资源采样失败'))
+})
+
 test('reports versioned columns, actual overlapped first bytes and CPU cost without inventing reloads', () => {
   const s = sample()
   assert.deepEqual(validateSample(s, workload, false), [])
   assert.match(validateSample(s, workload, true).join(), /重载/)
-  const result = comparisonReport({ engines: [engine], workload, samples: [s] })
+  const result = comparisonReport({ engines: [engine], workload, samples: [s], controls: [control(s)] })
   assert(result.ok)
   assert.match(result.markdown, /sing-box 合并 v1\.14\.13/)
   assert.match(result.markdown, /CPU 毫秒\/GiB \| 100\.0/)
@@ -101,11 +153,11 @@ test('separates large transfers with and without domain rules', () => {
   const bulk = (rules, speed) => {
     const pair = sample().network.normal
     pair.download.transfer.effectiveMbps = speed
-    return { engine: engine.id, bulk: true, rules, passes: [pair, pair], failures: [] }
+    return { engine: engine.id, round: 1, bulk: true, rules, passes: [pair, pair], failures: [] }
   }
   const report = {
     engines: [engine], workload: { ...workload, bulkBytes: 64 * 1024 ** 2 },
-    samples: [sample(), bulk(0, 900), bulk(20000, 700)],
+    samples: [sample(), bulk(0, 900), bulk(20000, 700)], controls: [control(sample()), control(sample(), true)],
   }
   const result = comparisonReport(report)
   assert(result.ok)

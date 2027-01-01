@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shadowsocks 逐轮传输记录</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #f2f5f8; color: #182b3c; font: 15px/1.6 system-ui, sans-serif }
+  main { max-width: 1140px; margin: auto; padding: 32px 4vw }
+  h1 { font-size: clamp(23px, 4vw, 32px); margin: 0 }
+  p { color: #4c6375; margin: 6px 0 20px }
+  section { border: 1px solid #d6e1eb; border-radius: 16px; background: white; padding: 20px; margin-top: 16px }
+  nav, .legend { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center }
+  select { font: inherit; max-width: 100%; border: 1px solid #a7bac8; border-radius: 6px; padding: 6px; color: inherit; background: white }
+  .legend { font-weight: 600; margin-bottom: 6px }
+  .default { color: #195bb1 }
+  .grouped { color: #b04310 }
+  .scroll { overflow-x: auto }
+  svg { display: block; width: 100%; font: 13px system-ui; color: #526677; fill: currentColor }
+  table { font-variant-numeric: tabular-nums; width: 100%; border-collapse: collapse; white-space: nowrap }
+  th, td { padding: 8px 12px; text-align: right; border-bottom: 1px solid #e5ecf1 }
+  th:first-child, td:first-child { text-align: left }
+  tr:hover { background: #f2f7fb }
+  summary { cursor: pointer; font-weight: 600; margin-bottom: 10px }
+  small { display: block; margin-top: 12px; color: #4c6375 }
+</style>
+<main>
+  <h1>Shadowsocks 逐轮传输记录</h1>
+  <p>本机 HTTPS 回环 · AES-256-GCM · 2 万域名 · IP 默认出口 · 8 MiB 预热已排除</p>
+  <nav>
+    <label>构建 <select id="engine"></select></label>
+    <label>方向 <select id="direction"><option value="download">下载</option><option value="upload">上传</option></select></label>
+    <label>横线 <select id="metric"><option value="median">每轮中位数</option><option value="total">每轮总吞吐</option></select></label>
+  </nav>
+  <section>
+    <div class="legend"><span class="default">● 默认调度</span><span class="grouped">◆ CPU 分组</span><span>吞吐 Mbps</span></div>
+    <div class="scroll"><svg id="plot" role="img" aria-label="各轮两组的单笔吞吐和每轮汇总值"></svg></div>
+    <small>每轮左侧为默认调度，右侧为 CPU 分组。每组的 5 个点从左到右依次为 5 次 64 MiB 传输。切换横线不会删除任何样本。</small>
+  </section>
+  <section>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>调度方式</th><th>跨轮中位数 Mbps</th><th>P25–P75 Mbps</th><th>轮间相对波动</th></tr></thead>
+        <tbody id="summary"></tbody>
+      </table>
+    </div>
+    <small>轮间相对波动等于四分位距除以跨轮中位数。每轮总吞吐等于 320 MiB 除以五次请求总耗时。两组可用 CPU 数量不同，表内数据只用于观察本次调度实验。</small>
+  </section>
+  <section>
+    <details open>
+      <summary>逐笔数据（Mbps）</summary>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>轮次与调度</th><th>第 1 次</th><th>第 2 次</th><th>第 3 次</th><th>第 4 次</th><th>第 5 次</th><th>中位数</th><th>总吞吐</th></tr></thead>
+          <tbody id="raw"></tbody>
+        </table>
+      </div>
+    </details>
+  </section>
+</main>
+<script>
+  const data = /*MEASUREMENTS*/{}
+  const get = id => document.getElementById(id)
+  const labels = ['默认调度', 'CPU 分组']
+  const colors = ['#195bb1', '#b04310']
+  const format = n => n.toFixed(1)
+  const total = values => values.length / values.reduce((s, v) => s + 1 / v, 0)
+  function quantile(values, q) {
+    const sorted = [...values].sort((a, b) => a - b)
+    const index = q * (sorted.length - 1)
+    const low = Math.floor(index)
+    return sorted[low] + (index - low) * (sorted[Math.ceil(index)] - sorted[low])
+  }
+  const median = values => quantile(values, 0.5)
+  function addRow(id, arm, cells) {
+    const row = get(id).insertRow()
+    for (const value of cells) row.insertCell().textContent = value
+    row.cells[0].className = arm ? 'grouped' : 'default'
+  }
+  function draw() {
+    const series = data[get('engine').value][get('direction').value]
+    const aggregate = get('metric').value === 'median' ? median : total
+    const rounds = series[0].length
+    const step = Math.ceil(Math.max(...series.flat(2)) / 1000) * 200
+    const width = 70 + rounds * 92
+    const y = speed => 312 - speed * 58 / step
+    const plot = get('plot')
+    plot.setAttribute('viewBox', '0 0 ' + width + ' 354')
+    plot.style.minWidth = width + 'px'
+    const marks = []
+    get('summary').replaceChildren()
+    get('raw').replaceChildren()
+    for (let i = 0; i <= 5; i++) {
+      const height = y(i * step)
+      marks.push(`<path d="M56 ${height} H${width - 10}" stroke="#dbe5ec"/><text x="48" y="${height + 4}" text-anchor="end">${i * step}</text>`)
+    }
+    for (let i = 0; i < rounds; i++) {
+      const center = 102 + i * 92
+      marks.push(`<text x="${center}" y="338" text-anchor="middle">第 ${i + 1} 轮</text>`)
+      series.forEach((batches, arm) => {
+        const values = batches[i]
+        const x = center + (arm ? 20 : -20)
+        const height = y(aggregate(values))
+        marks.push(`<g fill="${colors[arm]}"><path d="M${x - 18} ${height} h36" stroke="${colors[arm]}" stroke-width="2.5"/>`)
+        values.forEach((v, j) => {
+          const symbol = arm ? '<path d="M0 -4 L4 0 0 4 -4 0Z"/>' : '<circle r="3.6"/>'
+          marks.push(`<g transform="translate(${x + (j - 2) * 7} ${y(v)})"><title>${labels[arm]} 第 ${j + 1} 次 · ${format(v)} Mbps</title>${symbol}</g>`)
+        })
+        marks.push('</g>')
+        addRow('raw', arm, [(i + 1) + ' · ' + labels[arm], ...values.map(format), format(median(values)), format(total(values))])
+      })
+    }
+    plot.innerHTML = marks.join('')
+    series.forEach((batches, arm) => {
+      const speeds = batches.map(aggregate)
+      const q1 = quantile(speeds, 0.25)
+      const q3 = quantile(speeds, 0.75)
+      addRow('summary', arm, [labels[arm], format(median(speeds)), format(q1) + '–' + format(q3),
+        format(100 * (q3 - q1) / median(speeds)) + '%'])
+    })
+  }
+  for (const name of Object.keys(data)) get('engine').add(new Option(name))
+  document.querySelector('nav').addEventListener('change', draw)
+  if (Object.keys(data).length) draw()
+</script>
+</html>

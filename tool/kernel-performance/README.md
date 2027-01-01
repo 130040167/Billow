@@ -4,7 +4,7 @@
 
 ## 本地横评
 
-从仓库根目录运行 [compare.mjs](compare.mjs)。需要 Node.js 22 或更新版本，Windows 还需系统自带的 Windows PowerShell，Linux 和 macOS 需要 `ps`。脚本只用 Node.js 内置模块，不需要安装前端依赖、管理员权限、订阅或公网节点。
+从仓库根目录运行 [compare.mjs](compare.mjs)。需要 Node.js 22 或更新版本，Windows 还需系统自带的 Windows PowerShell，Linux 和 macOS 需要 `ps`，Linux 另需 `getconf` 和 `/proc`。脚本只用 Node.js 内置模块，不需要安装前端依赖、管理员权限、订阅或公网节点。
 
 准备同一平台、同一架构的可信内核可执行文件。Billow Rust 使用安装目录 `runtime` 下的 `billow-kernel`。也可从源码构建，构建完成后使用 Cargo 输出目录里的 `release/billow-kernel`。
 
@@ -38,13 +38,85 @@ node tool/kernel-performance/compare.mjs --concord ./bin/concord --concord-sourc
 
 ### 测量口径
 
-- 默认 `--rounds 4 --rules 20000`。轮换起始内核，每个进程单独运行。保持相同的 Node.js 版本和电源模式，测试期间避免同时编译、测速或下载。单轮只适合检查能否运行。
-- Billow、Mihomo 和 Concord 使用逐条 DOMAIN 规则。sing-box 默认 `--sing-box-rules merged` 将相同域名放入一条规则，`split` 逐条配置，`both` 每轮交替先后测两种写法。目标是回环 IP，所有域名规则未命中，最后走手动选择组。
-- 主测试分别启动零域名和指定域名配置。后者测 8 MiB 上传和下载、单向 60 ms 延迟、60 ± 20 ms 抖动、300 ms 中断恢复、至少 4 秒连续下载及 3 次出口切换。CPU 只计内核进程，RSS 是工作集采样，非峰值。sing-box 跳过配置重载，其 Clash API 对该请求只返回 204。
+- 默认 `--rounds 8 --rules 20000 --seconds 8`。轮换起始内核，每个进程单独运行。保持相同的 Node.js 版本和电源模式，测试期间避免同时编译、测速或下载。单轮只适合检查能否运行。报告用方括号列出各轮指标范围，范围重叠或仅有小幅差异时不宜下结论。
+- Billow、Mihomo 和 Concord 使用逐条 DOMAIN 规则。sing-box 默认 `--sing-box-rules merged` 将相同域名放入一条规则，`split` 逐条配置，`both` 每轮交替先后测两种写法。每轮分别请求首条、中间和末条域名，验证命中后流量经备用出口返回，再用规则之外的域名验证默认出口。中继将这些测试名称映射到固定回环端点。首字节包含连接和转发时间。吞吐与资源测试继续使用回环 IP，走默认出口。
+- 主测试分别启动零域名和指定域名配置。后者测 8 MiB 上传和下载、单向 60 ms 延迟、60 ± 20 ms 抖动、300 ms 中断恢复、连续下载及 3 次出口切换。sing-box 跳过配置重载，其 Clash API 对该请求只返回 204。
+- 每轮在内核测试前或后直接连接本地中继，绕过被测内核，保留客户端、HTTP 中继、端点、载荷与校验。三个角色共用一个 Node.js 进程。报告同时给出 Node CPU 占用（单核为 100%）。对照是测试端吞吐的参考，不能当作硬上限或用来校正内核速度。对照失败时整份报告隐藏性能数字。
 - 64 MiB 补测分别使用零域名和指定域名配置，每轮交替顺序。首次请求成功后静置 250 ms，做两对上下行传输并交换方向顺序。`--skip-bulk` 只跑主测试。
-- Windows 通过 PowerShell 读取进程累计 CPU 时间，Linux 和 macOS 使用 `ps`。部分系统的 `ps` 只显示整秒，短时间测量可能出现零值或较大波动。
+- CPU 毫秒/GiB 只计内核进程。Windows 用一个 PowerShell 进程连续采样，Linux 通过 `/proc` 和 `getconf CLK_TCK` 读取 CPU 时间，macOS 用 `ps`。连续下载每约 750 ms 采一次工作集，少于三次视为失败。采样最大值可能低于真实峰值。
 - [loopback.mjs](loopback.mjs) 通过 mixed 端口发起 HTTP CONNECT，经 HTTP 出口到本机端点，校验出口、长度及 SHA-256。每次首字节到达后以 10 ms 间隔发出 5 个短请求。首字节 P95 只计与传输重叠的探针，合并上下行。结果包含端点、校验及调度开销，不能外推真实公网、域名命中、TUN、UDP 或移动端表现。
 - 每轮每列有 1 组主测试和 2 组补测。出现非预期失败时返回非零退出码，报告列出失败组并隐藏该列性能数字。用 `node --test tool/kernel-performance/compare.test.mjs tool/kernel-performance/benchmark.test.mjs` 运行工具自测。
+
+## 加密协议回环
+
+[tls-wan.py](tls-wan.py) 使用 Python 3.11 以上版本和 PATH 中的 OpenSSL。前三个路径依次是 Billow 候选版、Billow 对照版和 Mihomo。Mihomo 同时提供独立的代理服务端。可选 `--sing-box` 和 `--concord`。各程序需支持所选协议。
+
+```powershell
+python tool/kernel-performance/tls-wan.py ./bin/billow-new.exe ./bin/billow-old.exe ./bin/mihomo.exe --sing-box ./bin/sing-box.exe --concord ./bin/concord.exe --profiles loopback --protocols shadowsocks --rules 20000 --rounds 3 > ss-download.json
+```
+
+- `loopback` 单独使用，系统需能绑定 127.0.0.2。此模式不调用 `ip`、`tc` 或 `ethtool`，不修改网络配置。以下 Linux 的 `local` 模式仍有 1 ms 延迟和 24 Mbit/s 限速。
+- 默认下载，上传加 `--direction upload`。每次经 HTTP CONNECT 和加密节点传输 8 MiB HTTPS 载荷。收到首批正文后以 10 ms 间隔发起 4 波短请求，每波 2 个。用 `duringBulk` 判断发起时大请求是否仍在进行。长短请求均校验内容哈希、端点收据和对端转发连接数。检查退出码和 JSON 的 `ok`，不应仅挑成功的样本统计。
+- 支持 `shadowsocks`（AES-256-GCM）、`reality-vision`、`anytls` 和 `trojan-reality`。默认 `--rules 0`。显式加入域名时 sing-box 合并为一个数组，其他客户端逐条配置，HTTPS 目标是本地 IP，匹配最终出口。该工具不测 TUN 或 UDP。
+
+### 排查短传输速度波动
+
+将上述命令的 `--rounds 3` 改为 `--diagnose-loopback --rounds 8`。FlClash Windows 便携包可将 `--concord` 指向解压后的 `FlClashCore.exe`。记录便携包标签与文件哈希，程序自报的内核版本可能在多次发布中保持不变。
+
+每个进程先运行标准 8 MiB 测试，再用新连接分别测 8 MiB 和 64 MiB，每种大小各做一次单独传输和一次带 8 个并发短请求的传输。每 4 轮轮换四种条件的位置。追加结果在每行的 `diagnostics` 中，逐次核验载荷和对端转发数，仅标准测量采集进程资源。任一追加测试失败都会令顶层 `ok` 为假。原有 Linux 网络整形模式不能与该参数混用。
+
+诊断模式最后按相同轮数和四种条件复测 HTTPS 直连，结果写入 `directControls`。直连保留 Python 客户端、TLS 端点、并发调度与哈希校验，跳过 CONNECT、代理内核和代理服务端。它可帮助识别测试环境的波动，但不宜直接相减来估算加密开销。
+
+总吞吐使用 `receivedBytes × 8 / seconds / 1e6`，含 CONNECT、TLS、正文和校验。下载时用 `ttfbMs` 观察收到响应头前的耗时，上传时用 `originFirstReadMs` 观察端点收到首块正文前的耗时。`maxBodyReadGapMs` 是相邻读取之间的最长间隔，可能包含调度和校验开销。分别比较同一进程内有无短请求和不同载荷的变化，避免只比峰值。用 `python -B tool/kernel-performance/test_tls_wan.py` 运行离线自测。
+
+### 稳定吞吐与配对统计
+
+使用 Python 3.11 以上版本和 PATH 中的 OpenSSL，在仓库根目录运行以下 PowerShell 命令。准备好各版本的可执行文件，按实际路径替换。前两个位置依次传入 Billow 候选版和对照版，第三个 Mihomo 同时提供独立的代理服务端。示例中的 Concord 来自 [FlClash 便携包](https://github.com/concord-net/FlClash/releases/tag/v0.9.8-pre.1%2B2)。`--flclash` 用于标注安装包版本，内核自报版本和二进制 SHA-256 单独记录。
+
+```powershell
+foreach ($direction in 'download', 'upload') {
+  python tool/kernel-performance/tls-wan.py ./bin/billow-new.exe ./bin/billow-old.exe ./bin/mihomo.exe `
+    --sing-box ./bin/sing-box.exe --concord ./bin/FlClashCore.exe `
+    --profiles loopback --protocols shadowsocks --rules 20000 --rounds 10 `
+    --direction $direction --steady-loopback | Set-Content -Encoding utf8 "steady-$direction.json"
+  if ($LASTEXITCODE -ne 0) { throw "测量失败 $direction" }
+}
+python tool/kernel-performance/tls_stats.py steady-download.json steady-upload.json `
+  --flclash v0.9.8-pre.1+2 --out ./tool/kernel-performance/.cache/steady
+```
+
+- 每次选一个协议。例中使用 Shadowsocks AES-256-GCM，载入 2 万个域名，sing-box 合并为一个数组。目标为 IP，走默认出口。测试需要能够绑定 127.0.0.2，不做网络整形、并发短请求或资源采样。
+- 每轮每个客户端启动一次，先预热 8 MiB，再串行传输 5 次 64 MiB，每次新建连接。全部请求都校验，预热不计入统计。每两轮为一组，组内顺序相反，组间轮换起始位置。建议以客户端数量的两倍为轮数单位，五个构建测十轮可使各位置和两两先后次数均衡。
+- 每轮前后各做一组同样的 HTTPS 直连，观察环境变化。保留全部慢样本，直连结果不参与分数修正。单次失败、缺轮或两份数据的构建和负载不一致时，统计脚本拒绝生成新报告。
+- 每轮取 5 次吞吐的中位数，跨轮报告中位数、P25–P75 和中位绝对偏差。相对波动为四分位距除以中位数。总吞吐另按所有正式请求总字节和总耗时计算。以同轮 Billow 对照版为基准，先逐轮计算相对变化，再取中位数。10 轮的统计样本量为 10。
+- 配对变化区间由二项分布和排序后的轮次变化值计算，假设各轮独立、分布连续且中位数相同。少于 6 轮不展示区间。10 轮取第 2 和第 9 小的值，单项覆盖率约 97.85%。区间包含零时，无法确认快慢。多项比较、时间相关性和同机负载会限制结论。
+- 逐轮留一范围展示每次去掉一轮后配对变化的最小值与最大值，用于判断单轮能否改变结果的方向。轮内波动来自同一进程的 5 笔，轮间波动分别使用各轮首次、各轮中位数和各轮总吞吐计算。
+- 可只传一个方向的 JSON 给 [tls_stats.py](tls_stats.py)。输出包括 `report.md`、`summary.json`、`rounds.csv`。CSV 保留每轮执行顺序、吞吐、分段耗时、轮内波动、配对变化和前后直连对照。原始 JSON 保留每笔耗时、内容摘要、端点收据和每批代理转发计数。运行 `python -B tool/kernel-performance/test_tls_wan.py` 可执行离线测试。
+
+### CPU 分组对照复测
+
+[tls_affinity.py](tls_affinity.py) 在 Windows 或 Linux 上对比默认调度与 CPU 分组。需要 Python 3.11 以上版本、PATH 中的 OpenSSL、能够绑定 127.0.0.2 的回环接口和五个独立可执行文件。请按照本机可用的逻辑 CPU 编号修改示例。三组编号依次用于 Python 测速程序与 HTTPS 端点、Mihomo 服务端、当轮被测客户端。各组不能重叠，启动时会检查可用范围。测试只设置本次进程及子进程的 CPU 亲和性。
+
+```powershell
+python tool/kernel-performance/tls_affinity.py --collect `
+  ./bin/billow-new.exe ./bin/billow-old.exe ./bin/mihomo.exe ./bin/sing-box.exe ./bin/FlClashCore.exe `
+  --cpu-groups 6,7 2,3 4,5 --rounds 10 --flclash v0.9.8-pre.1+2 `
+  --out ./tool/kernel-performance/.cache/affinity
+```
+
+每轮先上传后下载，每个方向都跑两组。奇数轮先跑默认组，偶数轮先跑 CPU 分组。每组独立启动测速进程和代理服务端，组内五个客户端的顺序由 `--steady-offset` 指定的轮换位置决定。同轮两组顺序相同。每 10 轮完成一个均衡周期。测试固定使用 Shadowsocks AES-256-GCM 和 2 万域名，sing-box 使用单个域名数组，目标为 IP。传输规格和校验方式与上述稳定吞吐测试相同。使用新的输出目录，避免混用不同批次的数据。
+
+离线重建报告只需 Python 标准库和 `raw` 目录中的单轮 JSON。轮数须与采集时一致。
+
+```powershell
+python tool/kernel-performance/tls_affinity.py --raw ./tool/kernel-performance/.cache/affinity/raw `
+  --rounds 10 --flclash v0.9.8-pre.1+2 --out ./tool/kernel-performance/.cache/recomputed
+```
+
+- `report.md` 对比两组吞吐和波动。`changes.json` 保留每轮的波动差，单位为百分点。先算同轮分组减默认组的差值，再取各轮中位数。
+- 在浏览器中打开生成的 `rounds.html` 查看逐笔速度和轮间波动。可切换构建、方向、每轮中位数和每轮总吞吐。页面完全离线，重建时需要将模板 `tls_affinity.html` 和两个 Python 统计脚本放在同一目录。
+- `default/` 和 `grouped/` 各含独立报告、逐轮 CSV、汇总和双向原始数据。Billow 的版本配对仅在同组内计算。主指标使用每轮吞吐中位数，另以每轮 320 MiB 总字节除以 5 次耗时之和复核，保留慢请求的耗时影响。标准差按单笔请求计算，区间仍按轮计算。
+- CPU 分组影响进程可使用的核心数量。其他应用仍可使用这些核心，Python 客户端、HTTPS 端点和哈希校验也仍共享进程。不能把两组差异单独归因于线程迁移或内核实现。仅需固定分组时可以直接在 `tls-wan.py --steady-loopback` 的命令中加 `--cpu-groups 6,7 2,3 4,5`。不传该参数时保持默认调度。
 
 ## 历史发布基线与受控网络
 

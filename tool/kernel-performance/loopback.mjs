@@ -159,7 +159,7 @@ function relayWithDelay(source, destination, shape) {
 
 // The relay is an HTTP CONNECT peer used as the kernel's actual outbound.
 // A controlled source port and exit marker prove each request used that path.
-async function startRelay(targetPort, expectedAuthority) {
+async function startRelay(targetPort, authorities) {
   let shape = { delayMs: 0, jitterMs: 0 }
   let down = false
   let connections = 0
@@ -179,7 +179,7 @@ async function startRelay(targetPort, expectedAuthority) {
     const initialShape = shape
     const head = await readHead(client)
     const target = /^CONNECT ([^ ]+) HTTP\/1\.[01](?:\r\n|$)/i.exec(head)?.[1]
-    if (target !== expectedAuthority) {
+    if (!authorities.has(target)) {
       client.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n')
       return
     }
@@ -223,7 +223,7 @@ async function startRelay(targetPort, expectedAuthority) {
   }
 }
 
-export async function startFixture(payloadBytes) {
+export async function startFixture(payloadBytes, rules = 0) {
   const payload = Buffer.alloc(payloadBytes, 0xAD)
   const payloadSha256 = createHash('sha256').update(payload).digest('hex')
   const probeBody = Buffer.from('Billow benchmark probe\n')
@@ -272,10 +272,19 @@ export async function startFixture(payloadBytes) {
     const port = await listen(primary)
     const authority = `${host}:${port}`
     const alternatePort = await listen(alternate)
-    firstRelay = await startRelay(port, authority)
-    secondRelay = await startRelay(alternatePort, authority)
+    // Never resolve a supplied name. Every allowed target maps to the
+    // corresponding local endpoint, including the negative control.
+    const domainProbes = rules ? [
+      ...[...new Set([0, Math.floor(rules / 2), rules - 1])].map((index) => ({
+        authority: `benchmark-${index}.invalid:${port}`, wantedExit: 'alternate',
+      })),
+      { authority: `benchmark-${rules}.invalid:${port}`, wantedExit: 'primary' },
+    ] : []
+    const authorities = new Set([authority, ...domainProbes.map((p) => p.authority)])
+    firstRelay = await startRelay(port, authorities)
+    secondRelay = await startRelay(alternatePort, authorities)
     return {
-      authority, payload, payloadSha256, probeBody, probeSha256, primary: firstRelay, alternate: secondRelay, close,
+      authority, domainProbes, payload, payloadSha256, probeBody, probeSha256, primary: firstRelay, alternate: secondRelay, close,
       trackUpload(onFirstByte) {
         const id = randomUUID()
         const clock = payloadClock(onFirstByte)

@@ -21,7 +21,7 @@ const megabyte = 1024 * 1024
 const digest = (data) => createHash('sha256').update(data).digest('hex')
 const defaultDelivery = fileURLToPath(new URL('./.cache/reports/delivery.json', import.meta.url))
 
-export function configText({ mixed, controller, upstream, alternate, secret, rules, selection = 'benchmark' }) {
+export function configText({ mixed, controller, upstream, alternate, secret, rules, selection = 'benchmark', domainProbes = false }) {
   return [
     `mixed-port: ${mixed}`,
     'allow-lan: false',
@@ -36,7 +36,7 @@ export function configText({ mixed, controller, upstream, alternate, secret, rul
     'proxy-groups:',
     '  - { name: benchmark, type: select, proxies: [primary, alternate] }',
     'rules:',
-    ...Array.from({ length: rules }, (_, index) => `  - DOMAIN,benchmark-${index}.invalid,REJECT`),
+    ...Array.from({ length: rules }, (_, index) => `  - DOMAIN,benchmark-${index}.invalid,${domainProbes ? 'alternate' : 'REJECT'}`),
     `  - MATCH,${selection}`,
     '',
   ].join('\n')
@@ -126,6 +126,15 @@ async function control(port, secret, route, { method = 'GET', body } = {}) {
   return { status: response.status, ok: response.ok, data }
 }
 
+let linuxTicks
+export function linuxCpuMs(stat, ticks) {
+  // comm may contain spaces and parentheses. Fields 14 and 15 are utime and stime.
+  const fields = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)
+  const ms = (Number(fields[11]) + Number(fields[12])) * 1000 / ticks
+  if (!(ticks > 0) || !Number.isFinite(ms)) throw new Error('unable to parse Linux CPU ticks')
+  return ms
+}
+
 async function sampleResources(pid, port, secret) {
   const requestedAt = Date.now()
   try {
@@ -141,6 +150,8 @@ async function sampleResources(pid, port, secret) {
       const factor = [1, 60, 3600, 86400]
       metrics = { rssBytes: Number(rss) * 1024, cpuMs: seconds * fields.reduce((sum, n, index) => sum + n * factor[index], 0) }
       if (process.platform === 'linux') {
+        linuxTicks ??= Number((await run('getconf', ['CLK_TCK'], { timeout: 5000 })).stdout)
+        metrics.cpuMs = linuxCpuMs(await readFile('/proc/' + pid + '/stat', 'utf8'), linuxTicks)
         const status = await readFile(`/proc/${pid}/status`, 'utf8')
         const hwm = /^VmHWM:\s+(\d+)\s+kB/m.exec(status)
         const threads = /^Threads:\s+(\d+)/m.exec(status)
@@ -230,8 +241,27 @@ async function measureInterruption(port, fixture, kernel, outageMs) {
   }
 }
 
-async function measureActivity(port, fixture, resources, minimumMs, intervalMs) {
+// Launch just one PowerShell process for the time series. Starting a second
+// process for every sample would compete with both the relay and the client.
+async function windowsActivity(pid, minimumMs, intervalMs) {
+  const script = [
+    '$ErrorActionPreference="Stop"',
+    '$p=Get-Process -Id ' + pid,
+    '$timer=[Diagnostics.Stopwatch]::StartNew()',
+    'while ($timer.ElapsedMilliseconds -lt ' + (minimumMs - intervalMs) + ') {',
+    '  $p.Refresh()',
+    '  [ordered]@{rssBytes=$p.WorkingSet64;cpuMs=$p.TotalProcessorTime.TotalMilliseconds} | ConvertTo-Json -Compress',
+    '  Start-Sleep -Milliseconds ' + intervalMs,
+    '}',
+  ].join('\n')
+  const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
+    { windowsHide: true, timeout: minimumMs + 8000 })
+  return stdout.trim().split(/\r?\n/).map((line) => JSON.parse(line))
+}
+
+export async function measureActivity(port, fixture, resources, minimumMs, intervalMs, seriesPid) {
   const before = await resources()
+  const nodeStart = process.cpuUsage()
   const started = performance.now()
   const deadline = started + minimumMs
   let requests = 0
@@ -250,18 +280,26 @@ async function measureActivity(port, fixture, resources, minimumMs, intervalMs) 
     }
   })()
   const samples = []
-  do {
-    await delay(Math.min(50, Math.floor(minimumMs / 4)))
-    samples.push(await resources())
+  if (seriesPid && process.platform === 'win32') {
+    try {
+      samples.push(...await windowsActivity(seriesPid, minimumMs, intervalMs))
+    } catch (error) {
+      samples.push({ error: error.message })
+    }
     sampled = true
-    const remaining = deadline - performance.now()
-    if (remaining <= intervalMs) break
-    await delay(intervalMs)
-  } while (performance.now() < deadline)
+  } else {
+    do {
+      await delay(samples.length ? intervalMs : Math.min(50, Math.floor(minimumMs / 4)))
+      samples.push(await resources())
+      sampled = true
+    } while (deadline - performance.now() > intervalMs)
+  }
   await active
   const durationMs = performance.now() - started
+  const node = process.cpuUsage(nodeStart)
+  const nodeCpuPercent = (node.user + node.system) / (durationMs * 10)
   const after = await resources()
-  return { before, samples, after, requests, failures, deliveredBytes, durationMs }
+  return { before, samples, after, requests, failures, deliveredBytes, durationMs, nodeCpuPercent }
 }
 
 async function measureAction(port, fixture, action, wantedExit, expected) {
@@ -281,7 +319,8 @@ export async function measureSample(engine, fixture, workload, round) {
     let controller = await reservePort()
     while (controller === mixed) controller = await reservePort()
     const secret = randomBytes(20).toString('hex')
-    const settings = { mixed, controller, secret, upstream: fixture.primary.port, alternate: fixture.alternate.port, rules: workload.rules }
+    const settings = { mixed, controller, secret, upstream: fixture.primary.port, alternate: fixture.alternate.port,
+      rules: workload.rules, domainProbes: workload.domainProbes }
     const configPath = join(dir, engine.profile?.configName ?? 'config.yaml')
     const render = engine.profile?.configText ?? configText
     const largeConfig = render(settings)
@@ -320,9 +359,19 @@ export async function measureSample(engine, fixture, workload, round) {
     output.largeStartup.process = await resources()
     await delay(workload.idleMs)
     output.idle = await resources()
+    if (workload.domainProbes) {
+      output.domains = []
+      for (const { authority, wantedExit } of fixture.domainProbes) {
+        const relay = fixture[wantedExit]
+        const before = relay.counters.connections
+        const response = await requestThrough(mixed, { ...fixture, authority }, { wantedExit })
+        output.domains.push({ wantedExit, response, relayConnections: relay.counters.connections - before })
+      }
+    }
     output.network = await measureNetwork(mixed, fixture, workload.network)
     output.interruption = await measureInterruption(mixed, fixture, kernel, workload.outageMs)
-    output.active = await measureActivity(mixed, fixture, resources, workload.activityMs, workload.resourceIntervalMs)
+    output.active = await measureActivity(mixed, fixture, resources, workload.activityMs, workload.resourceIntervalMs,
+      workload.multiSample ? kernel.pid : undefined)
     await delay(workload.idleMs)
     output.settled = await resources()
     output.lifecycle = []
