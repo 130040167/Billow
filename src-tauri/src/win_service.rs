@@ -1306,19 +1306,35 @@ pub fn plan_persistent_kill_switch_filters(
     let mut dynamic_filters = Vec::new();
 
     // Weight 14 (block): absolute IPv6 leak block (outranks Wintun, online LAN, offline LAN).
-    // Only installed as PERSISTENT when an explicit persistent Kill Switch (global or per-app)
-    // is active; when no persistent Kill Switch is enabled, IPv6 WFP block is installed strictly
-    // as a DYNAMIC online filter (below) so disconnecting, exiting, crashing, or rebooting never
-    // leaves host IPv6 permanently blocked (R8/R13).
-    if cfg.block_ipv6 && has_any_persistent_lock {
-        for layer in [WfpLayer::ConnectV6, WfpLayer::RecvAcceptV6] {
-            persistent_filters.push(WfpFilterPlan {
-                name: "billow-pks-ipv6-block",
-                layer,
-                permit: false,
-                weight: WFP_WEIGHT_PERSISTENT_IPV6_BLOCK,
-                conditions: Vec::new(),
-            });
+    // Strictly mirrors global vs. per-app isolation semantics (R8/R13):
+    // - When `global_enabled == true`, install host-wide PERSISTENT `billow-pks-ipv6-block`.
+    // - When `global_enabled == false`, NEVER install host-wide persistent IPv6 blocks: only scope
+    //   persistent `billow-pks-ipv6-block` to `unique_controlled_conds` (per-app Kill Switch / Block),
+    //   while online host-wide IPv6 protection is enforced by DYNAMIC `billow-dks-ipv6-block` below
+    //   so disconnecting, exiting, crashing, or rebooting never leaves unrelated apps without IPv6.
+    if cfg.block_ipv6 {
+        if cfg.global_enabled {
+            for layer in [WfpLayer::ConnectV6, WfpLayer::RecvAcceptV6] {
+                persistent_filters.push(WfpFilterPlan {
+                    name: "billow-pks-ipv6-block",
+                    layer,
+                    permit: false,
+                    weight: WFP_WEIGHT_PERSISTENT_IPV6_BLOCK,
+                    conditions: Vec::new(),
+                });
+            }
+        } else {
+            for app_cond in &unique_controlled_conds {
+                for layer in [WfpLayer::ConnectV6, WfpLayer::RecvAcceptV6] {
+                    persistent_filters.push(WfpFilterPlan {
+                        name: "billow-pks-ipv6-block",
+                        layer,
+                        permit: false,
+                        weight: WFP_WEIGHT_PERSISTENT_IPV6_BLOCK,
+                        conditions: vec![app_cond.clone()],
+                    });
+                }
+            }
         }
     }
 
@@ -1522,9 +1538,10 @@ pub fn plan_persistent_kill_switch_filters(
                 None => WfpCondition::InterfaceTypeVirtual,
             };
 
-            // Weight 14 (dynamic, block): online-only IPv6 leak block when `block_ipv6` is
-            // enabled without any persistent Kill Switch. Automatically revoked on disconnect/exit/crash.
-            if cfg.block_ipv6 && !has_any_persistent_lock {
+            // Weight 14 (dynamic, block): online-only host-wide IPv6 leak block whenever
+            // `block_ipv6` is enabled without global persistent Kill Switch. Automatically revoked
+            // on disconnect, exit, crash, or reboot so unrelated apps never lose IPv6 offline.
+            if cfg.block_ipv6 && !cfg.global_enabled {
                 for layer in [WfpLayer::ConnectV6, WfpLayer::RecvAcceptV6] {
                     dynamic_filters.push(WfpFilterPlan {
                         name: "billow-dks-ipv6-block",
@@ -7469,11 +7486,106 @@ mod tests {
         assert_eq!(dyn_v6_blocks.len(), 2, "online dynamic IPv6 block must cover ConnectV6 and RecvAcceptV6");
 
         // Offline / disconnected / exited: BOTH persistent and dynamic filters are completely empty!
-        let mut offline_cfg = base_cfg;
+        let mut offline_cfg = base_cfg.clone();
         offline_cfg.online_kernel_running = false;
         let offline_plan = plan_persistent_kill_switch_filters(&offline_cfg).unwrap();
         assert!(offline_plan.persistent_filters.is_empty());
         assert!(offline_plan.dynamic_filters.is_empty());
+
+        // Counterexample A: global_enabled=false, NO Kill Switch at all, only a single per-app Block
+        // rule + block_ipv6=true -> NEVER emit host-wide persistent IPv6 block; scope persistent
+        // IPv6 block strictly to the blocked app, and emit dynamic host-wide IPv6 block only online.
+        let mut app_block_cfg = base_cfg.clone();
+        app_block_cfg.app_rules = vec![PersistentAppLockRule {
+            id: "blk-telemetry".into(),
+            target: Some(PersistentAppTarget::ImagePath(
+                r"C:\Program Files\Vendor\telemetry.exe".into(),
+            )),
+            action: PersistentAppAction::Block,
+            ..Default::default()
+        }];
+        let app_block_online = plan_persistent_kill_switch_filters(&app_block_cfg).unwrap();
+        let app_block_pks_v6: Vec<&WfpFilterPlan> = app_block_online
+            .persistent_filters
+            .iter()
+            .filter(|f| f.name == "billow-pks-ipv6-block")
+            .collect();
+        assert_eq!(app_block_pks_v6.len(), 2);
+        assert!(
+            app_block_pks_v6.iter().all(|f| !f.conditions.is_empty()),
+            "per-app Block + block_ipv6 must never emit host-wide persistent IPv6 block"
+        );
+        assert_eq!(
+            app_block_online
+                .dynamic_filters
+                .iter()
+                .filter(|f| !f.permit && f.name == "billow-dks-ipv6-block" && f.conditions.is_empty())
+                .count(),
+            2,
+            "online dynamic host-wide IPv6 block must remain active when global_enabled=false"
+        );
+        let mut app_block_offline_cfg = app_block_cfg;
+        app_block_offline_cfg.online_kernel_running = false;
+        let app_block_offline = plan_persistent_kill_switch_filters(&app_block_offline_cfg).unwrap();
+        assert!(app_block_offline.dynamic_filters.is_empty());
+        assert!(
+            app_block_offline
+                .persistent_filters
+                .iter()
+                .filter(|f| f.name == "billow-pks-ipv6-block")
+                .all(|f| !f.conditions.is_empty()),
+            "offline persistent IPv6 filters must remain strictly app-scoped"
+        );
+
+        // Counterexample B: global_enabled=false, single per-app Kill Switch + block_ipv6=true ->
+        // persistent IPv6 block strictly scoped to the kill-switched app; dynamic host-wide online.
+        let mut app_ks_cfg = base_cfg.clone();
+        app_ks_cfg.app_rules = vec![PersistentAppLockRule {
+            id: "ks-cursor".into(),
+            target: Some(PersistentAppTarget::ImagePath(
+                r"C:\Users\dev\AppData\Local\Programs\cursor\Cursor.exe".into(),
+            )),
+            action: PersistentAppAction::KillSwitch,
+            ..Default::default()
+        }];
+        let app_ks_online = plan_persistent_kill_switch_filters(&app_ks_cfg).unwrap();
+        let app_ks_pks_v6: Vec<&WfpFilterPlan> = app_ks_online
+            .persistent_filters
+            .iter()
+            .filter(|f| f.name == "billow-pks-ipv6-block")
+            .collect();
+        assert_eq!(app_ks_pks_v6.len(), 2);
+        assert!(
+            app_ks_pks_v6.iter().all(|f| !f.conditions.is_empty()),
+            "per-app Kill Switch + block_ipv6 must never emit host-wide persistent IPv6 block"
+        );
+        assert_eq!(
+            app_ks_online
+                .dynamic_filters
+                .iter()
+                .filter(|f| !f.permit && f.name == "billow-dks-ipv6-block" && f.conditions.is_empty())
+                .count(),
+            2
+        );
+
+        // Global persistent Kill Switch + block_ipv6=true -> host-wide persistent IPv6 block,
+        // no duplicate dynamic billow-dks-ipv6-block.
+        let mut global_cfg = base_cfg;
+        global_cfg.global_enabled = true;
+        let global_plan = plan_persistent_kill_switch_filters(&global_cfg).unwrap();
+        let global_pks_v6: Vec<&WfpFilterPlan> = global_plan
+            .persistent_filters
+            .iter()
+            .filter(|f| f.name == "billow-pks-ipv6-block")
+            .collect();
+        assert_eq!(global_pks_v6.len(), 2);
+        assert!(global_pks_v6.iter().all(|f| f.conditions.is_empty()));
+        assert!(
+            !global_plan
+                .dynamic_filters
+                .iter()
+                .any(|f| f.name == "billow-dks-ipv6-block")
+        );
     }
 
     #[test]
