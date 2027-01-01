@@ -4109,7 +4109,10 @@ impl ProcessRuntime {
                         if let Some(port) = read_i64(&next, key).and_then(|p| u16::try_from(p).ok())
                             && port != 0
                             && !listeners.iter().any(|k| read_i64(&current, k) == Some(i64::from(port)))
-                            && controller_bind_in_use(host, port)
+                            && (controller_bind_in_use(host, port)
+                                || (key == "mixed-port" && std::net::UdpSocket::bind((
+                                    ExternalControllerSettings::cleaned_bind(host).as_str(), port,
+                                )).is_err()))
                         {
                             self.pending_failure_hint = Some(FailureHint::Port);
                             let address = format!("{host}:{port}");
@@ -18146,6 +18149,20 @@ mod tests {
     use crate::nodes::{KERNEL_DOWN, NEED_PROFILE, NO_MATCH, NO_NODES, NOT_MANUAL, NodeDelay};
     use crate::takeover::{MemoryProxy, MemoryTun, MemoryVpn};
 
+    // Windows may exclude a UDP range while allowing the same ports for TCP.
+    // A Mihomo mixed listener needs both transports on the same port.
+    fn mixed_test_listener() -> std::net::TcpListener {
+        for _ in 0..64 {
+            let addr = ("127.0.0.1", 1024 + rand::random::<u16>() % 48128);
+            if let Ok(_udp) = std::net::UdpSocket::bind(addr)
+                && let Ok(tcp) = std::net::TcpListener::bind(addr)
+            {
+                return tcp;
+            }
+        }
+        panic!("no free TCP/UDP loopback port");
+    }
+
     #[cfg(not(target_os = "android"))]
     #[test]
     #[ignore = "requires BILLOW_TEST_RESOURCES pointing to the built desktop runtime bundle"]
@@ -18160,7 +18177,7 @@ mod tests {
         // Match the Windows service's validated home, including its verbatim prefix.
         #[cfg(windows)]
         let home = home.canonicalize().unwrap();
-        let port_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port_socket = mixed_test_listener();
         let port = port_socket.local_addr().unwrap().port();
         let api_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let api_port = api_socket.local_addr().unwrap().port();
@@ -18189,7 +18206,7 @@ mod tests {
         book.runtime_base = Some(mmdb_yaml.clone());
         let home = runtime.home_dir.clone();
         book.install_geo(&mut runtime, &home, staged.path(), &mut batch).unwrap();
-        assert!(batch.results.iter().all(|r| r.sync == Some(crate::resources::GeoSync::Synced)));
+        assert!(batch.results.iter().all(|r| r.sync == Some(crate::resources::GeoSync::Synced)), "{:?}", batch.results);
         assert_eq!(runtime.process_started(), started);
         let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let conflict = mmdb_yaml.replace(
@@ -18198,6 +18215,13 @@ mod tests {
         );
         assert!(runtime.start_or_reload(&conflict).is_err());
         assert_eq!(runtime.take_failure_hint(), Some(FailureHint::Port));
+        let udp_port = mixed_test_listener().local_addr().unwrap().port();
+        let _udp = std::net::UdpSocket::bind(("127.0.0.1", udp_port)).unwrap();
+        let conflict = mmdb_yaml.replace(&format!("mixed-port: {port}"), &format!("mixed-port: {udp_port}"));
+        assert!(runtime.start_or_reload(&conflict).is_err());
+        assert_eq!(runtime.take_failure_hint(), Some(FailureHint::Port));
+        assert_eq!(runtime.process_started(), started);
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
         let invalid = mmdb_yaml.replace("MATCH,DIRECT", "UNKNOWN-RULE,example.test,DIRECT");
         assert!(runtime.start_or_reload(&invalid).is_err());
         assert_eq!(runtime.process_started(), started, "a rejected reload must not respawn");
@@ -18401,7 +18425,7 @@ mod tests {
         let mut manager = crate::kernel::KernelManager::open(dir.0.join("kernels"), crate::kernel::PlatformTarget::current());
         manager.seed_desktop(&resources).unwrap();
         crate::bundled_geo::seed_directory(&resources.join("geo"), &home).unwrap();
-        let port_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port_socket = mixed_test_listener();
         let port = port_socket.local_addr().unwrap().port();
         drop(port_socket);
         let yaml = format!("mixed-port: {port}\nmode: rule\nrules:\n  - GEOSITE,cn,DIRECT\n  - MATCH,DIRECT\n");
@@ -18488,7 +18512,7 @@ mod tests {
             let changed = build_geosite_dat(&[("CN", &[(2, "localhost", &[])]), ("KEEP", &[(2, "keep.test", &[])])]);
             let missing = build_geosite_dat(&[("CN", &[(2, "other.test", &[])])]);
             fs::write(home.join("GeoSite.dat"), &original).unwrap();
-            let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+            let port = mixed_test_listener().local_addr().unwrap().port();
             let target = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             target.set_nonblocking(true).unwrap();
             let dest = target.local_addr().unwrap().port();
@@ -18732,6 +18756,7 @@ mod tests {
                         if let Ok((mut stream, _)) = listener.accept() {
                             let stop = Arc::clone(&server_stop);
                             scope.spawn(move || {
+                                stream.set_nonblocking(false).unwrap();
                                 stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
                                 let mut bytes = [0; 64];
                                 while !stop.load(Ordering::Relaxed) {
@@ -18752,7 +18777,7 @@ mod tests {
         struct StopOnDrop(Arc<AtomicBool>);
         impl Drop for StopOnDrop { fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); } }
         let guard = StopOnDrop(Arc::clone(&stop));
-        let mixed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mixed = mixed_test_listener();
         let port = mixed.local_addr().unwrap().port();
         let dir = temp_dir("real-node-switch");
         let mut book = ProfileBook::open(&dir.0);
@@ -18767,7 +18792,7 @@ mod tests {
         runtime.set_kernel_path(Some(PathBuf::from(std::env::var_os("BILLOW_TEST_KERNEL").expect("test kernel"))));
         drop(mixed);
         let initial = book.enable("p1", &source, &mut runtime);
-        assert!(initial.failure.is_none(), "isolated core did not start");
+        assert!(initial.failure.is_none(), "isolated core did not start: {:?}", initial.failure);
         let mut proxy = MemoryProxy::default();
         let mut tun = MemoryTun::default();
         let mut vpn = MemoryVpn::default();
@@ -19686,6 +19711,7 @@ proxy-groups:
                 assert!(Instant::now() < deadline, "no log subscription for {name}");
                 std::thread::sleep(Duration::from_millis(5));
             };
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut request = [0; 2048];
             let n = stream.read(&mut request).unwrap();

@@ -26,6 +26,9 @@ fn serve(
     sources: &[Source],
     rollback: bool,
 ) -> io::Result<&'static str> {
+    // Accepted sockets inherit the listener's nonblocking mode on Windows.
+    // The request may still be in flight and full databases need multiple writes.
+    socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut input = BufReader::new((&socket).take(8192));
