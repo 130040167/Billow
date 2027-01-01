@@ -255,6 +255,154 @@ function resetStaticForm() {
   staticForm.raw_yaml = ''
 }
 
+const STATIC_YAML_SENSITIVE_KEYS = new Set([
+  'password',
+  'uuid',
+  'token',
+  'auth',
+  'auth-key',
+  'auth_key',
+  'auth-str',
+  'auth_str',
+  'obfs-password',
+  'obfs_password',
+  'private-key',
+  'private_key',
+  'preshared-key',
+  'preshared_key',
+  'pre-shared-key',
+  'pre_shared_key',
+  'psk',
+  'secret',
+  'secret-key',
+  'secret_key',
+  'authorization',
+  'short-id',
+  'short_id',
+  'public-key',
+  'public_key',
+  'pbk',
+  'sid',
+  'pass',
+  'key',
+  'username',
+  'user',
+  'access-key',
+  'access_key',
+  'api-key',
+  'api_key',
+])
+
+function stripYamlScalarQuotes(raw: string): string {
+  const trimmed = raw.trim()
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+  ) {
+    return trimmed.slice(1, -1).trim()
+  }
+  return trimmed.replace(/\s+#.*$/, '').trim()
+}
+
+function maskStaticYamlSecrets(rawYaml: string): string {
+  let maskBlockIndent: number | null = null
+  const maskedLines = rawYaml.split(/\r?\n/).map((line) => {
+    const trimmed = line.trim()
+    const indent = line.length - line.trimStart().length
+
+    if (maskBlockIndent !== null) {
+      if (trimmed.length === 0) return line
+      if (indent > maskBlockIndent) {
+        const prefixMatch = line.match(/^(\s*(?:-\s+)?)/)
+        return `${prefixMatch ? prefixMatch[1] : ''}••••••••`
+      }
+      maskBlockIndent = null
+    }
+
+    const kvMatch = line.match(/^(\s*(?:-\s+)?)(['"]?)([A-Za-z0-9_.-]+)\2(\s*:\s*)(.*)$/)
+    if (kvMatch) {
+      const [, lead, quote, key, sep, valPart] = kvMatch
+      const keyLower = key!.toLowerCase()
+      const valTrimmed = valPart!.trim()
+      if (STATIC_YAML_SENSITIVE_KEYS.has(keyLower)) {
+        if (valTrimmed.length === 0 || /^[|>][+-]?\d*$/.test(valTrimmed)) {
+          maskBlockIndent = indent
+          return `${lead}${quote}${key}${quote}${sep}••••••••`
+        }
+        if (!valTrimmed.startsWith('{') && !valTrimmed.startsWith('[')) {
+          return `${lead}${quote}${key}${quote}${sep}••••••••`
+        }
+      }
+    }
+
+    let out = line
+    if (out.includes('{') || out.includes(',')) {
+      out = out.replace(
+        /([{,]\s*)(['"]?)([A-Za-z0-9_.-]+)\2(\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^,}\]]+)/g,
+        (full, lead: string, quote: string, key: string, sep: string, val: string) => {
+          if (!STATIC_YAML_SENSITIVE_KEYS.has(key.toLowerCase())) return full
+          if (!val.trim()) return full
+          return `${lead}${quote}${key}${quote}${sep}••••••••`
+        },
+      )
+    }
+    return out
+  })
+
+  return maskedLines
+    .join(' ')
+    .replace(/tskey-[A-Za-z0-9_-]+/gi, '••••••••')
+    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s@]+)@/g, '$1••••••••@')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function summarizeStaticProxyYaml(rawYaml: string): string {
+  let type = ''
+  let server = ''
+  let port = ''
+
+  for (const line of rawYaml.split(/\r?\n/)) {
+    const trimmed = line.trim().replace(/^-\s+/, '')
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('{')) continue
+    const match = trimmed.match(/^(['"]?)([A-Za-z0-9_.-]+)\1\s*:\s*(.+)$/)
+    if (!match) continue
+    const key = match[2]!.toLowerCase()
+    const val = stripYamlScalarQuotes(match[3]!)
+    if (!val || val.startsWith('{') || val.startsWith('[')) continue
+    if (key === 'type' && !type) type = val
+    else if (key === 'server' && !server) server = val
+    else if (key === 'port' && !port) port = val
+    if (type && server && port) break
+  }
+
+  if (!type || !server || !port) {
+    const flowRe = /(?:^|[{,\s])(['"]?)(type|server|port)\1\s*:\s*("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^,}\]\r\n]+)/gi
+    let m: RegExpExecArray | null
+    while ((m = flowRe.exec(rawYaml)) !== null) {
+      const key = m[2]!.toLowerCase()
+      const val = stripYamlScalarQuotes(m[3]!)
+      if (!val) continue
+      if (key === 'type' && !type) type = val
+      else if (key === 'server' && !server) server = val
+      else if (key === 'port' && !port) port = val
+    }
+  }
+
+  const safeServer = server
+    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s@]+)@/g, '$1••••••••@')
+    .replace(/^[^@\s]+@/, '••••••••@')
+  const formattedHost =
+    safeServer.includes(':') && !safeServer.startsWith('[') ? `[${safeServer}]` : safeServer
+  const endpoint = safeServer ? (port ? `${formattedHost}:${port}` : formattedHost) : ''
+  const parts = [type ? type.toUpperCase() : '', endpoint].filter(Boolean)
+  if (parts.length > 0) {
+    return parts.join(' · ')
+  }
+
+  return maskStaticYamlSecrets(rawYaml).slice(0, 120)
+}
+
 function openStaticProxies() {
   staticError.value = null
   staticDraft.value = (config.value.static_proxies ?? []).map((sp) => ({
@@ -1126,10 +1274,15 @@ watch(
               <option value="static_node">{{ tr('跨订阅静态节点') }}</option>
             </select>
           </label>
-          <label v-if="form.target_type === 'static_node'" class="ar-field">
-            <span>{{ tr('静态节点目标') }}</span>
-            <div class="ar-resolve-box">
-              <select v-model="form.target" class="input" data-testid="app-rule-static-target">
+          <div v-if="form.target_type === 'static_node'" class="ar-field">
+            <label for="ar-static-target-select">{{ tr('静态节点目标') }}</label>
+            <div class="ar-inline-select" data-testid="app-rule-static-target-row">
+              <select
+                id="ar-static-target-select"
+                v-model="form.target"
+                class="input"
+                data-testid="app-rule-static-target"
+              >
                 <option value="">{{ staticProxyNames.length ? tr('请选择跨订阅静态节点') : tr('尚未配置跨订阅静态节点') }}</option>
                 <option v-for="n in staticProxyNames" :key="n" :value="n">{{ n }}</option>
                 <option
@@ -1148,7 +1301,7 @@ watch(
                 {{ tr('管理静态节点') }}
               </button>
             </div>
-          </label>
+          </div>
           <label v-else-if="form.target_type !== 'default'" class="ar-field">
             <span>{{ tr('目标名称') }}</span>
             <input
@@ -1569,7 +1722,9 @@ watch(
               <span class="ar-rule-name">{{ sp.name }}</span>
               <span v-if="sp.source_profile" class="ar-chip">{{ sp.source_profile }}</span>
             </div>
-            <div class="ar-rule-sub mono">{{ sp.raw_yaml.replace(/\s+/g, ' ').slice(0, 120) }}</div>
+            <div class="ar-rule-sub mono" :data-testid="`static-proxy-summary-${idx}`">
+              {{ summarizeStaticProxyYaml(sp.raw_yaml) }}
+            </div>
           </div>
           <div class="ar-rule-actions">
             <button type="button" class="btn small" @click="startEditStaticProxy(idx)">{{ tr('编辑') }}</button>
@@ -1772,6 +1927,24 @@ watch(
   gap: 5px;
   font-size: 12.5px;
   color: var(--text-2);
+  min-width: 0;
+}
+
+.ar-inline-select {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ar-inline-select > .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ar-inline-select > .btn {
+  flex: none;
+  white-space: nowrap;
 }
 
 .ar-textarea {
@@ -1786,11 +1959,22 @@ watch(
   gap: 8px;
 }
 
-.ar-resolve-box {
+.ar-picker-bar .ar-resolve-box {
   display: flex;
+  align-items: center;
   flex: 1 1 260px;
   gap: 6px;
   min-width: 0;
+}
+
+.ar-picker-bar .ar-resolve-box > .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ar-picker-bar .ar-resolve-box > .btn {
+  flex: none;
+  white-space: nowrap;
 }
 
 .ar-section-head {
