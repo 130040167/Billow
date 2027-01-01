@@ -1065,11 +1065,19 @@ mod windows_impl {
 mod unix_impl {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::{UnixListener, UnixStream};
 
     pub(super) fn current_euid() -> u32 {
-        unsafe { libc::geteuid() }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+        {
+            unsafe { libc::geteuid() }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
+        {
+            0
+        }
     }
 
     pub(super) fn bind_socket(path: &Path) -> Result<UnixListener, String> {
