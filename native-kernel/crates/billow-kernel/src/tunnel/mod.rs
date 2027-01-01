@@ -147,13 +147,7 @@ impl Default for TunnelOptions {
             tcp_window: tcp_server::SEND_BUFFER,
             geodata_dir: None,
             cache_dir: None,
-            limits: Limits {
-                // The extension relays whole packets; a 16 KiB copy buffer per
-                // direction matches the engine default and keeps R3 in reach.
-                buffer_size: 16 * 1024,
-                max_sessions: 256,
-                ..Limits::default()
-            },
+            limits: Limits::default(),
         }
     }
 }

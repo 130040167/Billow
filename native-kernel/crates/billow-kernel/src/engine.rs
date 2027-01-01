@@ -9,7 +9,7 @@ use std::future::{poll_fn, Future};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -97,7 +97,7 @@ impl KernelOptions {
 /// Tunables. Defaults keep memory bounded (R3/R4); T7 can shrink buffers for the extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Per-direction copy buffer size in bytes.
+    /// Maximum per-direction relay read size in bytes.
     pub buffer_size: usize,
     /// Sessions holding a slot at once; further connections wait in the backlog.
     pub max_sessions: usize,
@@ -115,7 +115,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            buffer_size: 16 * 1024,
+            buffer_size: if cfg!(target_os = "ios") { 32 * 1024 } else { 64 * 1024 },
             max_sessions: 256,
             handshake_timeout: crate::config::default_handshake_timeout(),
             dial_timeout: Duration::from_secs(10),
@@ -6218,6 +6218,70 @@ thread_local! {
     static RELAY_BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+// Keep slow writers from retaining large buffers on every session.
+const SMALL_RELAY_READ: usize = 16 * 1024;
+static RELAY_PRESSURE: WritePressure = WritePressure(AtomicUsize::new(0));
+
+struct WritePressure(AtomicUsize);
+struct LargeWrite<'a>(&'a AtomicUsize);
+
+impl WritePressure {
+    fn limit(&self, max: usize) -> usize {
+        if max > SMALL_RELAY_READ && self.0.load(Ordering::Relaxed) >= 4 {
+            SMALL_RELAY_READ
+        } else {
+            max
+        }
+    }
+
+    // Count only buffers retained across a poll, never a synchronous write.
+    fn track(&self, bytes: usize) -> Option<LargeWrite<'_>> {
+        (bytes > SMALL_RELAY_READ).then(|| {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            LargeWrite(&self.0)
+        })
+    }
+}
+
+impl Drop for LargeWrite<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct BlockedRelayWrite {
+    bytes: Vec<u8>,
+    start: usize,
+    borrowed: bool,
+    _pressure: Option<LargeWrite<'static>>,
+}
+
+impl BlockedRelayWrite {
+    fn retain(scratch: &mut Vec<u8>, read: usize, remaining: usize) -> Self {
+        let start = read - remaining;
+        // A substantial suffix can keep the worker's allocation until the
+        // socket wakes. Never pin a large buffer for a small tail.
+        let borrowed = remaining > SMALL_RELAY_READ && scratch.capacity() <= remaining.saturating_mul(2);
+        let (bytes, start) = if borrowed {
+            scratch.truncate(read);
+            (std::mem::take(scratch), start)
+        } else {
+            (scratch[start..read].to_vec(), 0)
+        };
+        Self { bytes, start, borrowed, _pressure: RELAY_PRESSURE.track(remaining) }
+    }
+
+    fn recycle(self) {
+        if self.borrowed {
+            RELAY_BUFFER.with_borrow_mut(|scratch| {
+                if scratch.capacity() < self.bytes.capacity() {
+                    *scratch = self.bytes;
+                }
+            });
+        }
+    }
+}
+
 struct RelayTotals {
     flow: Arc<AtomicU64>,
     counter: Arc<AtomicU64>,
@@ -6240,27 +6304,43 @@ impl RelayTotals {
         }
     }
 
-    async fn write_all(
-        &mut self, writer: &mut (impl AsyncWrite + Unpin), mut remaining: &[u8],
-    ) -> io::Result<()> {
-        use std::future::poll_fn;
+    // A short write need not mean backpressure. For example, a Shadowsocks
+    // writer can accept one authenticated chunk at a time while the socket
+    // remains writable. Keep consuming the caller's slice until it blocks.
+    fn write_ready<'a>(
+        &mut self,
+        cx: &mut Context<'_>,
+        writer: &mut (impl AsyncWrite + Unpin),
+        mut remaining: &'a [u8],
+    ) -> io::Result<&'a [u8]> {
         use std::pin::Pin;
 
         while !remaining.is_empty() {
-            let written = poll_fn(|cx| {
-                let result = Pin::new(&mut *writer).poll_write(cx, remaining);
-                if result.is_pending() {
+            let written = match Pin::new(&mut *writer).poll_write(cx, remaining) {
+                Poll::Pending => {
                     self.flush();
+                    break;
                 }
-                result
-            }).await?;
-            if written == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
+                Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+                Poll::Ready(result) => result?,
+            };
             self.record(written);
             remaining = &remaining[written..];
         }
-        Ok(())
+        Ok(remaining)
+    }
+
+    async fn write_all(
+        &mut self, writer: &mut (impl AsyncWrite + Unpin), mut remaining: &[u8],
+    ) -> io::Result<()> {
+        poll_fn(|cx| {
+            remaining = self.write_ready(cx, writer, remaining)?;
+            if remaining.is_empty() {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }).await
     }
 
     fn flush(&mut self) {
@@ -6300,18 +6380,32 @@ where
 
     // The caller may already have written a buffered request header or prefix.
     let mut needs_flush = true;
+    let mut burst = 0;
     loop {
-        let mut pending = Vec::new();
+        let mut pending: Option<BlockedRelayWrite> = None;
         // A pending read holds no flow buffer. Try the write in the same poll
         // and retain only the bytes that cannot be handed to it immediately.
         let transfer = poll_fn(|cx| {
+            if let Some(write) = &mut pending {
+                let data = &write.bytes[write.start..];
+                let left = totals.write_ready(cx, &mut writer, data)?;
+                write.start = write.bytes.len() - left.len();
+                return if left.is_empty() {
+                    // Count only the bytes written since the last wake.
+                    Poll::Ready(Ok(data.len()))
+                } else {
+                    Poll::Pending
+                };
+            }
             RELAY_BUFFER.with_borrow_mut(|scratch| {
-                if scratch.len() < buffer_size {
-                    scratch.resize(buffer_size, 0);
+                let limit = RELAY_PRESSURE.limit(buffer_size);
+                if scratch.len() < limit {
+                    scratch.resize(limit, 0);
                 }
-                let mut read = ReadBuf::new(&mut scratch[..buffer_size]);
+                let mut read = ReadBuf::new(&mut scratch[..limit]);
                 let result = Pin::new(&mut reader).poll_read(cx, &mut read);
                 if result.is_pending() {
+                    burst = 0;
                     totals.flush();
                     if needs_flush {
                         ready!(Pin::new(&mut writer).poll_flush(cx))?;
@@ -6329,37 +6423,37 @@ where
                 if data.is_empty() {
                     return Poll::Ready(Ok(0));
                 }
-                let written = match Pin::new(&mut writer).poll_write(cx, data) {
-                    Poll::Pending => {
-                        totals.flush();
-                        0
-                    }
-                    Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                    Poll::Ready(result) => {
-                        let written = result?;
-                        totals.record(written);
-                        written
-                    }
-                };
-                pending.extend_from_slice(&data[written..]);
-                Poll::Ready(Ok(data.len()))
+                let len = data.len();
+                let remaining = totals.write_ready(cx, &mut writer, data)?.len();
+                if remaining == 0 {
+                    return Poll::Ready(Ok(len));
+                }
+                // poll_write already registered this task's waker. Suspend
+                // once instead of immediately polling the blocked writer again.
+                burst = 0;
+                pending = Some(BlockedRelayWrite::retain(scratch, len, remaining));
+                Poll::Pending
             })
         });
         #[cfg(target_os = "macos")]
         let transfer = with_relay_read_retry(transfer);
         match transfer.await {
             Ok(0) => break,
-            Ok(_) => {}
+            Ok(read) => burst += read,
             Err(error) => {
                 debug!("relay failed: {error}");
                 return true;
             }
         }
-        if !pending.is_empty() {
-            if let Err(error) = totals.write_all(&mut writer, &pending).await {
-                debug!("write failed: {error}");
-                return true;
-            }
+        if let Some(write) = pending {
+            write.recycle();
+        }
+        // A continuously ready bulk stream can otherwise use a whole Tokio
+        // task budget before short requests get a turn.
+        if burst >= 512 * 1024 {
+            totals.flush();
+            burst = 0;
+            tokio::task::yield_now().await;
         }
         needs_flush = true;
     }
@@ -6371,6 +6465,191 @@ where
         }
         RelayEnd::Flush => writer.flush().await.is_err(),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn large_writes_reduce_read_ahead_until_they_drain_or_are_cancelled() {
+    let pressure = WritePressure(AtomicUsize::new(0));
+    let max = 64 * 1024;
+    assert_eq!(pressure.limit(max), max);
+    assert!(pressure.track(SMALL_RELAY_READ).is_none());
+    let mut writes: Vec<_> = (0..4).map(|_| pressure.track(max).unwrap()).collect();
+    assert_eq!(pressure.limit(max), SMALL_RELAY_READ);
+    assert_eq!(pressure.limit(8192), 8192);
+    writes.pop();
+    assert_eq!(pressure.limit(max), max);
+    drop(writes);
+    assert_eq!(pressure.0.load(Ordering::Relaxed), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn blocked_relay_reuses_large_allocations_but_copies_small_tails() {
+    let mut scratch = vec![0x42; 64 * 1024];
+    let original = scratch.as_ptr();
+    let held = BlockedRelayWrite::retain(&mut scratch, 60 * 1024, 48 * 1024);
+    assert_eq!(held.bytes.as_ptr(), original);
+    assert_eq!(held.start, 12 * 1024);
+    assert_eq!(held.bytes.len(), 60 * 1024);
+    assert_eq!(scratch.capacity(), 0);
+    RELAY_BUFFER.with_borrow_mut(|slot| *slot = Vec::new());
+    held.recycle();
+    let mut scratch = RELAY_BUFFER.with_borrow_mut(std::mem::take);
+    assert_eq!(scratch.as_ptr(), original);
+
+    scratch[8191] = 0x77;
+    let tail = BlockedRelayWrite::retain(&mut scratch, 8192, 1);
+    assert_eq!(tail.bytes, [0x77]);
+    assert_eq!(tail.start, 0);
+    assert!(tail._pressure.is_none());
+    assert_eq!(scratch.as_ptr(), original);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn blocked_relay_waits_for_wake_and_resets_the_continuous_burst() {
+    use std::pin::Pin;
+
+    #[derive(Default)]
+    struct OnceBlocked {
+        data: Vec<u8>,
+        blocked: bool,
+    }
+
+    impl AsyncWrite for OnceBlocked {
+        fn poll_write(
+            mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let limit = 512 * 1024 - 4096;
+            if self.data.len() == limit && !self.blocked {
+                self.blocked = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let n = if self.blocked { data.len() } else { data.len().min(limit - self.data.len()) };
+            self.data.extend_from_slice(&data[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let data: Vec<_> = (0..=250u8).cycle().take(576 * 1024).collect();
+    let mut writer = OnceBlocked::default();
+    let bytes = Arc::new(AtomicU64::new(0));
+    let total = Arc::new(AtomicU64::new(0));
+    {
+        let transfer = copy_half(
+            &data[..], &mut writer, 64 * 1024,
+            RelayTotals::new(bytes.clone(), total.clone()), RelayEnd::Shutdown,
+        );
+        tokio::pin!(transfer);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(transfer.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(total.load(Ordering::Acquire), 512 * 1024 - 4096);
+        RELAY_BUFFER.with_borrow_mut(|slot| slot.fill(0));
+        assert_eq!(transfer.as_mut().poll(&mut cx), Poll::Ready(false));
+    }
+    assert_eq!(writer.data, data);
+    assert_eq!(bytes.load(Ordering::Relaxed), data.len() as u64);
+    assert_eq!(total.load(Ordering::Acquire), data.len() as u64);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn ready_short_writes_keep_using_the_relay_read_buffer() {
+    use std::pin::Pin;
+
+    #[derive(Default)]
+    struct ChunkWriter {
+        calls: Vec<(usize, usize)>,
+    }
+
+    impl AsyncWrite for ChunkWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>, _: &mut Context<'_>, data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let accepted = data.len().min(0x3fff);
+            self.calls.push((data.as_ptr() as usize, accepted));
+            Poll::Ready(Ok(accepted))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let mut writer = ChunkWriter::default();
+    let bytes = Arc::new(AtomicU64::new(0));
+    let total = Arc::new(AtomicU64::new(0));
+    let payload = vec![7; 64 * 1024];
+    assert!(!copy_half(
+        &payload[..], &mut writer, payload.len(),
+        RelayTotals::new(bytes.clone(), total.clone()), RelayEnd::Shutdown,
+    ).await);
+    assert_eq!(writer.calls.len(), 5);
+    for pair in writer.calls.windows(2) {
+        assert_eq!(pair[0].0 + pair[0].1, pair[1].0);
+    }
+    assert_eq!(bytes.load(Ordering::Relaxed), payload.len() as u64);
+    assert_eq!(total.load(Ordering::Relaxed), payload.len() as u64);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn blocked_short_write_keeps_only_the_unsent_suffix() {
+    let payload: Vec<_> = (0..=255u8).cycle().take(64 * 1024).collect();
+    let bytes = Arc::new(AtomicU64::new(0));
+    let total = Arc::new(AtomicU64::new(0));
+    let (mut writer, mut reader) = tokio::io::duplex(4093);
+    let mut totals = RelayTotals::new(bytes.clone(), total.clone());
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let remaining = totals.write_ready(&mut cx, &mut writer, &payload).unwrap();
+    assert_eq!(remaining, &payload[4093..]);
+    assert_eq!(total.load(Ordering::Relaxed), 4093);
+    let mut received = Vec::new();
+    let ((), read) = tokio::join!(
+        async {
+            totals.write_all(&mut writer, remaining).await.unwrap();
+            totals.flush();
+            writer.shutdown().await.unwrap();
+        },
+        reader.read_to_end(&mut received),
+    );
+    assert_eq!(read.unwrap(), payload.len());
+    assert_eq!(received, payload);
+    assert_eq!(bytes.load(Ordering::Relaxed), payload.len() as u64);
+    assert_eq!(total.load(Ordering::Relaxed), payload.len() as u64);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn busy_relay_yields_and_publishes_progress_before_eof() {
+    let bytes = Arc::new(AtomicU64::new(0));
+    let total = Arc::new(AtomicU64::new(0));
+    let data = vec![42; 1024 * 1024 + 17];
+    let transfer = copy_half(
+        &data[..], tokio::io::sink(), 64 * 1024,
+        RelayTotals::new(bytes.clone(), total.clone()), RelayEnd::Shutdown,
+    );
+    tokio::pin!(transfer);
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    assert!(transfer.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(total.load(Ordering::Relaxed), 512 * 1024);
+    assert!(!transfer.await);
+    assert_eq!(bytes.load(Ordering::Relaxed), data.len() as u64);
+    assert_eq!(total.load(Ordering::Relaxed), data.len() as u64);
 }
 
 #[cfg(test)]

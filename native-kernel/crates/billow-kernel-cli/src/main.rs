@@ -11,9 +11,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use billow_kernel::{Kernel, Limits};
+use clap::Parser;
 
 const DEFAULT_MAX_SESSIONS: usize = if cfg!(target_os = "android") { 256 } else { 4096 };
-use clap::Parser;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -30,8 +30,8 @@ struct Args {
     /// Directory with GeoSite.dat, GeoIP.dat or Country.mmdb, and ASN.mmdb. Defaults to the configuration directory.
     #[arg(long, alias = "geodata-dir")]
     geosite_dir: Option<PathBuf>,
-    /// Per-direction copy buffer in bytes.
-    #[arg(long, default_value_t = 16 * 1024)]
+    /// Maximum relay read size in bytes.
+    #[arg(long, default_value_t = Limits::default().buffer_size)]
     buffer_bytes: usize,
     /// Concurrent session cap.
     #[arg(long, default_value_t = DEFAULT_MAX_SESSIONS)]
@@ -74,6 +74,16 @@ struct Args {
     #[cfg(feature = "desktop-tun")]
     #[arg(long)]
     tun: bool,
+}
+
+#[test]
+fn mixed_relay_buffer_respects_platform_default_and_explicit_size() {
+    let args = Args::try_parse_from(["billow-kernel", "config.yaml"]).unwrap();
+    assert_eq!(args.buffer_bytes, Limits::default().buffer_size);
+
+    let custom = Args::try_parse_from(["billow-kernel", "config.yaml", "--buffer-bytes", "8192"])
+        .unwrap();
+    assert_eq!(custom.buffer_bytes, 8192);
 }
 
 /// `billow-kernel cleanup-kill-switch [--config FILE] [--rule-index N] [--table-index N]`

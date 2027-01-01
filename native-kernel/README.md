@@ -2036,9 +2036,23 @@ exercise a real tunnel through a configured `socks5` proxy from each side.
 
 ## Resource and concurrency invariants
 
-- The mixed relay shares one read buffer per worker (`buffer_size`, 16 KiB by
-  default). A slow writer holds at most one chunk per direction. Windows and
-  Linux wait for I/O readiness during idle periods.
+- The mixed relay shares one read buffer per worker. The default maximum is
+  64 KiB on Windows, macOS, Linux and Android, and 32 KiB on iOS. The CLI
+  accepts a smaller limit with `--buffer-bytes 16384`. Each blocked direction
+  retains at most one chunk. When four or more writes have over 16 KiB
+  outstanding each, new reads in the process use at most 16 KiB until
+  pressure eases. A continuously ready relay yields after 512 KiB to let
+  other sessions run. Waiting for readable or writable I/O resets that budget.
+- On a partial write the mixed relay continues from the same read buffer
+  while the outbound accepts data. When the writer blocks, the relay
+  waits for a wake before retrying. A suffix over 16 KiB occupying at
+  least half the allocation keeps the buffer and returns it to the worker
+  after draining. Smaller suffixes get an exact copy. Shadowsocks AEAD 2017
+  retains its existing SIP004 framing and transport write sizes.
+- Desktop and Android TUN use 64 KiB batches. The iOS Packet Tunnel reads
+  up to 32 KiB at a time, within its existing 32 KiB per-flow send budget
+  for queued and unacknowledged data. Uploads coalesce whole packets into
+  one batch before writing upstream.
 - The desktop CLI defaults to 4096 mixed sessions and 4096 TCP flows in
   `--tun` mode. `--max-sessions` sets both limits. The Android CLI and the
   embeddable engine default to 256 mixed sessions. Further mixed connections

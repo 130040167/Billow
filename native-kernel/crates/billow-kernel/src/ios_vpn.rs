@@ -197,6 +197,8 @@ fn tunnel_options_with(
     // `tun.enable: true`), without changing the C ABI.
     let mut options = TunnelOptions {
         cache_dir: container_of(home).map(|container| container.join("cache").join("rust")),
+        // Read at most one extension window into the shared worker buffer.
+        buffer_size: 32 * 1024,
         tcp_buffer_limit: if cfg!(target_os = "ios") { Some(32 * 1024) } else { None },
         ..TunnelOptions::default()
     };
@@ -1099,6 +1101,9 @@ mod tests {
         // Default behavior when neither config nor env specifies overrides.
         let defaults = tunnel_options_with(&home, Some("mixed-port: 0\nrules:\n  - MATCH,DIRECT\n"), None, None);
         assert_eq!(defaults.mtu, crate::tunnel::DEFAULT_MTU);
+        assert_eq!(defaults.buffer_size, 32 * 1024);
+        #[cfg(target_os = "ios")]
+        assert_eq!(defaults.tcp_buffer_limit, Some(defaults.buffer_size));
         assert_eq!(defaults.dns_hijack, vec![SocketAddr::from(([0, 0, 0, 0], 53))]);
 
         // Config YAML overrides defaults even when tun.enable is true (stripped during staging).

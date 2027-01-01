@@ -488,6 +488,8 @@ fn process_forwards_both_protocols_rejects_and_restarts() {
     let echo_port = spawn_echo();
     let port = free_port();
     let rules = ["DOMAIN-SUFFIX,blocked.test,REJECT", "MATCH,DIRECT"];
+    // Cross the largest default relay chunk and check the tail on both protocols.
+    let payload: Vec<u8> = (0..64 * 1024 + 17).map(|i| (i % 251) as u8).collect();
 
     for round in 0..2 {
         let mut kernel = KernelProcess::start(&rules, port);
@@ -500,11 +502,13 @@ fn process_forwards_both_protocols_rejects_and_restarts() {
             "round {round}"
         );
         assert_eq!(roundtrip(&mut tunnel, b"http-payload"), b"http-payload");
+        assert_eq!(roundtrip(&mut tunnel, &payload), payload);
         drop(tunnel);
 
         // SOCKS5 to the same endpoint on the same port.
         let mut tunnel = socks5_connect(proxy, "127.0.0.1", echo_port).unwrap();
         assert_eq!(roundtrip(&mut tunnel, b"socks-payload"), b"socks-payload");
+        assert_eq!(roundtrip(&mut tunnel, &payload), payload);
         drop(tunnel);
 
         // A REJECT rule blocks the request.

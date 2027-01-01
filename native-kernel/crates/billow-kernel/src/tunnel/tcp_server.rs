@@ -375,6 +375,12 @@ impl ServerTcp {
 
     pub(crate) fn take_received_batch(&mut self, limit: usize) -> Option<Vec<u8>> {
         let mut batch = self.take_received()?;
+        // Most uploads arrive in bursts of MTU-sized packets. Grow the
+        // first packet once, leaving single packets allocation-free.
+        let room = limit.saturating_sub(batch.len());
+        if self.received.front().is_some_and(|next| next.len() <= room) {
+            batch.reserve_exact(self.buffered.min(room));
+        }
         while self.received.front().is_some_and(|next| batch.len() + next.len() <= limit) {
             batch.extend_from_slice(&self.take_received().expect("front exists"));
         }
@@ -1028,6 +1034,23 @@ mod tests {
         connection.on_packet(&device_ack(config().initial_seq + 1, 1024), soon);
         assert!(connection.established());
         assert!(connection.poll_transmit(soon).is_none());
+    }
+
+    #[test]
+    fn upload_batch_preserves_packet_order_and_window_accounting() {
+        let syn = syn_packet(1, None);
+        let mut tcp = ServerTcp::accept(config(), &parse_segment(&syn).unwrap());
+        let mut seq = permissive_peer(&mut tcp);
+        for (byte, size) in [(1, 1400), (2, 1400), (3, 900), (4, 1300)] {
+            tcp.on_payload(seq, vec![byte; size]);
+            seq += size as u32;
+        }
+        let first = tcp.take_received_batch(3800).unwrap();
+        assert_eq!(first, [vec![1; 1400], vec![2; 1400], vec![3; 900]].concat());
+        assert_eq!(tcp.buffered, 1300);
+        assert_eq!(tcp.take_received_batch(1300).unwrap(), vec![4; 1300]);
+        assert_eq!(tcp.buffered, 0);
+        assert!(tcp.take_received_batch(3800).is_none());
     }
 
     #[test]
