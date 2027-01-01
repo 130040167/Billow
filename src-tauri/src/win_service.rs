@@ -1305,8 +1305,12 @@ pub fn plan_persistent_kill_switch_filters(
     let mut persistent_filters = Vec::new();
     let mut dynamic_filters = Vec::new();
 
-    // Weight 14 (persistent, block): absolute IPv6 leak block (outranks Wintun, online LAN, offline LAN).
-    if cfg.block_ipv6 {
+    // Weight 14 (block): absolute IPv6 leak block (outranks Wintun, online LAN, offline LAN).
+    // Only installed as PERSISTENT when an explicit persistent Kill Switch (global or per-app)
+    // is active; when no persistent Kill Switch is enabled, IPv6 WFP block is installed strictly
+    // as a DYNAMIC online filter (below) so disconnecting, exiting, crashing, or rebooting never
+    // leaves host IPv6 permanently blocked (R8/R13).
+    if cfg.block_ipv6 && has_any_persistent_lock {
         for layer in [WfpLayer::ConnectV6, WfpLayer::RecvAcceptV6] {
             persistent_filters.push(WfpFilterPlan {
                 name: "billow-pks-ipv6-block",
@@ -1517,6 +1521,20 @@ pub fn plan_persistent_kill_switch_filters(
                 Some(luid) => WfpCondition::InterfaceLuid(luid),
                 None => WfpCondition::InterfaceTypeVirtual,
             };
+
+            // Weight 14 (dynamic, block): online-only IPv6 leak block when `block_ipv6` is
+            // enabled without any persistent Kill Switch. Automatically revoked on disconnect/exit/crash.
+            if cfg.block_ipv6 && !has_any_persistent_lock {
+                for layer in [WfpLayer::ConnectV6, WfpLayer::RecvAcceptV6] {
+                    dynamic_filters.push(WfpFilterPlan {
+                        name: "billow-dks-ipv6-block",
+                        layer,
+                        permit: false,
+                        weight: WFP_WEIGHT_PERSISTENT_IPV6_BLOCK,
+                        conditions: Vec::new(),
+                    });
+                }
+            }
 
             // Weight 13 (dynamic, block): online Fail-Closed for Kill Switch apps whose bound
             // proxy target is currently missing/unavailable (outranks Wintun 12 & online LAN 10).
@@ -7419,6 +7437,43 @@ mod tests {
         let no_lan_plan = plan_persistent_kill_switch_filters(&no_lan_cfg).unwrap();
         assert!(!no_lan_plan.persistent_filters.iter().any(|f| f.name == "billow-pks-gw-exclude"));
         assert!(!no_lan_plan.persistent_filters.iter().any(|f| f.name == "billow-pks-offline-lan"));
+    }
+
+    #[test]
+    fn block_ipv6_without_persistent_kill_switch_never_installs_persistent_wfp_filters() {
+        let base_cfg = PersistentKillSwitchConfig {
+            global_enabled: false,
+            block_ipv6: true,
+            block_dns_bypass: true,
+            allow_offline_lan_whitelist: false,
+            app_rules: Vec::new(),
+            online_kernel_running: true,
+            kernel_exe: Some(PathBuf::from(r"C:\ProgramData\Billow-Rust\service\runtime\billow-kernel.exe")),
+            service_exe: Some(PathBuf::from(r"C:\ProgramData\Billow-Rust\service\billow-service.exe")),
+            tun_luid: Some(42),
+            ..Default::default()
+        };
+
+        // Online with block_ipv6=true and NO persistent Kill Switch:
+        // ZERO persistent filters, dynamic weight-14 IPv6 block + self-exempt permits active.
+        let online_plan = plan_persistent_kill_switch_filters(&base_cfg).unwrap();
+        assert!(
+            online_plan.persistent_filters.is_empty(),
+            "must never install persistent WFP filters when no persistent kill switch is enabled"
+        );
+        let dyn_v6_blocks: Vec<&WfpFilterPlan> = online_plan
+            .dynamic_filters
+            .iter()
+            .filter(|f| !f.permit && f.name == "billow-dks-ipv6-block" && f.weight == WFP_WEIGHT_PERSISTENT_IPV6_BLOCK)
+            .collect();
+        assert_eq!(dyn_v6_blocks.len(), 2, "online dynamic IPv6 block must cover ConnectV6 and RecvAcceptV6");
+
+        // Offline / disconnected / exited: BOTH persistent and dynamic filters are completely empty!
+        let mut offline_cfg = base_cfg;
+        offline_cfg.online_kernel_running = false;
+        let offline_plan = plan_persistent_kill_switch_filters(&offline_cfg).unwrap();
+        assert!(offline_plan.persistent_filters.is_empty());
+        assert!(offline_plan.dynamic_filters.is_empty());
     }
 
     #[test]
