@@ -154,6 +154,18 @@ export interface SmartEvent extends SmartDecision {
   count: number
 }
 
+export interface ProcessLineageNode {
+  pid: number
+  creation_time: number
+  ppid: number | null
+  name: string
+  image_path: string | null
+  redacted_cmdline: string | null
+  cwd: string | null
+  msix_package_family: string | null
+  tombstone: boolean
+}
+
 export interface ConnectionRow {
   smartDecision?: SmartDecision
   id: string
@@ -167,6 +179,14 @@ export interface ConnectionRow {
   rule: string
   rule_payload: string
   chains: string[]
+  inboundName?: string | null
+  processPath?: string | null
+  processPid?: number | null
+  matchOrigin?: string | null
+  appRuleId?: string | null
+  splitLaneId?: string | null
+  sessionId?: string | null
+  lineage?: ProcessLineageNode[]
   upload: number
   download: number
   start: string
@@ -253,6 +273,14 @@ export interface DnsSettings {
   direct_nameserver: string[]
   nameserver_policy: Record<string, string[]>
   hosts: Record<string, string[]>
+  /** Sync Windows NRPT split-DNS rules into Billow Rust DNS (`Custom > NRPT > Built-in`, R2). */
+  sync_nrpt?: boolean
+  /** Strict DNS Fail-Closed mode on Billow Rust kernel (R2). */
+  fail_closed?: boolean
+  /** Three-layer IPv6 leak block preference (TUN data plane + AAAA suppression + WFP, R2). */
+  block_ipv6?: boolean
+  /** Intercept UDP/TCP port 853 (DoT/DoQ bypass) in desktop TUN (R2). */
+  intercept_dot_doq_853?: boolean
 }
 
 export type DesktopAppSplitMode = 'exclude' | 'include'
@@ -263,10 +291,23 @@ export interface DesktopAppSplit {
   processes: string[]
 }
 
+export interface ActiveRuntimeInstance {
+  pid: number
+  name: string
+  path: string | null
+  cmdline_sanitized: string | null
+  cwd: string | null
+  msix_package_family: string | null
+  protected: boolean
+}
+
 export interface DesktopProcessEntry {
   name: string
   path: string | null
   protected: boolean
+  is_shared_runtime?: boolean
+  msix_package_family?: string | null
+  active_instances?: ActiveRuntimeInstance[]
 }
 
 export interface DesktopProcessList {
@@ -280,6 +321,25 @@ export interface DesktopInstalledApp {
   process_name: string
   path: string | null
   app_id: string | null
+  icon: string | null
+  protected: boolean
+  package_family?: string | null
+  is_msix?: boolean
+}
+
+export type ResolvedAppTargetKind =
+  | 'executable'
+  | 'shortcut'
+  | 'msix_package'
+  | 'app_exec_link'
+  | 'directory'
+
+export interface ResolvedAppTarget {
+  kind: ResolvedAppTargetKind
+  display_name: string
+  process_name: string | null
+  path: string | null
+  package_family: string | null
   icon: string | null
   protected: boolean
 }
@@ -333,6 +393,10 @@ export interface TunSettings {
   route_address: string[] | null
   /** `tun.route-exclude-address`; null follows the profile. Desktop only. */
   route_exclude_address: string[] | null
+  /** Auto-exclude active third-party VPN virtual adapters in desktop TUN route planning (R2). */
+  auto_exclude_vpn?: boolean
+  /** Custom VPN / corporate private CIDRs excluded from desktop TUN routing (R2). */
+  vpn_exclude_cidrs?: string[]
 }
 
 /** Per-protocol sniff ports (`443` or `8000-9000`); null keeps the sniffer block's own. */
@@ -522,6 +586,12 @@ export interface KernelSettings {
   tun: TunSettings
   /** Desktop per-app / per-process split routing rules (R6, ADR-1). */
   desktop_app_split: DesktopAppSplit
+  /** Per-application fine-grained routing, shared-runtime filters, split-lanes & LAN whitelist (R3). */
+  app_routing?: AppRoutingConfig
+  /** Up to 16 user-defined custom local proxy inbounds (R4). */
+  custom_inbounds?: CustomInbound[]
+  /** Dedicated Windows WSL 2 mixed proxy channel (R5, default OFF). */
+  wsl_proxy?: WslInboundConfig
   /** Managed reversible Tailnet routing & MagicDNS injection (R3, ADR-5). */
   tailscale_routing: TailscaleRoutingSettings
   /** GEO databases; null follows the profile (false = db/MMDB, true = dat). */
@@ -553,6 +623,10 @@ export interface KernelSettings {
   /** Device-local Kill Switch (R5); changed only through `set_kill_switch`. */
   kill_switch?: boolean
   kill_switch_allow_lan?: boolean
+  /** Windows persistent WFP Kill Switch opt-in (R8, default OFF). */
+  persistent_kill_switch?: boolean
+  /** Windows persistent Kill Switch offline LAN/NAS whitelist opt-in (R8, default OFF). */
+  kill_switch_offline_lan_whitelist?: boolean
   /** Optional external Clash/Mihomo controller API exposure (R12). */
   external_controller?: ExternalControllerSettings
 }
@@ -942,7 +1016,52 @@ export type WifiSceneAction = 'direct' | 'disconnect'
 export type WifiPermissionState = 'granted' | 'denied' | 'restricted' | 'unknown'
 export type WifiScenePlatformMode = 'desktop' | 'android' | 'ios_on_demand'
 export type SceneNetworkKind = 'unknown' | 'wifi' | 'cellular' | 'wired' | 'none'
-export type SceneConditionKind = 'wifi_ssid' | 'cellular' | 'wired' | 'default_fallback'
+export type SceneConditionKind =
+  | 'wifi_ssid'
+  | 'cellular'
+  | 'wired'
+  | 'default_fallback'
+  | 'ipv4_gateway'
+  | 'local_cidr'
+  | 'interface_name'
+  | 'dns_suffix'
+  | 'windows_network_category'
+  | 'composite'
+
+export type InterfaceMatchMode = 'contains' | 'exact'
+export type WindowsNetworkCategory = 'public' | 'private' | 'domain'
+
+export interface SceneMatchCondition {
+  kind: SceneConditionKind
+  values: string[]
+  interface_match_mode?: InterfaceMatchMode
+}
+
+export interface NetworkContext {
+  ssid: string | null
+  network_kind: SceneNetworkKind
+  ipv4_gateways: string[]
+  local_cidrs: string[]
+  local_ips: string[]
+  interface_names: string[]
+  dns_suffixes: string[]
+  windows_network_category: WindowsNetworkCategory | null
+  windows_network_categories: WindowsNetworkCategory[]
+}
+
+export function defaultNetworkContext(): NetworkContext {
+  return {
+    ssid: null,
+    network_kind: 'unknown',
+    ipv4_gateways: [],
+    local_cidrs: [],
+    local_ips: [],
+    interface_names: [],
+    dns_suffixes: [],
+    windows_network_category: null,
+    windows_network_categories: [],
+  }
+}
 
 export interface SceneNodeSelection {
   group: string
@@ -962,6 +1081,10 @@ export interface SceneRule {
   enabled: boolean
   condition: SceneConditionKind
   ssids: string[]
+  values?: string[]
+  interface_match_mode?: InterfaceMatchMode
+  conditions?: SceneMatchCondition[]
+  match_all?: boolean
   actions: SceneRuleActions
 }
 
@@ -995,6 +1118,7 @@ export interface WifiSceneStatus {
   overridden: boolean
   platform_mode: WifiScenePlatformMode | string
   capabilities?: WifiSceneCapabilities
+  network_context?: NetworkContext
 }
 
 export function defaultWifiSceneCapabilities(
@@ -2524,6 +2648,12 @@ export interface Snapshot {
   kill_switch_blocking?: boolean
   /** Structured Linux system proxy environment capability & WM guidance (R6). */
   linux_system_proxy?: LinuxSystemProxyStatus | null
+  /** Runtime-only LAN Exposure Guard narrowing status (R7). Never mutates saved `allow_lan`. */
+  lan_guard_narrowed?: boolean
+  /** Summaries of configured custom local inbounds + WSL 2 channel for tray & UI (R4, R5). */
+  custom_inbound_summaries?: CustomInboundTraySummary[]
+  /** Explicit degradation warnings when running `app_routing` on Mihomo (R1, R3). */
+  app_rule_degradations?: AppRuleDegradation[]
 }
 
 export interface KernelStatus {
@@ -3136,6 +3266,10 @@ export function defaultDns(): DnsSettings {
     direct_nameserver: [],
     nameserver_policy: {},
     hosts: {},
+    sync_nrpt: false,
+    fail_closed: false,
+    block_ipv6: false,
+    intercept_dot_doq_853: false,
   }
 }
 
@@ -3150,6 +3284,8 @@ export function defaultTun(): TunSettings {
     device: '',
     route_address: null,
     route_exclude_address: null,
+    auto_exclude_vpn: false,
+    vpn_exclude_cidrs: [],
   }
 }
 
@@ -3527,21 +3663,43 @@ export function normalizeDesktopAppSplit(raw: unknown): DesktopAppSplit {
   }
 }
 
+export function normalizeActiveRuntimeInstance(raw: unknown): ActiveRuntimeInstance | null {
+  const entry = obj(raw)
+  const name = str(entry.name).trim()
+  const pid = num(entry.pid)
+  if (!name || pid == null) return null
+  return {
+    pid: Math.max(0, Math.trunc(pid)),
+    name,
+    path: optStr(entry.path),
+    cmdline_sanitized: optStr(entry.cmdline_sanitized),
+    cwd: optStr(entry.cwd),
+    msix_package_family: optStr(entry.msix_package_family),
+    protected: Boolean(entry.protected),
+  }
+}
+
 export function normalizeDesktopProcessList(raw: unknown): DesktopProcessList {
   const value = obj(raw)
   return {
     supported: Boolean(value.supported),
     reason: optStr(value.reason),
     processes: list(value.processes)
-      .map((item) => {
+      .map((item): DesktopProcessEntry | null => {
         const entry = obj(item)
         const name = str(entry.name).trim()
         if (!name) return null
+        const activeInstances = list(entry.active_instances)
+          .map(normalizeActiveRuntimeInstance)
+          .filter((inst): inst is ActiveRuntimeInstance => inst !== null)
         return {
           name,
           path: optStr(entry.path),
           protected: Boolean(entry.protected),
-        } satisfies DesktopProcessEntry
+          ...(entry.is_shared_runtime ? { is_shared_runtime: true } : {}),
+          ...(optStr(entry.msix_package_family) ? { msix_package_family: optStr(entry.msix_package_family) } : {}),
+          ...(activeInstances.length ? { active_instances: activeInstances } : {}),
+        }
       })
       .filter((item): item is DesktopProcessEntry => item !== null),
   }
@@ -3554,11 +3712,12 @@ export function normalizeDesktopInstalledAppList(raw: unknown): DesktopInstalled
     reason: optStr(value.reason),
     cached: Boolean(value.cached),
     apps: list(value.apps)
-      .map((item) => {
+      .map((item): DesktopInstalledApp | null => {
         const entry = obj(item)
         const name = str(entry.name).trim()
         const processName = str(entry.process_name).trim()
         if (!name && !processName) return null
+        const packageFamily = optStr(entry.package_family)
         return {
           name: name || processName,
           process_name: processName || name,
@@ -3566,7 +3725,9 @@ export function normalizeDesktopInstalledAppList(raw: unknown): DesktopInstalled
           app_id: optStr(entry.app_id),
           icon: optStr(entry.icon),
           protected: Boolean(entry.protected),
-        } satisfies DesktopInstalledApp
+          ...(packageFamily ? { package_family: packageFamily } : {}),
+          ...(entry.is_msix ? { is_msix: true } : {}),
+        }
       })
       .filter((item): item is DesktopInstalledApp => item !== null),
   }
@@ -3652,6 +3813,10 @@ function normalizeDns(raw: unknown): DnsSettings {
     direct_nameserver: strings(value.direct_nameserver),
     nameserver_policy: normalizeStringMap(value.nameserver_policy),
     hosts: normalizeStringMap(value.hosts),
+    sync_nrpt: value.sync_nrpt === true,
+    fail_closed: value.fail_closed === true,
+    block_ipv6: value.block_ipv6 === true,
+    intercept_dot_doq_853: value.intercept_dot_doq_853 === true,
   }
 }
 
@@ -3670,6 +3835,8 @@ function normalizeTun(raw: unknown): TunSettings {
     device: str(value.device),
     route_address: optStrings(value.route_address),
     route_exclude_address: optStrings(value.route_exclude_address),
+    auto_exclude_vpn: value.auto_exclude_vpn === true,
+    vpn_exclude_cidrs: strings(value.vpn_exclude_cidrs).map((s) => s.trim()).filter(Boolean),
   }
 }
 
@@ -3788,6 +3955,11 @@ function normalizeSettings(raw: unknown): KernelSettings {
     dns: normalizeDns(value.dns),
     tun: normalizeTun(value.tun),
     desktop_app_split: normalizeDesktopAppSplit(value.desktop_app_split),
+    app_routing: normalizeAppRoutingConfig(value.app_routing),
+    custom_inbounds: list(value.custom_inbounds)
+      .map(normalizeCustomInbound)
+      .filter((item): item is CustomInbound => item !== null),
+    wsl_proxy: normalizeWslInboundConfig(value.wsl_proxy),
     tailscale_routing: normalizeTailscaleRouting(value.tailscale_routing),
     mixed_port: num(value.mixed_port),
     allow_lan: optBool(value.allow_lan),
@@ -3831,6 +4003,8 @@ function normalizeSettings(raw: unknown): KernelSettings {
     node_probe: value.node_probe === true,
     kill_switch: value.kill_switch === true,
     kill_switch_allow_lan: value.kill_switch_allow_lan === true,
+    persistent_kill_switch: value.persistent_kill_switch === true,
+    kill_switch_offline_lan_whitelist: value.kill_switch_offline_lan_whitelist === true,
     external_controller: normalizeExternalController(value.external_controller),
   }
 }
@@ -4376,7 +4550,37 @@ const SCENE_CONDITION_KINDS = new Set<SceneConditionKind>([
   'cellular',
   'wired',
   'default_fallback',
+  'ipv4_gateway',
+  'local_cidr',
+  'interface_name',
+  'dns_suffix',
+  'windows_network_category',
+  'composite',
 ])
+
+export function normalizeNetworkContext(raw: unknown): NetworkContext {
+  const value = obj(raw)
+  const kindRaw = str(value.network_kind, 'unknown').toLowerCase() as SceneNetworkKind
+  const parseCat = (v: unknown): WindowsNetworkCategory | null => {
+    const s = str(v).toLowerCase()
+    return s === 'public' || s === 'private' || s === 'domain' ? s : null
+  }
+  const cat = parseCat(value.windows_network_category)
+  const cats = list(value.windows_network_categories)
+    .map(parseCat)
+    .filter((c): c is WindowsNetworkCategory => c !== null)
+  return {
+    ssid: optStr(value.ssid),
+    network_kind: SCENE_NETWORK_KINDS.has(kindRaw) ? kindRaw : 'unknown',
+    ipv4_gateways: strings(value.ipv4_gateways),
+    local_cidrs: strings(value.local_cidrs),
+    local_ips: strings(value.local_ips),
+    interface_names: strings(value.interface_names),
+    dns_suffixes: strings(value.dns_suffixes),
+    windows_network_category: cat,
+    windows_network_categories: cats,
+  }
+}
 
 export function normalizeSceneRule(raw: unknown, index = 0): SceneRule | null {
   const value = obj(raw)
@@ -4401,12 +4605,31 @@ export function normalizeSceneRule(raw: unknown, index = 0): SceneRule | null {
     condition === 'wifi_ssid'
       ? Array.from(new Set(strings(value.ssids).map((s) => s.trim()).filter(Boolean)))
       : []
+  const values = Array.from(new Set(strings(value.values).map((s) => s.trim()).filter(Boolean)))
+  const ifaceMode: InterfaceMatchMode = value.interface_match_mode === 'exact' ? 'exact' : 'contains'
+  const conditions: SceneMatchCondition[] = list(value.conditions)
+    .map((item): SceneMatchCondition | null => {
+      const c = obj(item)
+      const k = str(c.kind).toLowerCase() as SceneConditionKind
+      if (!SCENE_CONDITION_KINDS.has(k) || k === 'composite') return null
+      const m: InterfaceMatchMode = c.interface_match_mode === 'exact' ? 'exact' : 'contains'
+      return {
+        kind: k,
+        values: strings(c.values).map((s) => s.trim()).filter(Boolean),
+        ...(k === 'interface_name' ? { interface_match_mode: m } : {}),
+      }
+    })
+    .filter((c): c is SceneMatchCondition => c !== null)
   return {
     id: str(value.id).trim() || `rule-${index + 1}`,
     name: str(value.name).trim(),
     enabled: value.enabled !== false,
     condition,
     ssids,
+    ...(values.length ? { values } : {}),
+    ...(condition === 'interface_name' ? { interface_match_mode: ifaceMode } : {}),
+    ...(conditions.length ? { conditions } : {}),
+    ...(typeof value.match_all === 'boolean' ? { match_all: value.match_all } : {}),
     actions: {
       ...(profileId ? { profile_id: profileId } : {}),
       ...(mode ? { mode } : {}),
@@ -4483,6 +4706,9 @@ export function normalizeWifiSceneStatus(raw: unknown): WifiSceneStatus {
     overridden: Boolean(value.overridden),
     platform_mode: platformMode,
     capabilities,
+    ...(value.network_context && typeof value.network_context === 'object'
+      ? { network_context: normalizeNetworkContext(value.network_context) }
+      : {}),
   }
 }
 
@@ -4707,6 +4933,9 @@ export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_
     kernel_uptime_secs: num(source.kernel_uptime_secs),
     connections: list(source.connections).map((item) => {
       const row = obj(item)
+      const lineage = list(row.lineage)
+        .map(normalizeProcessLineageNode)
+        .filter((node): node is ProcessLineageNode => node !== null)
       return {
         smartDecision: normalizeSmartDecision(row.smartDecision),
         id: str(row.id),
@@ -4720,6 +4949,14 @@ export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_
         rule: str(row.rule),
         rule_payload: str(row.rule_payload),
         chains: list(row.chains).filter((chain): chain is string => typeof chain === 'string'),
+        ...(optStr(row.inboundName) ? { inboundName: optStr(row.inboundName) } : {}),
+        ...(optStr(row.processPath) ? { processPath: optStr(row.processPath) } : {}),
+        ...(num(row.processPid) != null ? { processPid: Math.trunc(num(row.processPid)!) } : {}),
+        ...(optStr(row.matchOrigin) ? { matchOrigin: optStr(row.matchOrigin) } : {}),
+        ...(optStr(row.appRuleId) ? { appRuleId: optStr(row.appRuleId) } : {}),
+        ...(optStr(row.splitLaneId) ? { splitLaneId: optStr(row.splitLaneId) } : {}),
+        ...(optStr(row.sessionId) ? { sessionId: optStr(row.sessionId) } : {}),
+        ...(lineage.length ? { lineage } : {}),
         upload: num(row.upload) ?? 0,
         download: num(row.download) ?? 0,
         start: str(row.start),
@@ -4809,6 +5046,21 @@ export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_
     // Omitted while false, like the backend payload (R5).
     ...(source.kill_switch_blocking === true && { kill_switch_blocking: true }),
     ...(source.linux_system_proxy ? { linux_system_proxy: normalizeLinuxSystemProxyStatus(source.linux_system_proxy) } : {}),
+    ...(source.lan_guard_narrowed === true && { lan_guard_narrowed: true }),
+    ...(Array.isArray(source.custom_inbound_summaries) && source.custom_inbound_summaries.length
+      ? {
+          custom_inbound_summaries: list(source.custom_inbound_summaries)
+            .map(normalizeCustomInboundTraySummary)
+            .filter((item): item is CustomInboundTraySummary => item !== null),
+        }
+      : {}),
+    ...(Array.isArray(source.app_rule_degradations) && source.app_rule_degradations.length
+      ? {
+          app_rule_degradations: list(source.app_rule_degradations)
+            .map(normalizeAppRuleDegradation)
+            .filter((item): item is AppRuleDegradation => item !== null),
+        }
+      : {}),
   }
 }
 
@@ -4888,4 +5140,1681 @@ export function isPortEntry(entry: string): boolean {
   const range = /^(\d+)-(\d+)$/.exec(text)
   if (range) return port(range[1]!) && port(range[2]!) && Number(range[1]) <= Number(range[2])
   return port(text)
+}
+
+// ============================================================================
+// R3–R12 Antlane-inspired Kernel & Developer Experience Extensions
+// ============================================================================
+
+// --- R3: Per-Application Fine-Grained Routing & Split-Lanes ---
+
+export type DefaultAppPolicy = 'direct' | 'proxy' | 'block'
+export type AppRuleAction = 'proxy' | 'direct' | 'block'
+export type AppRuleTargetType = 'default' | 'group' | 'node' | 'static_node' | 'custom_node'
+export type RuntimeFilterLogic = 'and' | 'or'
+export type SplitLanePreset =
+  | 'dev_package_managers'
+  | 'github_releases'
+  | 'ai_model_repos'
+  | 'ide_extensions'
+export type SplitLaneAction = 'direct' | 'default_rules' | 'target' | 'block'
+
+export interface SplitLanePresetInfo {
+  id: SplitLanePreset | string
+  name_zh: string
+  name_en: string
+  description_zh: string
+  description_en: string
+  domains: string[]
+}
+
+export interface SplitLaneRule {
+  id: string
+  name: string
+  enabled: boolean
+  priority: number
+  child_processes: string[]
+  domains: string[]
+  presets: SplitLanePreset[]
+  action: SplitLaneAction
+  target?: string | null
+  allow_quic?: boolean | null
+}
+
+export interface LanBypassWhitelistEntry {
+  cidr: string
+  ports?: number[]
+  note?: string
+}
+
+export interface StaticAppProxy {
+  id: string
+  name: string
+  source_profile?: string
+  raw_yaml: string
+}
+
+export interface AppRule {
+  id: string
+  name: string
+  enabled: boolean
+  action: AppRuleAction
+  target_type: AppRuleTargetType
+  target?: string | null
+  fail_closed: boolean
+  kill_switch: boolean
+  process_names: string[]
+  process_paths: string[]
+  dir_prefixes: string[]
+  msix_package_families: string[]
+  cmdline_patterns: string[]
+  cwd_prefixes: string[]
+  filter_logic: RuntimeFilterLogic
+  inherit_children: boolean
+  allow_quic?: boolean | null
+  bypass_tailscale: boolean
+  bypass_lan_whitelist: boolean
+  split_lanes: SplitLaneRule[]
+  note?: string
+}
+
+export interface AppRoutingConfig {
+  enabled: boolean
+  default_policy: DefaultAppPolicy
+  default_target?: string | null
+  drop_quic_by_default: boolean
+  lan_bypass_whitelist: LanBypassWhitelistEntry[]
+  rules: AppRule[]
+  static_proxies?: StaticAppProxy[]
+  migrated_from_legacy?: boolean
+}
+
+export interface AppRuleDegradation {
+  rule_id?: string | null
+  feature: string
+  message: string
+}
+
+export interface AppRoutingView {
+  config: AppRoutingConfig
+  presets: SplitLanePresetInfo[]
+  degradations: AppRuleDegradation[]
+  engine: KernelEngine | string
+}
+
+export function defaultAppRule(partial: Partial<AppRule> = {}): AppRule {
+  return {
+    id: partial.id ?? `app-rule-${Date.now().toString(36)}`,
+    name: partial.name ?? '',
+    enabled: partial.enabled ?? true,
+    action: partial.action ?? 'proxy',
+    target_type: partial.target_type ?? 'default',
+    target: partial.target ?? null,
+    fail_closed: partial.fail_closed ?? false,
+    kill_switch: partial.kill_switch ?? false,
+    process_names: partial.process_names ? [...partial.process_names] : [],
+    process_paths: partial.process_paths ? [...partial.process_paths] : [],
+    dir_prefixes: partial.dir_prefixes ? [...partial.dir_prefixes] : [],
+    msix_package_families: partial.msix_package_families ? [...partial.msix_package_families] : [],
+    cmdline_patterns: partial.cmdline_patterns ? [...partial.cmdline_patterns] : [],
+    cwd_prefixes: partial.cwd_prefixes ? [...partial.cwd_prefixes] : [],
+    filter_logic: partial.filter_logic ?? 'and',
+    inherit_children: partial.inherit_children ?? true,
+    allow_quic: partial.allow_quic ?? null,
+    bypass_tailscale: partial.bypass_tailscale ?? false,
+    bypass_lan_whitelist: partial.bypass_lan_whitelist ?? false,
+    split_lanes: partial.split_lanes ? partial.split_lanes.map((lane) => ({ ...lane })) : [],
+    note: partial.note ?? '',
+  }
+}
+
+export function defaultSplitLaneRule(partial: Partial<SplitLaneRule> = {}): SplitLaneRule {
+  return {
+    id: partial.id ?? `lane-${Date.now().toString(36)}`,
+    name: partial.name ?? '',
+    enabled: partial.enabled ?? true,
+    priority: partial.priority ?? 0,
+    child_processes: partial.child_processes ? [...partial.child_processes] : [],
+    domains: partial.domains ? [...partial.domains] : [],
+    presets: partial.presets ? [...partial.presets] : [],
+    action: partial.action ?? 'direct',
+    target: partial.target ?? null,
+    allow_quic: partial.allow_quic ?? null,
+  }
+}
+
+export function defaultAppRoutingConfig(): AppRoutingConfig {
+  return {
+    enabled: false,
+    default_policy: 'direct',
+    default_target: null,
+    drop_quic_by_default: true,
+    lan_bypass_whitelist: [],
+    rules: [],
+    static_proxies: [],
+    migrated_from_legacy: false,
+  }
+}
+
+export const DEFAULT_SPLIT_LANE_PRESETS: SplitLanePresetInfo[] = [
+  {
+    id: 'dev_package_managers',
+    name_zh: '开发包管理器',
+    name_en: 'Dev Package Managers',
+    description_zh: 'npm / PyPI / Cargo / Go / Maven / NuGet / Homebrew 等包仓库下载',
+    description_en: 'npm, PyPI, Cargo, Go, Maven, NuGet, and Homebrew package registries',
+    domains: [
+      'registry.npmjs.org',
+      '+.npmjs.org',
+      'registry.yarnpkg.com',
+      'pypi.org',
+      'files.pythonhosted.org',
+      'crates.io',
+      'static.crates.io',
+      'index.crates.io',
+      'proxy.golang.org',
+      'sum.golang.org',
+      'rubygems.org',
+      'repo1.maven.org',
+      'repo.maven.apache.org',
+      'services.gradle.org',
+      'api.nuget.org',
+      'globalcdn.nuget.org',
+      'packagist.org',
+      'repo.packagist.org',
+      'pub.dev',
+      'storage.googleapis.com',
+      'formulae.brew.sh',
+      'conda.anaconda.org',
+    ],
+  },
+  {
+    id: 'github_releases',
+    name_zh: 'GitHub 发布与大文件',
+    name_en: 'GitHub Releases & LFS',
+    description_zh: 'GitHub Release 附件、源码归档、LFS 与 GHCR 容器镜像',
+    description_en: 'GitHub release assets, archives, LFS, and GHCR images',
+    domains: [
+      'objects.githubusercontent.com',
+      'release-assets.githubusercontent.com',
+      'github-releases.githubusercontent.com',
+      'codeload.github.com',
+      'uploads.github.com',
+      'raw.githubusercontent.com',
+      'media.githubusercontent.com',
+      'lfs.github.com',
+      'pkg.github.com',
+      'ghcr.io',
+    ],
+  },
+  {
+    id: 'ai_model_repos',
+    name_zh: 'AI 模型仓库',
+    name_en: 'AI Model Repositories',
+    description_zh: 'Hugging Face / Ollama / Civitai / ModelScope 大模型权重下载',
+    description_en: 'Hugging Face, Ollama, Civitai, and ModelScope model weights',
+    domains: [
+      'huggingface.co',
+      '+.huggingface.co',
+      'hf.co',
+      '+.hf.co',
+      'cdn-lfs.huggingface.co',
+      'cdn-lfs-us-1.huggingface.co',
+      'ollama.com',
+      'registry.ollama.ai',
+      'civitai.com',
+      '+.civitai.com',
+      'modelscope.cn',
+      '+.modelscope.cn',
+    ],
+  },
+  {
+    id: 'ide_extensions',
+    name_zh: 'IDE 插件市场与更新',
+    name_en: 'IDE Extensions & Updates',
+    description_zh: 'VS Code / Cursor / OpenVSX / JetBrains 插件市场与客户端更新',
+    description_en: 'VS Code, Cursor, OpenVSX, and JetBrains marketplaces and updates',
+    domains: [
+      'marketplace.visualstudio.com',
+      '+.vsassets.io',
+      'update.code.visualstudio.com',
+      'vscode.download.prss.microsoft.com',
+      'az764295.vo.msecnd.net',
+      'open-vsx.org',
+      '+.open-vsx.org',
+      'plugins.jetbrains.com',
+      'download.jetbrains.com',
+      'download-cdn.jetbrains.com',
+      'downloads.cursor.sh',
+      '+.cursor.sh',
+    ],
+  },
+]
+
+const SPLIT_LANE_PRESET_SET = new Set<SplitLanePreset>([
+  'dev_package_managers',
+  'github_releases',
+  'ai_model_repos',
+  'ide_extensions',
+])
+
+export function normalizeAppRuleDegradation(raw: unknown): AppRuleDegradation | null {
+  const value = obj(raw)
+  const feature = str(value.feature).trim()
+  const message = str(value.message).trim()
+  if (!feature && !message) return null
+  return {
+    rule_id: optStr(value.rule_id),
+    feature,
+    message,
+  }
+}
+
+export function normalizeSplitLanePresetInfo(raw: unknown): SplitLanePresetInfo | null {
+  const value = obj(raw)
+  const id = str(value.id).trim()
+  if (!id) return null
+  return {
+    id,
+    name_zh: str(value.name_zh),
+    name_en: str(value.name_en),
+    description_zh: str(value.description_zh),
+    description_en: str(value.description_en),
+    domains: strings(value.domains),
+  }
+}
+
+export function normalizeSplitLaneRule(raw: unknown, index = 0): SplitLaneRule {
+  const value = obj(raw)
+  const actionRaw = str(value.action)
+  const action: SplitLaneAction =
+    actionRaw === 'default_rules' || actionRaw === 'target' || actionRaw === 'block'
+      ? actionRaw
+      : 'direct'
+  const presets = strings(value.presets).filter((p): p is SplitLanePreset =>
+    SPLIT_LANE_PRESET_SET.has(p as SplitLanePreset),
+  )
+  return {
+    id: str(value.id).trim() || `lane-${index + 1}`,
+    name: str(value.name).trim(),
+    enabled: value.enabled !== false,
+    priority: num(value.priority) ?? index,
+    child_processes: strings(value.child_processes),
+    domains: strings(value.domains),
+    presets,
+    action,
+    target: optStr(value.target),
+    allow_quic: optBool(value.allow_quic),
+  }
+}
+
+export function normalizeAppRule(raw: unknown, index = 0): AppRule {
+  const value = obj(raw)
+  const actionRaw = str(value.action)
+  const action: AppRuleAction =
+    actionRaw === 'direct' || actionRaw === 'block' ? actionRaw : 'proxy'
+  const targetTypeRaw = str(value.target_type)
+  const target_type: AppRuleTargetType =
+    targetTypeRaw === 'group' ||
+    targetTypeRaw === 'node' ||
+    targetTypeRaw === 'static_node' ||
+    targetTypeRaw === 'custom_node'
+      ? targetTypeRaw
+      : 'default'
+  return {
+    id: str(value.id).trim() || `app-rule-${index + 1}`,
+    name: str(value.name).trim(),
+    enabled: value.enabled !== false,
+    action,
+    target_type,
+    target: optStr(value.target),
+    fail_closed: value.fail_closed === true,
+    kill_switch: value.kill_switch === true,
+    process_names: strings(value.process_names),
+    process_paths: strings(value.process_paths),
+    dir_prefixes: strings(value.dir_prefixes),
+    msix_package_families: strings(value.msix_package_families),
+    cmdline_patterns: strings(value.cmdline_patterns),
+    cwd_prefixes: strings(value.cwd_prefixes),
+    filter_logic: value.filter_logic === 'or' ? 'or' : 'and',
+    inherit_children: value.inherit_children !== false,
+    allow_quic: optBool(value.allow_quic),
+    bypass_tailscale: value.bypass_tailscale === true,
+    bypass_lan_whitelist: value.bypass_lan_whitelist === true,
+    split_lanes: list(value.split_lanes).map((lane, i) => normalizeSplitLaneRule(lane, i)),
+    note: str(value.note),
+  }
+}
+
+export function normalizeAppRoutingConfig(raw: unknown): AppRoutingConfig {
+  const base = defaultAppRoutingConfig()
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base
+  const value = obj(raw)
+  const policyRaw = str(value.default_policy)
+  const default_policy: DefaultAppPolicy =
+    policyRaw === 'proxy' || policyRaw === 'block' ? policyRaw : 'direct'
+  return {
+    enabled: value.enabled === true,
+    default_policy,
+    default_target: optStr(value.default_target),
+    drop_quic_by_default: value.drop_quic_by_default !== false,
+    lan_bypass_whitelist: list(value.lan_bypass_whitelist)
+      .map((item): LanBypassWhitelistEntry | null => {
+        const entry = obj(item)
+        const cidr = str(entry.cidr).trim()
+        if (!cidr) return null
+        const ports = list(entry.ports)
+          .map((p) => num(p))
+          .filter((p): p is number => p !== null && p > 0 && p <= 65535)
+          .map((p) => Math.trunc(p))
+        return {
+          cidr,
+          ...(ports.length ? { ports } : {}),
+          ...(str(entry.note).trim() ? { note: str(entry.note).trim() } : {}),
+        }
+      })
+      .filter((item): item is LanBypassWhitelistEntry => item !== null),
+    rules: list(value.rules).map((rule, i) => normalizeAppRule(rule, i)),
+    static_proxies: list(value.static_proxies)
+      .map((item): StaticAppProxy | null => {
+        const sp = obj(item)
+        const name = str(sp.name).trim()
+        const rawYaml = str(sp.raw_yaml).trim()
+        if (!name || !rawYaml) return null
+        return {
+          id: str(sp.id).trim() || name,
+          name,
+          source_profile: str(sp.source_profile),
+          raw_yaml: rawYaml,
+        }
+      })
+      .filter((item): item is StaticAppProxy => item !== null),
+    migrated_from_legacy: value.migrated_from_legacy === true,
+  }
+}
+
+export function normalizeAppRoutingView(raw: unknown): AppRoutingView {
+  const value = obj(raw)
+  const presets = list(value.presets)
+    .map(normalizeSplitLanePresetInfo)
+    .filter((item): item is SplitLanePresetInfo => item !== null)
+  return {
+    config: normalizeAppRoutingConfig(value.config),
+    presets: presets.length ? presets : DEFAULT_SPLIT_LANE_PRESETS,
+    degradations: list(value.degradations)
+      .map(normalizeAppRuleDegradation)
+      .filter((item): item is AppRuleDegradation => item !== null),
+    engine: normalizeEngine(value.engine) ?? 'mihomo',
+  }
+}
+
+export function normalizeResolvedAppTarget(raw: unknown): ResolvedAppTarget {
+  const value = obj(raw)
+  const kindRaw = str(value.kind)
+  const kind: ResolvedAppTargetKind =
+    kindRaw === 'shortcut' ||
+    kindRaw === 'msix_package' ||
+    kindRaw === 'app_exec_link' ||
+    kindRaw === 'directory'
+      ? kindRaw
+      : 'executable'
+  return {
+    kind,
+    display_name: str(value.display_name),
+    process_name: optStr(value.process_name),
+    path: optStr(value.path),
+    package_family: optStr(value.package_family),
+    icon: optStr(value.icon),
+    protected: value.protected === true,
+  }
+}
+
+// --- R4 & R5: Custom Local Inbounds, WSL 2 Proxy & Windows Firewall ---
+
+export type CustomInboundProtocol = 'mixed' | 'socks5' | 'http'
+export type CustomInboundTargetType = 'default' | 'group' | 'node' | 'direct'
+
+export interface CustomInbound {
+  id: string
+  name: string
+  enabled: boolean
+  protocol: CustomInboundProtocol
+  port: number
+  allow_lan: boolean
+  listen?: string
+  username?: string | null
+  password?: string | null
+  udp: boolean
+  bypass_lan: boolean
+  target_type: CustomInboundTargetType
+  target?: string | null
+  fail_closed: boolean
+}
+
+export interface CustomInboundTraySummary {
+  id: string
+  name: string
+  protocol: string
+  effective_listen: string
+  port: number
+  enabled: boolean
+  allow_lan: boolean
+  lan_narrowed: boolean
+  is_wsl: boolean
+  has_auth: boolean
+  target_label: string
+  proxy_url: string
+}
+
+export interface WslInboundConfig {
+  enabled: boolean
+  port: number
+  target_type: 'default' | 'group' | 'node' | 'direct' | string
+  target?: string | null
+  bypass_lan: boolean
+  udp: boolean
+  fail_closed: boolean
+}
+
+export type WslNetworkMode = 'nat' | 'mirrored' | 'unknown'
+
+export interface WslAdapterInfo {
+  name: string
+  ipv4: string
+  prefix_len: number
+  subnet_cidr: string
+}
+
+export interface WslDetection {
+  supported: boolean
+  wsl_installed: boolean
+  network_mode: WslNetworkMode
+  wslconfig_path?: string | null
+  adapter?: WslAdapterInfo | null
+  listen_addresses: string[]
+  firewall_subnets: string[]
+  proxy_host: string
+  detail?: string | null
+}
+
+export interface WslStatus {
+  config: WslInboundConfig
+  detection: WslDetection
+  inbound_name: string
+  shell_export_command: string
+  active: boolean
+  firewall_synced: boolean
+}
+
+export interface FirewallDriftReport {
+  supported: boolean
+  in_sync: boolean
+  desired_count: number
+  observed_count: number
+  missing: string[]
+  stale: string[]
+  mismatched: string[]
+}
+
+export interface FirewallSyncResult {
+  supported: boolean
+  added: string[]
+  updated: string[]
+  removed: string[]
+  backend: string
+}
+
+export function defaultWslInboundConfig(): WslInboundConfig {
+  return {
+    enabled: false,
+    port: 7898,
+    target_type: 'default',
+    target: null,
+    bypass_lan: true,
+    udp: true,
+    fail_closed: true,
+  }
+}
+
+export function normalizeCustomInbound(raw: unknown): CustomInbound | null {
+  const value = obj(raw)
+  const port = num(value.port)
+  if (port == null || port < 1 || port > 65535) return null
+  const protoRaw = str(value.protocol).toLowerCase()
+  const protocol: CustomInboundProtocol =
+    protoRaw === 'socks5' || protoRaw === 'http' ? protoRaw : 'mixed'
+  const ttRaw = str(value.target_type).toLowerCase()
+  const target_type: CustomInboundTargetType =
+    ttRaw === 'group' || ttRaw === 'node' || ttRaw === 'direct' ? ttRaw : 'default'
+  return {
+    id: str(value.id).trim() || `inbound-${Math.trunc(port)}`,
+    name: str(value.name).trim() || `${protocol.toUpperCase()}-${Math.trunc(port)}`,
+    enabled: value.enabled !== false,
+    protocol,
+    port: Math.trunc(port),
+    allow_lan: value.allow_lan === true,
+    listen: str(value.listen).trim(),
+    username: optStr(value.username),
+    password: optStr(value.password),
+    udp: value.udp !== false,
+    bypass_lan: value.bypass_lan !== false,
+    target_type,
+    target: optStr(value.target),
+    fail_closed: value.fail_closed !== false,
+  }
+}
+
+export function normalizeCustomInboundTraySummary(raw: unknown): CustomInboundTraySummary | null {
+  const value = obj(raw)
+  const id = str(value.id).trim()
+  const port = num(value.port)
+  if (!id || port == null) return null
+  return {
+    id,
+    name: str(value.name).trim() || id,
+    protocol: str(value.protocol, 'Mixed'),
+    effective_listen: str(value.effective_listen, '127.0.0.1'),
+    port: Math.trunc(port),
+    enabled: value.enabled !== false,
+    allow_lan: value.allow_lan === true,
+    lan_narrowed: value.lan_narrowed === true,
+    is_wsl: value.is_wsl === true,
+    has_auth: value.has_auth === true,
+    target_label: str(value.target_label),
+    proxy_url: str(value.proxy_url),
+  }
+}
+
+export function normalizeWslInboundConfig(raw: unknown): WslInboundConfig {
+  const base = defaultWslInboundConfig()
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base
+  const value = obj(raw)
+  const port = num(value.port)
+  const ttRaw = str(value.target_type, 'default').toLowerCase()
+  return {
+    enabled: value.enabled === true,
+    port: port && port >= 1 && port <= 65535 ? Math.trunc(port) : base.port,
+    target_type: ttRaw === 'group' || ttRaw === 'node' || ttRaw === 'direct' ? ttRaw : 'default',
+    target: optStr(value.target),
+    bypass_lan: value.bypass_lan !== false,
+    udp: value.udp !== false,
+    fail_closed: value.fail_closed !== false,
+  }
+}
+
+export function normalizeWslStatus(raw: unknown): WslStatus {
+  const value = obj(raw)
+  const det = obj(value.detection)
+  const modeRaw = str(det.network_mode, 'unknown').toLowerCase()
+  const adapterRaw = det.adapter && typeof det.adapter === 'object' ? obj(det.adapter) : null
+  return {
+    config: normalizeWslInboundConfig(value.config),
+    detection: {
+      supported: det.supported === true,
+      wsl_installed: det.wsl_installed === true,
+      network_mode: modeRaw === 'nat' || modeRaw === 'mirrored' ? modeRaw : 'unknown',
+      wslconfig_path: optStr(det.wslconfig_path),
+      adapter: adapterRaw
+        ? {
+            name: str(adapterRaw.name),
+            ipv4: str(adapterRaw.ipv4),
+            prefix_len: num(adapterRaw.prefix_len) ?? 20,
+            subnet_cidr: str(adapterRaw.subnet_cidr),
+          }
+        : null,
+      listen_addresses: strings(det.listen_addresses),
+      firewall_subnets: strings(det.firewall_subnets),
+      proxy_host: str(det.proxy_host, '127.0.0.1'),
+      detail: optStr(det.detail),
+    },
+    inbound_name: str(value.inbound_name, 'WSL 代理'),
+    shell_export_command: str(value.shell_export_command),
+    active: value.active === true,
+    firewall_synced: value.firewall_synced !== false,
+  }
+}
+
+export function normalizeFirewallDriftReport(raw: unknown): FirewallDriftReport {
+  const value = obj(raw)
+  return {
+    supported: value.supported === true,
+    in_sync: value.in_sync !== false,
+    desired_count: num(value.desired_count) ?? 0,
+    observed_count: num(value.observed_count) ?? 0,
+    missing: strings(value.missing),
+    stale: strings(value.stale),
+    mismatched: strings(value.mismatched),
+  }
+}
+
+export function normalizeFirewallSyncResult(raw: unknown): FirewallSyncResult {
+  const value = obj(raw)
+  return {
+    supported: value.supported === true,
+    added: strings(value.added),
+    updated: strings(value.updated),
+    removed: strings(value.removed),
+    backend: str(value.backend, 'unsupported'),
+  }
+}
+
+// --- R7: LAN Exposure Guard ---
+
+export type LanGuardPolicy = 'public_only' | 'trusted_only'
+export type LanGuardTrustState = 'unconfirmed' | 'trusted' | 'untrusted_public' | 'untrusted_other'
+export type LanGuardReason =
+  | 'disabled'
+  | 'startup_unconfirmed'
+  | 'public_network'
+  | 'untrusted_network'
+  | 'trusted_network'
+
+export interface LanGuardSettings {
+  enabled: boolean
+  policy: LanGuardPolicy
+  trusted_ssids: string[]
+  trusted_gateways: string[]
+  trusted_cidrs: string[]
+  trusted_interfaces: string[]
+  trusted_dns_suffixes: string[]
+  allow_private_and_domain: boolean
+}
+
+export interface LanGuardStatus {
+  enabled: boolean
+  policy: LanGuardPolicy
+  narrowed: boolean
+  trust_state: LanGuardTrustState
+  reason: LanGuardReason
+  detail: string
+}
+
+export interface LanGuardView {
+  settings: LanGuardSettings
+  status: LanGuardStatus
+}
+
+export function defaultLanGuardSettings(): LanGuardSettings {
+  return {
+    enabled: false,
+    policy: 'public_only',
+    trusted_ssids: [],
+    trusted_gateways: [],
+    trusted_cidrs: [],
+    trusted_interfaces: [],
+    trusted_dns_suffixes: [],
+    allow_private_and_domain: false,
+  }
+}
+
+export function defaultLanGuardView(): LanGuardView {
+  return {
+    settings: defaultLanGuardSettings(),
+    status: {
+      enabled: false,
+      policy: 'public_only',
+      narrowed: false,
+      trust_state: 'unconfirmed',
+      reason: 'disabled',
+      detail: '',
+    },
+  }
+}
+
+export function normalizeLanGuardView(raw: unknown): LanGuardView {
+  const value = obj(raw)
+  const s = obj(value.settings)
+  const st = obj(value.status)
+  const policy: LanGuardPolicy = s.policy === 'trusted_only' ? 'trusted_only' : 'public_only'
+  const stPolicy: LanGuardPolicy = st.policy === 'trusted_only' ? 'trusted_only' : policy
+  const trustRaw = str(st.trust_state, 'unconfirmed') as LanGuardTrustState
+  const reasonRaw = str(st.reason, 'disabled') as LanGuardReason
+  return {
+    settings: {
+      enabled: s.enabled === true,
+      policy,
+      trusted_ssids: strings(s.trusted_ssids),
+      trusted_gateways: strings(s.trusted_gateways),
+      trusted_cidrs: strings(s.trusted_cidrs),
+      trusted_interfaces: strings(s.trusted_interfaces),
+      trusted_dns_suffixes: strings(s.trusted_dns_suffixes),
+      allow_private_and_domain: s.allow_private_and_domain === true,
+    },
+    status: {
+      enabled: st.enabled === true,
+      policy: stPolicy,
+      narrowed: st.narrowed === true,
+      trust_state: trustRaw,
+      reason: reasonRaw,
+      detail: str(st.detail),
+    },
+  }
+}
+
+// --- R8: Windows Persistent WFP Kill Switch & Unlock All ---
+
+export interface SkippedPersistentRule {
+  rule_id: string
+  reason: string
+}
+
+export interface PersistentKillSwitchStatus {
+  supported: boolean
+  active: boolean
+  persistent_filter_count: number
+  dynamic_permit_active: boolean
+  skipped_rules: SkippedPersistentRule[]
+}
+
+export interface UnlockAllReport {
+  wfp_filters_removed: number
+  dynamic_session_disarmed: boolean
+  global_kill_switch_disabled: boolean
+  disabled_app_kill_switches: number
+  disabled_block_rules: number
+  default_policy_reset_to_direct: boolean
+  wifi_scene_disabled: boolean
+  lan_guard_preserved: boolean
+  changed_files: string[]
+  summary: string
+  recovery_hint: string
+}
+
+export function normalizePersistentKillSwitchStatus(raw: unknown): PersistentKillSwitchStatus {
+  const value = obj(raw)
+  return {
+    supported: value.supported === true,
+    active: value.active === true,
+    persistent_filter_count: num(value.persistent_filter_count) ?? 0,
+    dynamic_permit_active: value.dynamic_permit_active === true,
+    skipped_rules: list(value.skipped_rules)
+      .map((item) => {
+        const entry = obj(item)
+        const rule_id = str(entry.rule_id).trim()
+        if (!rule_id) return null
+        return { rule_id, reason: str(entry.reason) }
+      })
+      .filter((item): item is SkippedPersistentRule => item !== null),
+  }
+}
+
+export function normalizeUnlockAllReport(raw: unknown): UnlockAllReport {
+  const value = obj(raw)
+  return {
+    wfp_filters_removed: num(value.wfp_filters_removed) ?? 0,
+    dynamic_session_disarmed: value.dynamic_session_disarmed === true,
+    global_kill_switch_disabled: value.global_kill_switch_disabled === true,
+    disabled_app_kill_switches: num(value.disabled_app_kill_switches) ?? 0,
+    disabled_block_rules: num(value.disabled_block_rules) ?? 0,
+    default_policy_reset_to_direct: value.default_policy_reset_to_direct === true,
+    wifi_scene_disabled: value.wifi_scene_disabled === true,
+    lan_guard_preserved: value.lan_guard_preserved !== false,
+    changed_files: strings(value.changed_files),
+    summary: str(value.summary),
+    recovery_hint: str(value.recovery_hint),
+  }
+}
+
+// --- R9: AI & Exit Risk Guard ---
+
+export type AiServiceId = 'chatgpt' | 'claude' | 'gemini'
+export type IpRiskLevel = 'low' | 'medium' | 'high'
+export type DriftLockMode = 'off' | 'country' | 'exact_ip'
+export type ExitGuardAction = 'alert_only' | 'circuit_break' | 'auto_failover'
+
+export type ExitGuardScope =
+  | { kind: 'group'; group: string }
+  | { kind: 'app_rule'; rule_id: string; group?: string | null; inbound_name?: string | null }
+  | { kind: 'inbound'; inbound_name: string; group?: string | null }
+
+export interface ExitBaseline {
+  ip: string
+  countryCode?: string | null
+  node?: string | null
+  adoptedAtMs: number
+}
+
+export interface ExitGuardRule {
+  id: string
+  name: string
+  enabled: boolean
+  scope: ExitGuardScope
+  allowedCountries: string[]
+  requiredAiServices: AiServiceId[]
+  maxRisk?: IpRiskLevel | null
+  rejectDatacenter: boolean
+  driftLock: DriftLockMode
+  baseline?: ExitBaseline | null
+  preCheckGate: boolean
+  action: ExitGuardAction
+  fallbackGroup?: string | null
+  fallbackNodes: string[]
+  circuitBreakOnFailoverExhausted: boolean
+  intervalSecs?: number | null
+  checkOnNodeChange: boolean
+}
+
+export interface ExitGuardConfig {
+  enabled: boolean
+  desktopNotifications: boolean
+  defaultIntervalSecs: number
+  cacheTtlSecs: number
+  backoffBaseSecs: number
+  backoffMaxSecs: number
+  rules: ExitGuardRule[]
+}
+
+export interface ProbeVerdictView {
+  status: string
+  region?: string | null
+  reason?: string | null
+}
+
+export interface ExitObservation {
+  node?: string | null
+  ip?: string | null
+  region?: string | null
+  isp?: string | null
+  countryCode?: string | null
+  ipType?: string | null
+  risk?: IpRiskLevel | null
+  exitIpError?: string | null
+  aiVerdicts?: Partial<Record<AiServiceId, ProbeVerdictView>>
+  observedAtMs: number
+  fromCache: boolean
+}
+
+export type ExitViolation =
+  | { kind: 'probe_failed'; detail: string }
+  | { kind: 'country_not_allowed'; actual?: string | null; allowed: string[] }
+  | { kind: 'ai_service_unavailable'; service: AiServiceId; status: string; reason?: string | null }
+  | { kind: 'risk_exceeded'; actual: IpRiskLevel; max_allowed: IpRiskLevel }
+  | { kind: 'datacenter_rejected'; ip_type: string }
+  | { kind: 'drift_country_changed'; expected: string; actual?: string | null }
+  | { kind: 'drift_ip_changed'; expected: string; actual?: string | null }
+
+export type RuleGuardPhase =
+  | 'disabled'
+  | 'idle'
+  | 'pre_check_blocking'
+  | 'healthy'
+  | 'alerting'
+  | 'circuit_broken'
+  | 'failover_switched'
+  | 'paused'
+
+export interface RuleRuntimeState {
+  ruleId: string
+  phase: RuleGuardPhase
+  circuitBroken: boolean
+  circuitBreakDegraded: boolean
+  activeNode?: string | null
+  switchedFrom?: string | null
+  switchedTo?: string | null
+  lastObservation?: ExitObservation | null
+  lastViolations: ExitViolation[]
+  lastCheckedAtMs?: number | null
+  nextDueAtMs: number
+  consecutiveFailures: number
+  backoffUntilMs?: number | null
+  pausedUntilMs?: number | null
+  lastError?: string | null
+}
+
+export type ExitGuardEventKind =
+  | 'pre_check_blocked'
+  | 'violation_detected'
+  | 'circuit_broken'
+  | 'failover_switched'
+  | 'recovered'
+  | 'baseline_adopted'
+  | 'paused'
+  | 'resumed'
+  | 'test_notification'
+
+export interface ExitGuardNotification {
+  kind: ExitGuardEventKind
+  ruleId?: string | null
+  title: string
+  body: string
+  timestampMs: number
+}
+
+export interface ExitGuardEvent {
+  kind: ExitGuardEventKind
+  ruleId: string
+  ruleName: string
+  timestampMs: number
+  node?: string | null
+  switchedFrom?: string | null
+  switchedTo?: string | null
+  violations: ExitViolation[]
+  circuitBroken: boolean
+  circuitBreakDegraded: boolean
+  summary: string
+  notification?: ExitGuardNotification | null
+}
+
+export interface ExitGuardBannerAlert {
+  ruleId: string
+  ruleName: string
+  phase: RuleGuardPhase
+  severity: 'warning' | 'error' | 'info' | string
+  summary: string
+  violations: ExitViolation[]
+  currentNode?: string | null
+  switchedTo?: string | null
+  currentIp?: string | null
+  currentCountry?: string | null
+  canAdoptBaseline: boolean
+  circuitBroken: boolean
+  circuitBreakDegraded: boolean
+  pausedUntilMs?: number | null
+  timestampMs: number
+}
+
+export interface ExitGuardStatusSnapshot {
+  enabled: boolean
+  desktopNotifications: boolean
+  globalPausedUntilMs?: number | null
+  rules: RuleRuntimeState[]
+  bannerAlerts: ExitGuardBannerAlert[]
+  recentEvents: ExitGuardEvent[]
+}
+
+export interface ExitGuardView {
+  config: ExitGuardConfig
+  status: ExitGuardStatusSnapshot
+}
+
+export function defaultExitGuardConfig(): ExitGuardConfig {
+  return {
+    enabled: false,
+    desktopNotifications: true,
+    defaultIntervalSecs: 300,
+    cacheTtlSecs: 60,
+    backoffBaseSecs: 30,
+    backoffMaxSecs: 900,
+    rules: [],
+  }
+}
+
+export function defaultExitGuardView(): ExitGuardView {
+  return {
+    config: defaultExitGuardConfig(),
+    status: {
+      enabled: false,
+      desktopNotifications: true,
+      globalPausedUntilMs: null,
+      rules: [],
+      bannerAlerts: [],
+      recentEvents: [],
+    },
+  }
+}
+
+export function defaultExitGuardRule(partial: Partial<ExitGuardRule> = {}): ExitGuardRule {
+  return {
+    id: partial.id ?? `guard-${Date.now().toString(36)}`,
+    name: partial.name ?? '',
+    enabled: partial.enabled ?? true,
+    scope: partial.scope ?? { kind: 'group', group: '' },
+    allowedCountries: partial.allowedCountries ? [...partial.allowedCountries] : [],
+    requiredAiServices: partial.requiredAiServices ? [...partial.requiredAiServices] : [],
+    maxRisk: partial.maxRisk ?? null,
+    rejectDatacenter: partial.rejectDatacenter ?? false,
+    driftLock: partial.driftLock ?? 'off',
+    baseline: partial.baseline ?? null,
+    preCheckGate: partial.preCheckGate ?? false,
+    action: partial.action ?? 'alert_only',
+    fallbackGroup: partial.fallbackGroup ?? null,
+    fallbackNodes: partial.fallbackNodes ? [...partial.fallbackNodes] : [],
+    circuitBreakOnFailoverExhausted: partial.circuitBreakOnFailoverExhausted ?? true,
+    intervalSecs: partial.intervalSecs ?? null,
+    checkOnNodeChange: partial.checkOnNodeChange ?? true,
+  }
+}
+
+export function normalizeExitGuardView(raw: unknown): ExitGuardView {
+  if (!raw || typeof raw !== 'object') return defaultExitGuardView()
+  const value = obj(raw)
+  const cfg = obj(value.config)
+  const st = obj(value.status)
+  const rules = list(cfg.rules).map((item, idx): ExitGuardRule => {
+    const r = obj(item)
+    const rawScope = obj(r.scope)
+    let scope: ExitGuardScope
+    if (rawScope.kind === 'app_rule') {
+      scope = {
+        kind: 'app_rule',
+        rule_id: str(rawScope.rule_id),
+        group: optStr(rawScope.group),
+        inbound_name: optStr(rawScope.inbound_name),
+      }
+    } else if (rawScope.kind === 'inbound') {
+      scope = {
+        kind: 'inbound',
+        inbound_name: str(rawScope.inbound_name),
+        group: optStr(rawScope.group),
+      }
+    } else {
+      scope = { kind: 'group', group: str(rawScope.group) }
+    }
+    const maxRiskRaw = optStr(r.maxRisk)
+    const maxRisk: IpRiskLevel | null =
+      maxRiskRaw === 'low' || maxRiskRaw === 'medium' || maxRiskRaw === 'high' ? maxRiskRaw : null
+    const driftRaw = str(r.driftLock)
+    const driftLock: DriftLockMode =
+      driftRaw === 'country' || driftRaw === 'exact_ip' ? driftRaw : 'off'
+    const actionRaw = str(r.action)
+    const action: ExitGuardAction =
+      actionRaw === 'circuit_break' || actionRaw === 'auto_failover' ? actionRaw : 'alert_only'
+    const blRaw = r.baseline && typeof r.baseline === 'object' ? obj(r.baseline) : null
+    return {
+      id: str(r.id).trim() || `guard-${idx + 1}`,
+      name: str(r.name),
+      enabled: r.enabled !== false,
+      scope,
+      allowedCountries: strings(r.allowedCountries),
+      requiredAiServices: strings(r.requiredAiServices).filter(
+        (s): s is AiServiceId => s === 'chatgpt' || s === 'claude' || s === 'gemini',
+      ),
+      maxRisk,
+      rejectDatacenter: r.rejectDatacenter === true,
+      driftLock,
+      baseline: blRaw
+        ? {
+            ip: str(blRaw.ip),
+            countryCode: optStr(blRaw.countryCode),
+            node: optStr(blRaw.node),
+            adoptedAtMs: num(blRaw.adoptedAtMs) ?? 0,
+          }
+        : null,
+      preCheckGate: r.preCheckGate === true,
+      action,
+      fallbackGroup: optStr(r.fallbackGroup),
+      fallbackNodes: strings(r.fallbackNodes),
+      circuitBreakOnFailoverExhausted: r.circuitBreakOnFailoverExhausted !== false,
+      intervalSecs: num(r.intervalSecs),
+      checkOnNodeChange: r.checkOnNodeChange !== false,
+    }
+  })
+
+  const runtimeRules = list(st.rules).map((item): RuleRuntimeState => {
+    const r = obj(item)
+    return {
+      ruleId: str(r.ruleId),
+      phase: str(r.phase, 'disabled') as RuleGuardPhase,
+      circuitBroken: r.circuitBroken === true,
+      circuitBreakDegraded: r.circuitBreakDegraded === true,
+      activeNode: optStr(r.activeNode),
+      switchedFrom: optStr(r.switchedFrom),
+      switchedTo: optStr(r.switchedTo),
+      lastObservation: (r.lastObservation as ExitObservation | null) ?? null,
+      lastViolations: Array.isArray(r.lastViolations) ? (r.lastViolations as ExitViolation[]) : [],
+      lastCheckedAtMs: num(r.lastCheckedAtMs),
+      nextDueAtMs: num(r.nextDueAtMs) ?? 0,
+      consecutiveFailures: num(r.consecutiveFailures) ?? 0,
+      backoffUntilMs: num(r.backoffUntilMs),
+      pausedUntilMs: num(r.pausedUntilMs),
+      lastError: optStr(r.lastError),
+    }
+  })
+
+  const bannerAlerts = list(st.bannerAlerts).map((item): ExitGuardBannerAlert => {
+    const b = obj(item)
+    return {
+      ruleId: str(b.ruleId),
+      ruleName: str(b.ruleName),
+      phase: str(b.phase, 'alerting') as RuleGuardPhase,
+      severity: str(b.severity, 'warning'),
+      summary: str(b.summary),
+      violations: Array.isArray(b.violations) ? (b.violations as ExitViolation[]) : [],
+      currentNode: optStr(b.currentNode),
+      switchedTo: optStr(b.switchedTo),
+      currentIp: optStr(b.currentIp),
+      currentCountry: optStr(b.currentCountry),
+      canAdoptBaseline: b.canAdoptBaseline === true,
+      circuitBroken: b.circuitBroken === true,
+      circuitBreakDegraded: b.circuitBreakDegraded === true,
+      pausedUntilMs: num(b.pausedUntilMs),
+      timestampMs: num(b.timestampMs) ?? 0,
+    }
+  })
+
+  return {
+    config: {
+      enabled: cfg.enabled === true,
+      desktopNotifications: cfg.desktopNotifications !== false,
+      defaultIntervalSecs: num(cfg.defaultIntervalSecs) ?? 300,
+      cacheTtlSecs: num(cfg.cacheTtlSecs) ?? 60,
+      backoffBaseSecs: num(cfg.backoffBaseSecs) ?? 30,
+      backoffMaxSecs: num(cfg.backoffMaxSecs) ?? 900,
+      rules,
+    },
+    status: {
+      enabled: st.enabled === true,
+      desktopNotifications: st.desktopNotifications !== false,
+      globalPausedUntilMs: num(st.globalPausedUntilMs),
+      rules: runtimeRules,
+      bannerAlerts,
+      recentEvents: Array.isArray(st.recentEvents) ? (st.recentEvents as ExitGuardEvent[]) : [],
+    },
+  }
+}
+
+// --- R10: Connection Diagnostics & Process Tree ---
+
+export interface DiagnosticFixAction {
+  action: string
+  labelKey: string
+  primary: boolean
+  params?: Record<string, string>
+}
+
+export interface ConnectionDiagnosticAttribution {
+  code: string
+  severity: 'info' | 'warning' | 'error' | string
+  titleKey: string
+  descriptionKey: string
+  readOnly: boolean
+  fixActions: DiagnosticFixAction[]
+}
+
+export interface KernelCircuitBreaker {
+  id: string
+  group?: string | null
+  ruleId?: string | null
+  inboundName?: string | null
+  reason?: string | null
+  createdAtMs: number
+}
+
+export interface KernelDiagnosticEventView {
+  id: number
+  timestampMs: number
+  diagnosticCode: string
+  network: string
+  host: string
+  sniffHost?: string | null
+  destinationIp?: string | null
+  destinationPort: number
+  sourceIp?: string | null
+  sourcePort: number
+  inboundName: string
+  processName?: string | null
+  processPath?: string | null
+  pid?: number | null
+  ruleId?: string | null
+  splitLaneId?: string | null
+  sessionId?: string | null
+  rule: string
+  target?: string | null
+  matchOrigin?: string | null
+  lineageChain: ProcessLineageNode[]
+  detail: string
+  attribution: ConnectionDiagnosticAttribution
+}
+
+export interface ConnectionDiagnosticsQuery {
+  limit?: number
+  code?: string
+  process?: string
+  inbound?: string
+  readOnly?: boolean
+}
+
+export interface ConnectionDiagnosticsSnapshotView {
+  supported: boolean
+  unsupportedReason?: string | null
+  events: KernelDiagnosticEventView[]
+  total: number
+  capacity: number
+  circuitBreakers: KernelCircuitBreaker[]
+}
+
+export interface ProcessTreeNodeView {
+  pid: number
+  creation_time: number
+  ppid: number | null
+  name: string
+  image_path: string | null
+  redacted_cmdline: string | null
+  cwd: string | null
+  msix_package_family: string | null
+  tombstone: boolean
+  origin: string
+  rule_id: string | null
+  target: string | null
+  session_id: string | null
+  active_connections: number
+  top_domains: [string, number][]
+  children: ProcessTreeNodeView[]
+}
+
+export interface ProcessTreeSnapshotView {
+  supported: boolean
+  unsupportedReason?: string | null
+  trees: ProcessTreeNodeView[]
+  totalTrees: number
+  totalNodes: number
+  truncated: boolean
+}
+
+export function normalizeProcessLineageNode(raw: unknown): ProcessLineageNode | null {
+  const value = obj(raw)
+  const name = str(value.name).trim()
+  const pid = num(value.pid)
+  if (!name && pid == null) return null
+  return {
+    pid: pid != null ? Math.trunc(pid) : 0,
+    creation_time: num(value.creation_time) ?? 0,
+    ppid: num(value.ppid) != null ? Math.trunc(num(value.ppid)!) : null,
+    name: name || `PID ${pid ?? 0}`,
+    image_path: optStr(value.image_path),
+    redacted_cmdline: optStr(value.redacted_cmdline),
+    cwd: optStr(value.cwd),
+    msix_package_family: optStr(value.msix_package_family),
+    tombstone: value.tombstone === true,
+  }
+}
+
+function normalizeDiagnosticFixAction(raw: unknown): DiagnosticFixAction | null {
+  const value = obj(raw)
+  const action = str(value.action).trim()
+  if (!action) return null
+  const rawParams = obj(value.params)
+  const params: Record<string, string> = {}
+  for (const [k, v] of Object.entries(rawParams)) {
+    if (typeof v === 'string' && v.trim()) params[k] = v
+  }
+  return {
+    action,
+    labelKey: str(value.labelKey ?? value.label_key),
+    primary: value.primary === true,
+    ...(Object.keys(params).length ? { params } : {}),
+  }
+}
+
+export function normalizeConnectionDiagnosticAttribution(raw: unknown): ConnectionDiagnosticAttribution {
+  const value = obj(raw)
+  return {
+    code: str(value.code, 'unknown'),
+    severity: str(value.severity, 'info'),
+    titleKey: str(value.titleKey ?? value.title_key),
+    descriptionKey: str(value.descriptionKey ?? value.description_key),
+    readOnly: value.readOnly === true || value.read_only === true,
+    fixActions: list(value.fixActions ?? value.fix_actions)
+      .map(normalizeDiagnosticFixAction)
+      .filter((item): item is DiagnosticFixAction => item !== null),
+  }
+}
+
+export function normalizeConnectionDiagnosticsSnapshot(raw: unknown): ConnectionDiagnosticsSnapshotView {
+  const value = obj(raw)
+  return {
+    supported: value.supported === true,
+    unsupportedReason: optStr(value.unsupportedReason ?? value.unsupported_reason),
+    events: list(value.events).map((item): KernelDiagnosticEventView => {
+      const ev = obj(item)
+      return {
+        id: num(ev.id) ?? 0,
+        timestampMs: num(ev.timestampMs ?? ev.timestamp_ms) ?? 0,
+        diagnosticCode: str(ev.diagnosticCode ?? ev.diagnostic_code),
+        network: str(ev.network),
+        host: str(ev.host),
+        sniffHost: optStr(ev.sniffHost ?? ev.sniff_host),
+        destinationIp: optStr(ev.destinationIp ?? ev.destination_ip),
+        destinationPort: num(ev.destinationPort ?? ev.destination_port) ?? 0,
+        sourceIp: optStr(ev.sourceIp ?? ev.source_ip),
+        sourcePort: num(ev.sourcePort ?? ev.source_port) ?? 0,
+        inboundName: str(ev.inboundName ?? ev.inbound_name),
+        processName: optStr(ev.processName ?? ev.process_name),
+        processPath: optStr(ev.processPath ?? ev.process_path),
+        pid: num(ev.pid),
+        ruleId: optStr(ev.ruleId ?? ev.rule_id),
+        splitLaneId: optStr(ev.splitLaneId ?? ev.split_lane_id),
+        sessionId: optStr(ev.sessionId ?? ev.session_id),
+        rule: str(ev.rule),
+        target: optStr(ev.target),
+        matchOrigin: optStr(ev.matchOrigin ?? ev.match_origin),
+        lineageChain: list(ev.lineageChain ?? ev.lineage_chain)
+          .map(normalizeProcessLineageNode)
+          .filter((n): n is ProcessLineageNode => n !== null),
+        detail: str(ev.detail),
+        attribution: normalizeConnectionDiagnosticAttribution(ev.attribution),
+      }
+    }),
+    total: num(value.total) ?? 0,
+    capacity: num(value.capacity) ?? 0,
+    circuitBreakers: list(value.circuitBreakers ?? value.circuit_breakers).map((item): KernelCircuitBreaker => {
+      const cb = obj(item)
+      return {
+        id: str(cb.id),
+        group: optStr(cb.group),
+        ruleId: optStr(cb.ruleId ?? cb.rule_id),
+        inboundName: optStr(cb.inboundName ?? cb.inbound_name),
+        reason: optStr(cb.reason),
+        createdAtMs: num(cb.createdAtMs ?? cb.created_at_ms) ?? 0,
+      }
+    }),
+  }
+}
+
+function normalizeProcessTreeNode(raw: unknown): ProcessTreeNodeView | null {
+  const value = obj(raw)
+  const name = str(value.name).trim()
+  const pid = num(value.pid)
+  if (!name && pid == null) return null
+  const topDomains: [string, number][] = list(value.top_domains)
+    .map((entry): [string, number] | null => {
+      if (!Array.isArray(entry) || entry.length < 2) return null
+      const domain = typeof entry[0] === 'string' ? entry[0].trim() : ''
+      const count = typeof entry[1] === 'number' && Number.isFinite(entry[1]) ? entry[1] : 0
+      return domain ? [domain, count] : null
+    })
+    .filter((item): item is [string, number] => item !== null)
+  return {
+    pid: pid != null ? Math.trunc(pid) : 0,
+    creation_time: num(value.creation_time) ?? 0,
+    ppid: num(value.ppid) != null ? Math.trunc(num(value.ppid)!) : null,
+    name: name || `PID ${pid ?? 0}`,
+    image_path: optStr(value.image_path),
+    redacted_cmdline: optStr(value.redacted_cmdline),
+    cwd: optStr(value.cwd),
+    msix_package_family: optStr(value.msix_package_family),
+    tombstone: value.tombstone === true,
+    origin: str(value.origin, 'default'),
+    rule_id: optStr(value.rule_id),
+    target: optStr(value.target),
+    session_id: optStr(value.session_id),
+    active_connections: num(value.active_connections) ?? 0,
+    top_domains: topDomains,
+    children: list(value.children)
+      .map(normalizeProcessTreeNode)
+      .filter((c): c is ProcessTreeNodeView => c !== null),
+  }
+}
+
+export function normalizeProcessTreeSnapshot(raw: unknown): ProcessTreeSnapshotView {
+  const value = obj(raw)
+  return {
+    supported: value.supported === true,
+    unsupportedReason: optStr(value.unsupportedReason ?? value.unsupported_reason),
+    trees: list(value.trees)
+      .map(normalizeProcessTreeNode)
+      .filter((n): n is ProcessTreeNodeView => n !== null),
+    totalTrees: num(value.totalTrees ?? value.total_trees) ?? 0,
+    totalNodes: num(value.totalNodes ?? value.total_nodes) ?? 0,
+    truncated: value.truncated === true,
+  }
+}
+
+// --- R6: CLI Shims ---
+
+export interface CliShimEntry {
+  name: string
+  enabled: boolean
+  target?: string | null
+  strict: boolean
+  inheritChildren: boolean
+  allowQuic: boolean
+  bypassTailscale: boolean
+  bypassLan: boolean
+  cwd?: string | null
+  prependArgs: string[]
+  targetBinary?: string | null
+  notes?: string
+}
+
+export interface CliShimsConfig {
+  version: number
+  pathEnabled: boolean
+  shims: CliShimEntry[]
+}
+
+export function defaultCliShimsConfig(): CliShimsConfig {
+  return {
+    version: 1,
+    pathEnabled: false,
+    shims: [],
+  }
+}
+
+export function normalizeCliShimsConfig(raw: unknown): CliShimsConfig {
+  const value = obj(raw)
+  return {
+    version: num(value.version) ?? 1,
+    pathEnabled: value.pathEnabled === true || value.path_enabled === true,
+    shims: list(value.shims)
+      .map((item): CliShimEntry | null => {
+        const s = obj(item)
+        const name = str(s.name).trim()
+        if (!name) return null
+        return {
+          name,
+          enabled: s.enabled !== false,
+          target: optStr(s.target),
+          strict: s.strict === true,
+          inheritChildren: s.inheritChildren !== false && s.inherit_children !== false,
+          allowQuic: s.allowQuic === true || s.allow_quic === true,
+          bypassTailscale: s.bypassTailscale === true || s.bypass_tailscale === true,
+          bypassLan: s.bypassLan === true || s.bypass_lan === true,
+          cwd: optStr(s.cwd),
+          prependArgs: strings(s.prependArgs ?? s.prepend_args),
+          targetBinary: optStr(s.targetBinary ?? s.target_binary),
+          notes: str(s.notes),
+        }
+      })
+      .filter((item): item is CliShimEntry => item !== null),
+  }
+}
+
+// --- R11: MCP Server & Interactive High-Risk Confirmation ---
+
+export type McpPermissionTier = 'readonly' | 'controlled_write' | 'full_ops'
+
+export interface McpConfigUpdate {
+  stdioEnabled?: boolean
+  httpEnabled?: boolean
+  httpPort?: number
+  permissionTier?: McpPermissionTier
+  confirmTimeoutSecs?: number
+}
+
+export interface McpStatusView {
+  stdioEnabled: boolean
+  httpEnabled: boolean
+  httpRunning: boolean
+  httpListenAddr: string
+  httpEndpointUrl: string
+  httpPort: number
+  permissionTier: McpPermissionTier
+  confirmTimeoutSecs: number
+  headless: boolean
+  hasToken: boolean
+  tokenMasked: string
+  ipcEndpoint: string | null
+  toolCount: number
+  stdioClientConfig: Record<string, unknown>
+  httpClientConfigMasked: Record<string, unknown>
+  lastError?: string | null
+}
+
+export interface McpTokenResetView {
+  token: string
+  tokenMasked: string
+  httpEndpointUrl: string
+  httpClientConfig: Record<string, unknown>
+  status: McpStatusView
+}
+
+export interface McpAuditEntry {
+  timestampMs: number
+  transport: string
+  clientName: string
+  tool: string
+  tier: string
+  decision: string
+  redactedArgs: unknown
+  durationMs: number
+  error?: string | null
+}
+
+export interface McpConfirmRequest {
+  requestId: string
+  clientName: string
+  transport: string
+  tool: string
+  actionSummary: string
+  impactSummary: string
+  redactedArgs: unknown
+  createdAtMs: number
+  expiresAtMs: number
+}
+
+export function defaultMcpStatusView(): McpStatusView {
+  return {
+    stdioEnabled: true,
+    httpEnabled: false,
+    httpRunning: false,
+    httpListenAddr: '127.0.0.1:29754',
+    httpEndpointUrl: 'http://127.0.0.1:29754/mcp',
+    httpPort: 29754,
+    permissionTier: 'readonly',
+    confirmTimeoutSecs: 60,
+    headless: false,
+    hasToken: false,
+    tokenMasked: '',
+    ipcEndpoint: null,
+    toolCount: 0,
+    stdioClientConfig: { mcpServers: { billow: { command: 'billow', args: ['mcp'] } } },
+    httpClientConfigMasked: {
+      mcpServers: {
+        billow: {
+          url: 'http://127.0.0.1:29754/mcp',
+          headers: { Authorization: 'Bearer ****' },
+        },
+      },
+    },
+    lastError: null,
+  }
+}
+
+export function normalizeMcpStatusView(raw: unknown): McpStatusView {
+  const base = defaultMcpStatusView()
+  if (!raw || typeof raw !== 'object') return base
+  const value = obj(raw)
+  const tierRaw = str(value.permissionTier)
+  const permissionTier: McpPermissionTier =
+    tierRaw === 'controlled_write' || tierRaw === 'full_ops' ? tierRaw : 'readonly'
+  const port = num(value.httpPort) ?? base.httpPort
+  return {
+    stdioEnabled: value.stdioEnabled !== false,
+    httpEnabled: value.httpEnabled === true,
+    httpRunning: value.httpRunning === true,
+    httpListenAddr: str(value.httpListenAddr, `127.0.0.1:${port}`),
+    httpEndpointUrl: str(value.httpEndpointUrl, `http://127.0.0.1:${port}/mcp`),
+    httpPort: Math.trunc(port),
+    permissionTier,
+    confirmTimeoutSecs: num(value.confirmTimeoutSecs) ?? 60,
+    headless: value.headless === true,
+    hasToken: value.hasToken === true,
+    tokenMasked: str(value.tokenMasked),
+    ipcEndpoint: optStr(value.ipcEndpoint),
+    toolCount: num(value.toolCount) ?? 0,
+    stdioClientConfig:
+      value.stdioClientConfig && typeof value.stdioClientConfig === 'object'
+        ? (value.stdioClientConfig as Record<string, unknown>)
+        : base.stdioClientConfig,
+    httpClientConfigMasked:
+      value.httpClientConfigMasked && typeof value.httpClientConfigMasked === 'object'
+        ? (value.httpClientConfigMasked as Record<string, unknown>)
+        : base.httpClientConfigMasked,
+    lastError: optStr(value.lastError),
+  }
+}
+
+export function normalizeMcpTokenResetView(raw: unknown): McpTokenResetView {
+  const value = obj(raw)
+  return {
+    token: str(value.token),
+    tokenMasked: str(value.tokenMasked),
+    httpEndpointUrl: str(value.httpEndpointUrl),
+    httpClientConfig:
+      value.httpClientConfig && typeof value.httpClientConfig === 'object'
+        ? (value.httpClientConfig as Record<string, unknown>)
+        : {},
+    status: normalizeMcpStatusView(value.status),
+  }
+}
+
+export function normalizeMcpAuditEntry(raw: unknown): McpAuditEntry | null {
+  const value = obj(raw)
+  const tool = str(value.tool).trim()
+  if (!tool) return null
+  return {
+    timestampMs: num(value.timestampMs) ?? 0,
+    transport: str(value.transport),
+    clientName: str(value.clientName),
+    tool,
+    tier: str(value.tier),
+    decision: str(value.decision),
+    redactedArgs: value.redactedArgs ?? {},
+    durationMs: num(value.durationMs) ?? 0,
+    error: optStr(value.error),
+  }
+}
+
+export function normalizeMcpConfirmRequest(raw: unknown): McpConfirmRequest | null {
+  const value = obj(raw)
+  const requestId = str(value.requestId ?? value.request_id).trim()
+  const tool = str(value.tool).trim()
+  if (!requestId || !tool) return null
+  return {
+    requestId,
+    clientName: str(value.clientName ?? value.client_name, 'MCP Client'),
+    transport: str(value.transport, 'stdio'),
+    tool,
+    actionSummary: str(value.actionSummary ?? value.action_summary),
+    impactSummary: str(value.impactSummary ?? value.impact_summary),
+    redactedArgs: value.redactedArgs ?? value.redacted_args ?? {},
+    createdAtMs: num(value.createdAtMs ?? value.created_at_ms) ?? Date.now(),
+    expiresAtMs: num(value.expiresAtMs ?? value.expires_at_ms) ?? Date.now() + 60_000,
+  }
+}
+
+// --- R12: Three-Phase Atomic Restore Journal ---
+
+export type RestorePhase = 'snapshot_taken' | 'staged_write' | 'verified_commit' | 'rolled_back'
+
+export interface RestoreJournal {
+  restore_id: string
+  started_ms: number
+  updated_ms: number
+  phase: RestorePhase
+  backup_label: string
+  protection_snapshot_id: string
+  error?: string | null
+}
+
+export function normalizeRestoreJournal(raw: unknown): RestoreJournal | null {
+  if (!raw || typeof raw !== 'object') return null
+  const value = obj(raw)
+  const id = str(value.restore_id).trim()
+  if (!id) return null
+  const phaseRaw = str(value.phase)
+  const phase: RestorePhase =
+    phaseRaw === 'staged_write' || phaseRaw === 'verified_commit' || phaseRaw === 'rolled_back'
+      ? phaseRaw
+      : 'snapshot_taken'
+  return {
+    restore_id: id,
+    started_ms: num(value.started_ms) ?? 0,
+    updated_ms: num(value.updated_ms) ?? 0,
+    phase,
+    backup_label: str(value.backup_label),
+    protection_snapshot_id: str(value.protection_snapshot_id),
+    error: optStr(value.error),
+  }
 }

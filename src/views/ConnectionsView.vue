@@ -120,7 +120,8 @@ export function computeConnTableMinWidth({ containerWidth, batchMode, visibleCol
 
 <script setup lang="ts">
 import { exportedText } from '../lib/exports'
-import { tr } from '../lib/i18n'
+import { t, tr } from '../lib/i18n'
+import type { MessageKey } from '../lib/i18n/zh-CN'
 
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch, type Ref } from 'vue'
 import ChainPath from '../components/ChainPath.vue'
@@ -161,7 +162,12 @@ import {
   VISUAL_RULE_TYPES,
   visualRuleSupportsNoResolve,
   type ClosedConnectionRow,
+  type ConnectionDiagnosticAttribution,
+  type ConnectionDiagnosticsSnapshotView,
   type ConnectionRow,
+  type DiagnosticFixAction,
+  type ProcessTreeNodeView,
+  type ProcessTreeSnapshotView,
   type VisualRule,
   type VisualRuleType,
 } from '../lib/types'
@@ -172,7 +178,7 @@ const store = useStore()
 const snap = computed(() => store.snapshot.value)
 
 type ConnTab = 'active' | 'closed'
-type ViewMode = 'details' | 'app' | 'domain' | 'node' | 'rule'
+type ViewMode = 'details' | 'app' | 'domain' | 'node' | 'rule' | 'process-tree'
 type RouteFilter = ConnectionRouteFilter
 type SortKey = 'time' | 'speed' | 'download' | 'upload' | 'host'
 type AggregateSortKey = 'total' | 'count' | 'speed' | 'download' | 'upload'
@@ -467,19 +473,319 @@ useTabMemory('connections', {
   query, sortKey, sortDir, aggSortKey, aggSortDir,
 })
 
+const isDesktopPlatform = computed(() => !store.isAndroid.value && !store.isIos.value)
 const viewModeOptions = computed<{ id: ViewMode; label: string }[]>(() => [
   { id: 'details', label: tr('不分组') },
   { id: 'app', label: tr('应用') },
   { id: 'domain', label: tr('网站') },
   { id: 'node', label: tr('节点') },
   { id: 'rule', label: tr('规则') },
+  ...(isDesktopPlatform.value ? [{ id: 'process-tree' as const, label: tr('进程树') }] : []),
 ])
 const groupedByLabel = computed<Record<Exclude<ViewMode, 'details'>, string>>(() => ({
   app: tr('按应用'),
   domain: tr('按网站'),
   node: tr('按节点'),
   rule: tr('按规则'),
+  'process-tree': tr('进程树'),
 }))
+
+// ── R10: Process Tree & Connection Diagnostics Attribution ──
+type ProcessTreeFilterMode = 'all' | 'managed' | 'cli_shim'
+const processTreeFilter = ref<ProcessTreeFilterMode>('all')
+const processTreeOnlyWithConns = ref(false)
+const processTreeLoading = ref(false)
+const processTreeData = shallowRef<ProcessTreeSnapshotView | null>(null)
+const diagData = shallowRef<ConnectionDiagnosticsSnapshotView | null>(null)
+const diagFixing = ref(false)
+
+interface FlatProcessTreeRow {
+  node: ProcessTreeNodeView
+  depth: number
+  parentRuleId: string | null
+}
+
+function flattenProcessTree(
+  nodes: ProcessTreeNodeView[],
+  depth = 0,
+  inheritedRuleId: string | null = null,
+): FlatProcessTreeRow[] {
+  const out: FlatProcessTreeRow[] = []
+  for (const node of nodes) {
+    const parentRuleId = inheritedRuleId ?? node.rule_id
+    out.push({ node, depth, parentRuleId })
+    if (node.children.length) {
+      out.push(...flattenProcessTree(node.children, depth + 1, node.rule_id ?? inheritedRuleId))
+    }
+  }
+  return out
+}
+
+const flatProcessTreeRows = computed(() => flattenProcessTree(processTreeData.value?.trees ?? []))
+
+async function refreshProcessTree() {
+  if (!isDesktopPlatform.value) return
+  processTreeLoading.value = true
+  try {
+    processTreeData.value = await store.fetchProcessTree(
+      processTreeFilter.value === 'all' ? null : processTreeFilter.value,
+      processTreeOnlyWithConns.value,
+    )
+  } finally {
+    processTreeLoading.value = false
+  }
+}
+
+async function refreshConnectionDiagnostics(readOnly = false) {
+  if (!snap.value.kernel_running) {
+    diagData.value = null
+    return
+  }
+  diagData.value = await store.fetchConnectionDiagnostics({ limit: 200, readOnly })
+}
+
+watch(
+  [viewMode, processTreeFilter, processTreeOnlyWithConns, () => snap.value.kernel_running],
+  ([mode]) => {
+    if (mode === 'process-tree') {
+      void refreshProcessTree()
+    }
+  },
+)
+
+function matchOriginLabel(origin: string | null | undefined): string {
+  switch ((origin ?? '').toLowerCase()) {
+    case 'direct':
+      return tr('直接命中')
+    case 'parent':
+      return tr('父链继承')
+    case 'tombstone':
+      return tr('墓碑桥接')
+    case 'job':
+      return tr('Job 继承')
+    case 'cli':
+      return tr('CLI 会话')
+    case 'shim':
+      return tr('命令托管')
+    case 'default':
+      return tr('默认策略')
+    default:
+      return origin || tr('直接命中')
+  }
+}
+
+function diagText(key: string): string {
+  if (!key) return ''
+  return t(key as MessageKey)
+}
+
+function filterProcessFromTree(procName: string) {
+  quickProcess.value = procName
+  viewMode.value = 'details'
+}
+
+function createAppRuleFromTree(node: ProcessTreeNodeView) {
+  store.openAppRuleAction({
+    mode: 'create',
+    processName: node.name,
+    processPath: node.image_path,
+  })
+}
+
+function addSplitLaneFromTree(node: ProcessTreeNodeView, parentRuleId: string | null) {
+  if (!parentRuleId) return
+  store.openAppRuleAction({
+    mode: 'split_lane',
+    ruleId: parentRuleId,
+    processName: node.name,
+    host: node.top_domains[0]?.[0] ?? null,
+  })
+}
+
+function inferClientAttribution(
+  row: ConnectionRow,
+  readOnly: boolean,
+): ConnectionDiagnosticAttribution | null {
+  const outbound = row.outbound.trim().toUpperCase()
+  const rule = row.rule.trim().toUpperCase()
+  if (outbound === 'REJECT' || outbound === 'REJECT-DROP') {
+    const isGuard = rule.includes('EXITGUARD') || rule.includes('CIRCUIT')
+    if (isGuard) {
+      return {
+        code: 'exit_guard_blocked',
+        severity: 'error',
+        titleKey: 'connections.diag.exit_guard_blocked.title',
+        descriptionKey: 'connections.diag.exit_guard_blocked.desc',
+        readOnly,
+        fixActions: readOnly
+          ? []
+          : [
+              {
+                action: 'adopt_exit_guard_baseline',
+                labelKey: 'connections.fix.adopt_exit_guard_baseline',
+                primary: true,
+                params: {
+                  ...(row.appRuleId ? { ruleId: row.appRuleId } : {}),
+                  ...(row.chains.at(-1) ? { group: row.chains.at(-1)! } : {}),
+                },
+              },
+              {
+                action: 'pause_exit_guard_30m',
+                labelKey: 'connections.fix.pause_exit_guard_30m',
+                primary: false,
+              },
+            ],
+      }
+    }
+    return {
+      code: 'rule_blocked',
+      severity: 'warning',
+      titleKey: 'connections.diag.rule_blocked.title',
+      descriptionKey: 'connections.diag.rule_blocked.desc',
+      readOnly,
+      fixActions: readOnly || !row.appRuleId
+        ? []
+        : [
+            {
+              action: 'edit_app_rule',
+              labelKey: 'connections.fix.edit_app_rule',
+              primary: true,
+              params: { ruleId: row.appRuleId },
+            },
+          ],
+    }
+  }
+  if (
+    outbound === 'DIRECT' &&
+    (rule === 'MATCH' || rule === 'FINAL' || row.matchOrigin === 'default') &&
+    (row.process || row.processPath)
+  ) {
+    return {
+      code: 'unmatched_direct',
+      severity: 'info',
+      titleKey: 'connections.diag.unmatched_direct.title',
+      descriptionKey: 'connections.diag.unmatched_direct.desc',
+      readOnly,
+      fixActions: readOnly
+        ? []
+        : [
+            {
+              action: 'create_app_rule',
+              labelKey: 'connections.fix.create_app_rule',
+              primary: true,
+              params: {
+                ...(row.process ? { processName: processBasename(row.process) } : {}),
+                ...(row.processPath ? { processPath: row.processPath } : {}),
+                ...(row.host ? { host: row.host } : {}),
+              },
+            },
+          ],
+    }
+  }
+  return null
+}
+
+async function runDiagnosticFix(action: DiagnosticFixAction) {
+  if (diagFixing.value || detailFromClosed.value) return
+  diagFixing.value = true
+  try {
+    const params = action.params ?? {}
+    switch (action.action) {
+      case 'allow_rule_quic': {
+        const ruleId = params.ruleId
+        if (!ruleId) break
+        const next = JSON.parse(JSON.stringify(store.appRouting.value))
+        const target = next.rules.find((r: { id: string }) => r.id === ruleId)
+        if (target) {
+          target.allow_quic = true
+          await store.setAppRouting(next)
+        }
+        break
+      }
+      case 'disable_ipv6_block': {
+        await store.saveSettings({
+          dns: { ...snap.value.settings.dns, block_ipv6: false },
+        })
+        break
+      }
+      case 'disable_dns_fail_closed': {
+        await store.saveSettings({
+          dns: { ...snap.value.settings.dns, fail_closed: false },
+        })
+        break
+      }
+      case 'start_kernel': {
+        await store.connect()
+        break
+      }
+      case 'adopt_exit_guard_baseline': {
+        const guardRule =
+          store.exitGuard.value.config.rules.find(
+            (r) =>
+              (params.ruleId && r.scope.kind === 'app_rule' && r.scope.rule_id === params.ruleId) ||
+              (params.group && r.scope.kind === 'group' && r.scope.group === params.group),
+          ) ?? store.exitGuard.value.config.rules[0]
+        if (guardRule) await store.exitGuardAdoptBaseline(guardRule.id)
+        else store.go({ page: 'diagnostics' })
+        break
+      }
+      case 'pause_exit_guard_30m': {
+        const guardRule = store.exitGuard.value.config.rules.find(
+          (r) =>
+            (params.ruleId && r.scope.kind === 'app_rule' && r.scope.rule_id === params.ruleId) ||
+            (params.group && r.scope.kind === 'group' && r.scope.group === params.group),
+        )
+        await store.exitGuardPause(guardRule?.id ?? null, 1800)
+        break
+      }
+      case 'create_app_rule': {
+        store.openAppRuleAction({
+          mode: 'create',
+          processName: params.processName ?? null,
+          processPath: params.processPath ?? null,
+          allowQuic: params.allowQuic === 'true' ? true : null,
+        })
+        break
+      }
+      case 'add_to_split_lane': {
+        store.openAppRuleAction({
+          mode: 'split_lane',
+          ruleId: params.ruleId ?? null,
+          processName: params.processName ?? null,
+          host: params.host ?? null,
+        })
+        break
+      }
+      case 'edit_app_rule': {
+        store.openAppRuleAction({
+          mode: 'edit',
+          ruleId: params.ruleId ?? null,
+        })
+        break
+      }
+      case 'rebind_target': {
+        if (params.ruleId) {
+          store.openAppRuleAction({ mode: 'edit', ruleId: params.ruleId })
+        } else if (params.group) {
+          store.go('proxies', params.group)
+        } else {
+          store.openSettings('network')
+        }
+        break
+      }
+      case 'open_dns_settings': {
+        store.openSettings('dns')
+        break
+      }
+      case 'open_kill_switch_settings': {
+        store.openSettings('tun')
+        break
+      }
+    }
+  } finally {
+    diagFixing.value = false
+  }
+}
 
 /** The activity page keeps search and filters in its header; `null` when this view stands alone. */
 const toolbarHost = inject<Ref<HTMLElement | null> | null>('activityToolbar', null)
@@ -1159,7 +1465,7 @@ interface AggregatedConnectionRow {
 
 const sortedAggregatedRows = computed<AggregatedConnectionRow[]>(() => {
   const mode = viewMode.value
-  if (mode === 'details') return []
+  if (mode === 'details' || mode === 'process-tree') return []
   const buckets = new Map<string, AggregatedConnectionRow>()
   const isActive = tab.value === 'active'
   for (const row of sortedRows.value) {
@@ -2104,6 +2410,7 @@ const detail = computed<DetailEntry[]>(() => {
       badge: detailIsFakeIp.value ? 'Fake-IP' : undefined,
     },
     { label: tr('来源'), value: row.source, copyValue: row.source, copyToast: tr('已复制来源地址') },
+    { label: tr('入口'), value: row.inboundName ?? '' },
     { label: tr('网络'), value: `${row.network.toUpperCase() || 'TCP'}${row.conn_type ? ` · ${row.conn_type}` : ''}` },
     { label: tr('进程'), value: app === row.process ? '' : row.process, copyValue: row.process, copyToast: tr('已复制进程名') },
     { label: tr('规则'), value: row.rule ? ruleText(row) : '' },
@@ -2117,6 +2424,47 @@ const detail = computed<DetailEntry[]>(() => {
     )
   }
   return entries.filter((item) => Boolean(item.value))
+})
+
+watch(
+  [() => detailSource.value?.id ?? null, detailFromClosed],
+  ([id, fromClosed]) => {
+    if (id) void refreshConnectionDiagnostics(fromClosed)
+  },
+)
+
+const detailMatchedEvent = computed(() => {
+  const row = detailSource.value
+  const events = diagData.value?.events ?? []
+  if (!row || !events.length) return null
+  const rowHost = row.host.trim().toLowerCase()
+  const rowProc = processBasename(row.process).trim().toLowerCase()
+  return (
+    events.find((ev) => {
+      const hostMatch = rowHost && (ev.host.toLowerCase() === rowHost || (ev.sniffHost ?? '').toLowerCase() === rowHost)
+      const pidMatch = row.processPid != null && ev.pid != null && ev.pid === row.processPid
+      const procMatch = rowProc && (ev.processName ?? '').toLowerCase() === rowProc
+      return (hostMatch && (pidMatch || procMatch || !rowProc)) || (pidMatch && Boolean(ev.diagnosticCode))
+    }) ?? null
+  )
+})
+
+const detailAttribution = computed<ConnectionDiagnosticAttribution | null>(() => {
+  const row = detailSource.value
+  if (!row) return null
+  const readOnly = detailFromClosed.value
+  if (detailMatchedEvent.value) {
+    const attr = detailMatchedEvent.value.attribution
+    return readOnly ? { ...attr, readOnly: true, fixActions: [] } : attr
+  }
+  return inferClientAttribution(row, readOnly)
+})
+
+const detailLineage = computed(() => {
+  const row = detailSource.value
+  if (!row) return []
+  if (row.lineage?.length) return row.lineage
+  return detailMatchedEvent.value?.lineageChain ?? []
 })
 
 /** Same starting point as the rule matcher: the site, else the address, else the app. */
@@ -3472,7 +3820,113 @@ function onMore(item: MenuItem) {
 
     <div ref="workspace" class="conn-workspace detail-layout" :class="{ 'is-split': panelOpen }">
       <div class="conn-main-pane">
-    <EmptyState v-if="!snap.connected" compact variant="unavailable" icon="activity" :title="tr('未连接')" :description="tr('连接后这里会实时显示经过 Billow 的连接。')">
+    <section
+      v-if="viewMode === 'process-tree'"
+      class="table-card conn-process-tree"
+      data-testid="connection-process-tree"
+    >
+      <header class="pt-toolbar">
+        <div class="pt-filters" role="group" :aria-label="tr('进程树筛选')">
+          <button
+            type="button"
+            class="btn sm"
+            :class="{ primary: processTreeFilter === 'managed' }"
+            data-testid="pt-filter-managed"
+            @click="processTreeFilter = 'managed'"
+          >{{ tr('受控进程') }}</button>
+          <button
+            type="button"
+            class="btn sm"
+            :class="{ primary: processTreeFilter === 'cli_shim' }"
+            data-testid="pt-filter-cli"
+            @click="processTreeFilter = 'cli_shim'"
+          >{{ tr('CLI 与托管') }}</button>
+          <button
+            type="button"
+            class="btn sm"
+            :class="{ primary: processTreeFilter === 'all' }"
+            data-testid="pt-filter-all"
+            @click="processTreeFilter = 'all'"
+          >{{ tr('全部活跃') }}</button>
+          <label class="pt-check">
+            <input v-model="processTreeOnlyWithConns" type="checkbox" data-testid="pt-only-conns" />
+            <span>{{ tr('仅看有连接') }}</span>
+          </label>
+        </div>
+        <button type="button" class="btn ghost sm" :disabled="processTreeLoading" @click="refreshProcessTree">
+          {{ processTreeLoading ? tr('刷新中…') : tr('刷新') }}
+        </button>
+      </header>
+
+      <EmptyState
+        v-if="!snap.kernel_running"
+        variant="unavailable"
+        icon="activity"
+        :title="tr('连接后查看进程血缘树')"
+        :description="tr('开启 Billow Rust 内核后可实时追踪父子进程继承与高频域名。')"
+      />
+      <EmptyState
+        v-else-if="processTreeData && !processTreeData.supported"
+        variant="unavailable"
+        icon="info"
+        :title="tr('当前内核不支持进程树')"
+        :description="tr('进程血缘树与墓碑继承仅 Billow Rust 版原生支持，Mihomo 版已优雅降级。')"
+      />
+      <EmptyState
+        v-else-if="!flatProcessTreeRows.length"
+        variant="no-data"
+        icon="activity"
+        :title="tr('暂无进程血缘记录')"
+        :description="tr('活跃进程或近期已退出墓碑桥接进程将显示在此处。')"
+      />
+      <div v-else class="pt-list">
+        <div
+          v-for="item in flatProcessTreeRows"
+          :key="`${item.node.pid}-${item.node.creation_time}`"
+          class="pt-row"
+          :style="{ paddingLeft: `${16 + item.depth * 20}px` }"
+          :data-testid="`pt-node-${item.node.pid}`"
+        >
+          <div class="pt-main min0">
+            <div class="pt-head">
+              <span class="pt-name">{{ item.node.name }}</span>
+              <span class="pt-chip mono">PID {{ item.node.pid }}</span>
+              <span class="pt-chip">{{ matchOriginLabel(item.node.origin) }}</span>
+              <span v-if="item.node.tombstone" class="pt-chip warn">{{ tr('已退出桥接') }}</span>
+              <span v-if="item.node.target" class="pt-chip mono">{{ item.node.target }}</span>
+              <span v-if="item.node.active_connections > 0" class="pt-chip ok">
+                {{ tr('{0} 连接', { 0: item.node.active_connections }) }}
+              </span>
+            </div>
+            <div v-if="item.node.redacted_cmdline" class="pt-meta mono">{{ item.node.redacted_cmdline }}</div>
+            <div v-if="item.node.cwd" class="pt-meta mono">CWD: {{ item.node.cwd }}</div>
+            <div v-if="item.node.top_domains.length" class="pt-domains">
+              <span v-for="[domain, count] in item.node.top_domains.slice(0, 5)" :key="domain" class="pt-domain mono">
+                {{ domain }} ({{ count }})
+              </span>
+            </div>
+          </div>
+          <div class="pt-actions">
+            <button type="button" class="btn ghost sm" @click="filterProcessFromTree(item.node.name)">
+              {{ tr('筛选连接') }}
+            </button>
+            <button type="button" class="btn ghost sm" @click="createAppRuleFromTree(item.node)">
+              {{ tr('新建规则') }}
+            </button>
+            <button
+              v-if="item.parentRuleId"
+              type="button"
+              class="btn ghost sm"
+              @click="addSplitLaneFromTree(item.node, item.parentRuleId)"
+            >
+              {{ tr('加入副通道') }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <EmptyState v-else-if="!snap.connected" compact variant="unavailable" icon="activity" :title="tr('未连接')" :description="tr('连接后这里会实时显示经过 Billow 的连接。')">
       <template #action>
         <button
           type="button"
@@ -4057,10 +4511,66 @@ function onMore(item: MenuItem) {
           >{{ detailDisconnectedText }}</p>
 
           <template v-if="detailSource">
+            <div
+              v-if="detailAttribution"
+              class="detail-step conn-diag-box"
+              :class="detailAttribution.severity"
+              data-testid="detail-diagnostic-attribution"
+            >
+              <div class="detail-step-label">{{ tr('连接异常诊断') }}</div>
+              <div class="conn-diag-title">
+                <strong>{{ diagText(detailAttribution.titleKey) || detailAttribution.code }}</strong>
+                <span v-if="detailFromClosed || detailAttribution.readOnly" class="plain-tag">{{ tr('历史只读') }}</span>
+              </div>
+              <p class="conn-diag-desc">{{ diagText(detailAttribution.descriptionKey) }}</p>
+              <div
+                v-if="!detailFromClosed && !detailAttribution.readOnly && detailAttribution.fixActions.length"
+                class="conn-diag-actions"
+              >
+                <button
+                  v-for="fix in detailAttribution.fixActions"
+                  :key="fix.action"
+                  type="button"
+                  class="btn sm"
+                  :class="{ primary: fix.primary }"
+                  :disabled="diagFixing"
+                  :data-testid="`detail-fix-${fix.action}`"
+                  @click="runDiagnosticFix(fix)"
+                >
+                  {{ diagText(fix.labelKey) || fix.action }}
+                </button>
+              </div>
+            </div>
+
             <div class="detail-step">
               <div class="detail-step-label">{{ tr('谁在访问') }}</div>
-              <div v-if="detailSource.process" class="detail-step-value" :title="detailSource.process">{{ processBasename(detailSource.process) }}</div>
-              <div v-else class="muted">{{ tr('内核没有提供应用信息') }}</div>
+              <div v-if="detailSource.process" class="detail-step-value conn-who-line" :title="detailSource.process">
+                <span>{{ processBasename(detailSource.process) }}</span>
+                <span v-if="detailSource.matchOrigin" class="plain-tag" data-testid="detail-match-origin">
+                  {{ matchOriginLabel(detailSource.matchOrigin) }}
+                </span>
+                <span v-if="detailSource.inboundName" class="plain-tag" data-testid="detail-inbound-name">
+                  {{ detailSource.inboundName }}
+                </span>
+              </div>
+              <div v-else class="muted">
+                <span>{{ tr('内核没有提供应用信息') }}</span>
+                <span v-if="detailSource.inboundName" class="plain-tag" data-testid="detail-inbound-name">
+                  {{ detailSource.inboundName }}
+                </span>
+              </div>
+              <div v-if="detailLineage.length" class="conn-lineage" data-testid="detail-process-lineage">
+                <span
+                  v-for="(node, idx) in detailLineage"
+                  :key="`${node.pid}-${idx}`"
+                  class="conn-lineage-node mono"
+                >
+                  <span v-if="idx > 0" class="muted" aria-hidden="true">›</span>
+                  <span>{{ node.name }}</span>
+                  <span class="muted">#{{ node.pid }}</span>
+                  <span v-if="node.tombstone" class="plain-tag">{{ tr('墓碑') }}</span>
+                </span>
+              </div>
             </div>
 
             <div class="detail-step">
@@ -4608,5 +5118,177 @@ function onMore(item: MenuItem) {
 }
 .smart-event-count {
   flex: none;
+}
+
+.conn-process-tree {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.pt-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--separator);
+}
+
+.pt-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pt-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--text-2);
+  margin-left: 4px;
+  cursor: pointer;
+}
+
+.pt-list {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.pt-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--separator);
+  min-width: 0;
+}
+
+.pt-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pt-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pt-name {
+  font-weight: 600;
+  font-size: 13.5px;
+  color: var(--text);
+}
+
+.pt-chip {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+
+.pt-chip.warn {
+  background: var(--fair-soft);
+  color: var(--fair-ink);
+}
+
+.pt-chip.ok {
+  background: var(--good-soft);
+  color: var(--good-ink);
+}
+
+.pt-meta {
+  font-size: 11.5px;
+  color: var(--text-2);
+  word-break: break-all;
+}
+
+.pt-domains {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.pt-domain {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.pt-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex: none;
+}
+
+.conn-who-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.conn-lineage {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.conn-lineage-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.conn-diag-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+.conn-diag-box.warning {
+  background: var(--fair-soft);
+}
+
+.conn-diag-box.error {
+  background: var(--poor-soft);
+}
+
+.conn-diag-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.conn-diag-desc {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.45;
+}
+
+.conn-diag-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
 }
 </style>

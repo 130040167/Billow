@@ -1,12 +1,16 @@
 import type { GeoBatch, GeoKey, GeoUpdate } from './geo'
 import {
+  normalizeAppRoutingView,
   normalizeBackupDiffSummary,
   normalizeBandwidthBatchProgress,
   normalizeBandwidthBatchResult,
   normalizeBandwidthTestProgress,
   normalizeBandwidthTestResult,
+  normalizeCliShimsConfig,
   normalizeConfigOverview,
+  normalizeConnectionDiagnosticsSnapshot,
   normalizeCuratedRulePack,
+  normalizeCustomInbound,
   normalizeCustomNodeDelayResult,
   normalizeCustomNodeShare,
   normalizeCustomNodesImportResult,
@@ -16,18 +20,31 @@ import {
   normalizeDnsCompareResult,
   normalizeDnsQueryResult,
   normalizeEngines,
+  normalizeExitGuardView,
   normalizeExitIp,
+  normalizeFirewallDriftReport,
+  normalizeFirewallSyncResult,
   normalizeFullOverridePreview,
   normalizeGroupUsage,
   normalizeHomeLayout,
   normalizeKernel,
   normalizeIosEngines,
+  normalizeLanGuardView,
   normalizeLinuxTunStatus,
+  normalizeMcpAuditEntry,
+  normalizeMcpConfirmRequest,
+  normalizeMcpStatusView,
+  normalizeMcpTokenResetView,
+  normalizeNetworkContext,
   normalizeNodeDetailView,
   normalizeNodeServiceProbeResults,
   normalizeOverridePreview,
   normalizePalette,
   normalizeParseNodesResult,
+  normalizePersistentKillSwitchStatus,
+  normalizeProcessTreeSnapshot,
+  normalizeResolvedAppTarget,
+  normalizeRestoreJournal,
   normalizeRuleMatchResult,
   normalizeRuleRow,
   normalizeRuntimeLogLevelResult,
@@ -40,6 +57,7 @@ import {
   normalizeTailscaleStatus,
   normalizeTrafficDetail,
   normalizeTrafficHistory,
+  normalizeUnlockAllReport,
   normalizeInsights,
   normalizeKillSwitchEvent,
   normalizeKillSwitchStatus,
@@ -53,8 +71,14 @@ import {
   normalizeVisualRulesPreview,
   normalizeWifiSceneStatus,
   normalizeWinServiceStatus,
+  normalizeWslInboundConfig,
+  normalizeWslStatus,
+  normalizeAppRuleDegradation,
   HOTKEY_ACTIONS,
   type AppInfo,
+  type AppRoutingConfig,
+  type AppRoutingView,
+  type AppRuleDegradation,
   type BackupCategory,
   type BackupDiffSummary,
   type BandwidthBatchOptions,
@@ -63,14 +87,37 @@ import {
   type BandwidthTestOptions,
   type BandwidthTestProgress,
   type BandwidthTestResult,
+  type CliShimsConfig,
   type ConfigOverview,
+  type ConnectionDiagnosticsQuery,
+  type ConnectionDiagnosticsSnapshotView,
   type ConnectionRuleHit,
   type CuratedRulePack,
+  type CustomInbound,
   type CustomNodeDelayResult,
+  type ExitGuardConfig,
+  type ExitGuardView,
+  type FirewallDriftReport,
+  type FirewallSyncResult,
   type HomeLayoutConfig,
+  type LanGuardSettings,
+  type LanGuardView,
+  type McpAuditEntry,
+  type McpConfigUpdate,
+  type McpConfirmRequest,
+  type McpStatusView,
+  type McpTokenResetView,
+  type NetworkContext,
+  type PersistentKillSwitchStatus,
+  type ProcessTreeSnapshotView,
+  type ResolvedAppTarget,
+  type RestoreJournal,
+  type UnlockAllReport,
   type WebsiteCheckTarget,
   type WebsiteProbeItemEvent,
   type WebsiteProbeResult,
+  type WslInboundConfig,
+  type WslStatus,
   type CustomNodeShare,
   type CustomNodesImportResult,
   type DelayKind,
@@ -605,6 +652,65 @@ export interface Backend {
   onSyncStateChanged?(handler: (status: SyncStatus) => void): Promise<() => void>
   /** Shell state push event (e.g. after auto-sync pull restores favorites/pinned groups) (R6, R7). */
   onShellChanged?(handler: (shell: ShellState) => void): Promise<() => void>
+
+  // --- R3: Per-Application Fine-Grained Routing & Split-Lanes ---
+  getAppRouting?(): Promise<AppRoutingView>
+  setAppRouting?(config: AppRoutingConfig): Promise<Snapshot>
+  resolveAppFile?(path: string): Promise<ResolvedAppTarget>
+  appRuleDegradations?(): Promise<AppRuleDegradation[]>
+
+  // --- R4 & R5: Custom Local Inbounds, WSL 2 Proxy & Windows Firewall ---
+  getCustomInbounds?(): Promise<CustomInbound[]>
+  setCustomInbounds?(inbounds: CustomInbound[]): Promise<Snapshot>
+  getWslProxy?(): Promise<WslInboundConfig>
+  setWslProxy?(config: WslInboundConfig): Promise<Snapshot>
+  wslProxyStatus?(): Promise<WslStatus>
+  syncInboundFirewall?(): Promise<FirewallSyncResult>
+  detectInboundFirewallDrift?(): Promise<FirewallDriftReport>
+
+  // --- R7: LAN Exposure Guard & Live Network Context ---
+  getLanGuard?(): Promise<LanGuardView>
+  setLanGuard?(settings: LanGuardSettings): Promise<LanGuardView>
+  networkContext?(): Promise<NetworkContext>
+  onLanGuardChanged?(handler: (view: LanGuardView) => void): Promise<() => void>
+
+  // --- R8: Windows Persistent WFP Kill Switch & Emergency Unlock All ---
+  persistentKillSwitchStatus?(): Promise<PersistentKillSwitchStatus>
+  syncPersistentKillSwitch?(): Promise<PersistentKillSwitchStatus>
+  emergencyUnlockAll?(): Promise<UnlockAllReport>
+
+  // --- R9: AI & Exit Risk Guard + Desktop Native Notifications ---
+  exitGuardStatus?(): Promise<ExitGuardView>
+  setExitGuardConfig?(config: ExitGuardConfig): Promise<ExitGuardView>
+  exitGuardCheckNow?(ruleId?: string | null): Promise<ExitGuardView>
+  exitGuardAdoptBaseline?(ruleId: string): Promise<ExitGuardView>
+  exitGuardPause?(ruleId?: string | null, durationSecs?: number | null): Promise<ExitGuardView>
+  exitGuardResume?(ruleId?: string | null): Promise<ExitGuardView>
+  testDesktopNotification?(): Promise<void>
+  onExitGuardChanged?(handler: (view: ExitGuardView) => void): Promise<() => void>
+
+  // --- R10: Connection Diagnostics & Process Tree ---
+  connectionDiagnostics?(query?: ConnectionDiagnosticsQuery | null): Promise<ConnectionDiagnosticsSnapshotView>
+  processTree?(filter?: string | null, onlyWithConnections?: boolean): Promise<ProcessTreeSnapshotView>
+
+  // --- R12: Sanitized Plaintext Export & Restore Journal ---
+  exportSanitizedPlaintext?(): Promise<string | null>
+  restoreJournalStatus?(): Promise<RestoreJournal | null>
+
+  // --- R6: CLI Shims ---
+  getCliShims?(): Promise<CliShimsConfig>
+  setCliShims?(config: CliShimsConfig): Promise<CliShimsConfig>
+  onCliShimsChanged?(handler: (config: CliShimsConfig) => void): Promise<() => void>
+
+  // --- R11: MCP Server & Interactive Confirmation ---
+  mcpStatus?(): Promise<McpStatusView>
+  setMcpConfig?(config: McpConfigUpdate): Promise<McpStatusView>
+  mcpResetToken?(): Promise<McpTokenResetView>
+  mcpAuditLogs?(limit?: number | null): Promise<McpAuditEntry[]>
+  mcpRespondConfirmation?(requestId: string, approved: boolean): Promise<boolean>
+  mcpPendingConfirmations?(): Promise<McpConfirmRequest[]>
+  onMcpStatusChanged?(handler: (status: McpStatusView) => void): Promise<() => void>
+  onMcpConfirmRequest?(handler: (req: McpConfirmRequest) => void): Promise<() => void>
 }
 
 export function normalizeNodeTest(raw: unknown): NodeTestEvent {
@@ -1499,6 +1605,149 @@ function createRpcBackend(transport: RpcTransport): Backend {
         if (payload && typeof payload === 'object') {
           handler(shellInfo(payload as Record<string, unknown>))
         }
+      })
+    },
+
+    // --- R3: Per-Application Fine-Grained Routing & Split-Lanes ---
+    getAppRouting: async () => normalizeAppRoutingView(await call<unknown>('get_app_routing')),
+    setAppRouting: (config) => snap('set_app_routing', { config }),
+    resolveAppFile: async (path) =>
+      normalizeResolvedAppTarget(await call<unknown>('resolve_app_file', { path })),
+    appRuleDegradations: async () => {
+      const raw = await call<unknown>('app_rule_degradations')
+      return Array.isArray(raw)
+        ? raw
+            .map(normalizeAppRuleDegradation)
+            .filter((item): item is AppRuleDegradation => item !== null)
+        : []
+    },
+
+    // --- R4 & R5: Custom Local Inbounds, WSL 2 Proxy & Windows Firewall ---
+    getCustomInbounds: async () => {
+      const raw = await call<unknown>('get_custom_inbounds')
+      return Array.isArray(raw)
+        ? raw
+            .map(normalizeCustomInbound)
+            .filter((item): item is CustomInbound => item !== null)
+        : []
+    },
+    setCustomInbounds: (inbounds) => snap('set_custom_inbounds', { inbounds }),
+    getWslProxy: async () => normalizeWslInboundConfig(await call<unknown>('get_wsl_proxy')),
+    setWslProxy: (config) => snap('set_wsl_proxy', { config }),
+    wslProxyStatus: async () => normalizeWslStatus(await call<unknown>('wsl_proxy_status')),
+    syncInboundFirewall: async () =>
+      normalizeFirewallSyncResult(await call<unknown>('sync_inbound_firewall')),
+    detectInboundFirewallDrift: async () =>
+      normalizeFirewallDriftReport(await call<unknown>('detect_inbound_firewall_drift')),
+
+    // --- R7: LAN Exposure Guard & Live Network Context ---
+    getLanGuard: async () => normalizeLanGuardView(await call<unknown>('get_lan_guard')),
+    setLanGuard: async (settings) =>
+      normalizeLanGuardView(await call<unknown>('set_lan_guard', { settings })),
+    networkContext: async () => normalizeNetworkContext(await call<unknown>('network_context')),
+    onLanGuardChanged(handler) {
+      return transport.listen('lan-guard-changed', (payload) =>
+        handler(normalizeLanGuardView(payload)),
+      )
+    },
+
+    // --- R8: Windows Persistent WFP Kill Switch & Emergency Unlock All ---
+    persistentKillSwitchStatus: async () =>
+      normalizePersistentKillSwitchStatus(await call<unknown>('persistent_kill_switch_status')),
+    syncPersistentKillSwitch: async () =>
+      normalizePersistentKillSwitchStatus(await call<unknown>('sync_persistent_kill_switch')),
+    emergencyUnlockAll: async () =>
+      normalizeUnlockAllReport(await call<unknown>('emergency_unlock_all')),
+
+    // --- R9: AI & Exit Risk Guard + Desktop Native Notifications ---
+    exitGuardStatus: async () => normalizeExitGuardView(await call<unknown>('exit_guard_status')),
+    setExitGuardConfig: async (config) =>
+      normalizeExitGuardView(await call<unknown>('set_exit_guard_config', { config })),
+    exitGuardCheckNow: async (ruleId) =>
+      normalizeExitGuardView(
+        await call<unknown>('exit_guard_check_now', { ruleId: ruleId ?? null }),
+      ),
+    exitGuardAdoptBaseline: async (ruleId) =>
+      normalizeExitGuardView(await call<unknown>('exit_guard_adopt_baseline', { ruleId })),
+    exitGuardPause: async (ruleId, durationSecs) =>
+      normalizeExitGuardView(
+        await call<unknown>('exit_guard_pause', {
+          ruleId: ruleId ?? null,
+          durationSecs: durationSecs ?? null,
+        }),
+      ),
+    exitGuardResume: async (ruleId) =>
+      normalizeExitGuardView(
+        await call<unknown>('exit_guard_resume', { ruleId: ruleId ?? null }),
+      ),
+    testDesktopNotification: () => call<void>('test_desktop_notification'),
+    onExitGuardChanged(handler) {
+      return transport.listen('exit-guard-changed', (payload) =>
+        handler(normalizeExitGuardView(payload)),
+      )
+    },
+
+    // --- R10: Connection Diagnostics & Process Tree ---
+    connectionDiagnostics: async (query) =>
+      normalizeConnectionDiagnosticsSnapshot(
+        await call<unknown>('connection_diagnostics', { query: query ?? null }),
+      ),
+    processTree: async (filter, onlyWithConnections) =>
+      normalizeProcessTreeSnapshot(
+        await call<unknown>('process_tree', {
+          filter: filter ?? null,
+          onlyWithConnections: Boolean(onlyWithConnections),
+        }),
+      ),
+
+    // --- R12: Sanitized Plaintext Export & Restore Journal ---
+    exportSanitizedPlaintext: () => saved('export_sanitized_plaintext'),
+    restoreJournalStatus: async () =>
+      normalizeRestoreJournal(await call<unknown>('restore_journal_status')),
+
+    // --- R6: CLI Shims ---
+    getCliShims: async () => normalizeCliShimsConfig(await call<unknown>('get_cli_shims')),
+    setCliShims: async (config) =>
+      normalizeCliShimsConfig(await call<unknown>('set_cli_shims', { config })),
+    onCliShimsChanged(handler) {
+      return transport.listen('cli-shims-changed', (payload) =>
+        handler(normalizeCliShimsConfig(payload)),
+      )
+    },
+
+    // --- R11: MCP Server & Interactive Confirmation ---
+    mcpStatus: async () => normalizeMcpStatusView(await call<unknown>('mcp_status')),
+    setMcpConfig: async (config) =>
+      normalizeMcpStatusView(await call<unknown>('set_mcp_config', { config })),
+    mcpResetToken: async () =>
+      normalizeMcpTokenResetView(await call<unknown>('mcp_reset_token')),
+    mcpAuditLogs: async (limit) => {
+      const raw = await call<unknown>('mcp_audit_logs', { limit: limit ?? null })
+      return Array.isArray(raw)
+        ? raw
+            .map(normalizeMcpAuditEntry)
+            .filter((item): item is McpAuditEntry => item !== null)
+        : []
+    },
+    mcpRespondConfirmation: async (requestId, approved) =>
+      Boolean(await call<unknown>('mcp_respond_confirmation', { requestId, approved })),
+    mcpPendingConfirmations: async () => {
+      const raw = await call<unknown>('mcp_pending_confirmations')
+      return Array.isArray(raw)
+        ? raw
+            .map(normalizeMcpConfirmRequest)
+            .filter((item): item is McpConfirmRequest => item !== null)
+        : []
+    },
+    onMcpStatusChanged(handler) {
+      return transport.listen('mcp-status-changed', (payload) =>
+        handler(normalizeMcpStatusView(payload)),
+      )
+    },
+    onMcpConfirmRequest(handler) {
+      return transport.listen('mcp-confirm-request', (payload) => {
+        const parsed = normalizeMcpConfirmRequest(payload)
+        if (parsed) handler(parsed)
       })
     },
   }

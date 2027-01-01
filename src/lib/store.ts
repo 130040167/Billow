@@ -57,11 +57,17 @@ import { isCancellation } from './toolResults'
 import { haptic } from './ui/haptics'
 import { findDuplicateVisualRule } from './visualRules'
 import {
-  dnsHostOf,
+  DEFAULT_SPLIT_LANE_PRESETS,
+  defaultAppRoutingConfig,
+  defaultCliShimsConfig,
+  defaultExitGuardView,
   defaultHomeLayout,
+  defaultLanGuardView,
+  defaultMcpStatusView,
   defaultSyncStatus,
   defaultWebsiteCheckTargets,
   defaultWifiSceneStatus,
+  dnsHostOf,
   emptySnapshot,
   formatVisualRuleLine,
   normalizeHomeLayout,
@@ -70,6 +76,8 @@ import {
   PALETTES,
   visualRuleSupportsNoResolve,
   type AppInfo,
+  type AppRoutingConfig,
+  type AppRoutingView,
   type BackupCategory,
   type BackupDiffSummary,
   type BandwidthBatchOptions,
@@ -78,9 +86,13 @@ import {
   type BandwidthTestOptions,
   type BandwidthTestProgress,
   type BandwidthTestResult,
+  type CliShimsConfig,
   type ClosedConnectionRow,
+  type ConnectionDiagnosticsQuery,
+  type ConnectionDiagnosticsSnapshotView,
   type ConnectionRow,
   type CuratedRulePack,
+  type CustomInbound,
   type CustomNodeDelayResult,
   type CustomNodeShare,
   type CustomNodesImportResult,
@@ -93,11 +105,31 @@ import {
   type DnsQueryChoice,
   type DnsQueryType,
   type EnginesState,
+  type ExitGuardConfig,
+  type ExitGuardView,
+  type FirewallDriftReport,
+  type FirewallSyncResult,
   type FullOverridePreview,
   type HomeLayoutConfig,
+  type LanGuardSettings,
+  type LanGuardView,
+  type McpAuditEntry,
+  type McpConfigUpdate,
+  type McpConfirmRequest,
+  type McpStatusView,
+  type McpTokenResetView,
+  type NetworkContext,
   type NodeDelaySample,
+  type PersistentKillSwitchStatus,
+  type ProcessTreeSnapshotView,
+  type ResolvedAppTarget,
+  type RestoreJournal,
+  type SplitLanePresetInfo,
+  type UnlockAllReport,
   type WebsiteCheckTarget,
   type WebsiteProbeItemEvent,
+  type WslInboundConfig,
+  type WslStatus,
   type WebsiteProbeResult,
   type IosEngineState,
   type IosVpnStatus,
@@ -691,6 +723,28 @@ export function createStore(backend: Backend) {
   const wifiScene = ref<WifiSceneStatus>(defaultWifiSceneStatus())
   /** WebDAV bidirectional automatic cloud sync & conflict status (R6). */
   const syncStatus = ref<SyncStatus>(defaultSyncStatus())
+  /** Standalone LAN Exposure Guard state (R7). */
+  const lanGuard = ref<LanGuardView>(defaultLanGuardView())
+  /** Default-OFF AI & Exit Risk Guard state (R9). */
+  const exitGuard = ref<ExitGuardView>(defaultExitGuardView())
+  /** CLI command shim persistence (R6). */
+  const cliShims = ref<CliShimsConfig>(defaultCliShimsConfig())
+  /** MCP Server status & pending high-risk interactive confirmations (R11). */
+  const mcpStatus = ref<McpStatusView>(defaultMcpStatusView())
+  const mcpPendingConfirms = ref<McpConfirmRequest[]>([])
+  /** Split-lane presets metadata (R3). */
+  const splitLanePresets = ref<SplitLanePresetInfo[]>(DEFAULT_SPLIT_LANE_PRESETS)
+  /** Cross-page prefill request to open Rules › 应用 for create/edit/split-lane (R3, R10). */
+  const appRuleActionRequest = ref<{
+    id: number
+    mode: 'create' | 'edit' | 'split_lane'
+    ruleId?: string | null
+    processName?: string | null
+    processPath?: string | null
+    host?: string | null
+    allowQuic?: boolean | null
+  } | null>(null)
+  let appRuleActionSeq = 0
   /** Exit IP lookup result, stale mark, manual flag, in-flight flag and last failure (R40, R5, R7). */
   const exitIp = shallowRef<ExitIpInfo | null>(null)
   const exitIpStale = ref(false)
@@ -800,6 +854,11 @@ export function createStore(backend: Backend) {
   let unlistenLeakTestItem: (() => void) | null = null
   let unlistenBandwidthProgress: (() => void) | null = null
   let unlistenBandwidthBatchProgress: (() => void) | null = null
+  let unlistenLanGuard: (() => void) | null = null
+  let unlistenExitGuard: (() => void) | null = null
+  let unlistenCliShims: (() => void) | null = null
+  let unlistenMcpStatus: (() => void) | null = null
+  let unlistenMcpConfirm: (() => void) | null = null
   let pendingEntry: string | null = null
   let savingEntry = false
   const lastRunError = ref<string | null>(null)
@@ -1660,6 +1719,27 @@ export function createStore(backend: Backend) {
 
   function clearRulesAction() {
     rulesActionRequest.value = null
+  }
+
+  function openAppRuleAction(request: {
+    mode: 'create' | 'edit' | 'split_lane'
+    ruleId?: string | null
+    processName?: string | null
+    processPath?: string | null
+    host?: string | null
+    allowQuic?: boolean | null
+  }) {
+    const commit = () => {
+      appRuleActionRequest.value = {
+        id: ++appRuleActionSeq,
+        ...request,
+      }
+    }
+    go({ page: 'rules', tab: 'apps' }, undefined, { onCommit: commit })
+  }
+
+  function clearAppRuleAction() {
+    appRuleActionRequest.value = null
   }
 
   /**
@@ -3078,6 +3158,21 @@ export function createStore(backend: Backend) {
     void backend.kernel().then((value) => {
       if (isCurrent(session)) kernel.value = value
     }).catch(console.error)
+    if (backend.exitGuardStatus) {
+      void backend.exitGuardStatus().then((view) => {
+        if (isCurrent(session)) exitGuard.value = view
+      }).catch(() => undefined)
+    }
+    if (backend.getLanGuard) {
+      void backend.getLanGuard().then((view) => {
+        if (isCurrent(session)) lanGuard.value = view
+      }).catch(() => undefined)
+    }
+    if (backend.mcpPendingConfirmations) {
+      void backend.mcpPendingConfirmations().then((items) => {
+        if (isCurrent(session)) mcpPendingConfirms.value = items
+      }).catch(() => undefined)
+    }
     void backend.engines().then((value) => {
       if (isCurrent(session)) engines.value = value
     }).catch(console.error)
@@ -3274,6 +3369,84 @@ export function createStore(backend: Backend) {
       }
     }
     if (!isCurrent(session)) return
+    if (backend.onLanGuardChanged) {
+      try {
+        const release = await backend.onLanGuardChanged((view) => {
+          if (isCurrent(session)) lanGuard.value = view
+        })
+        if (!isCurrent(session)) {
+          release()
+          return
+        }
+        unlistenLanGuard = release
+      } catch (error) {
+        console.error(error)
+      }
+    }
+    if (!isCurrent(session)) return
+    if (backend.onExitGuardChanged) {
+      try {
+        const release = await backend.onExitGuardChanged((view) => {
+          if (isCurrent(session)) exitGuard.value = view
+        })
+        if (!isCurrent(session)) {
+          release()
+          return
+        }
+        unlistenExitGuard = release
+      } catch (error) {
+        console.error(error)
+      }
+    }
+    if (!isCurrent(session)) return
+    if (backend.onCliShimsChanged) {
+      try {
+        const release = await backend.onCliShimsChanged((cfg) => {
+          if (isCurrent(session)) cliShims.value = cfg
+        })
+        if (!isCurrent(session)) {
+          release()
+          return
+        }
+        unlistenCliShims = release
+      } catch (error) {
+        console.error(error)
+      }
+    }
+    if (!isCurrent(session)) return
+    if (backend.onMcpStatusChanged) {
+      try {
+        const release = await backend.onMcpStatusChanged((status) => {
+          if (isCurrent(session)) mcpStatus.value = status
+        })
+        if (!isCurrent(session)) {
+          release()
+          return
+        }
+        unlistenMcpStatus = release
+      } catch (error) {
+        console.error(error)
+      }
+    }
+    if (!isCurrent(session)) return
+    if (backend.onMcpConfirmRequest) {
+      try {
+        const release = await backend.onMcpConfirmRequest((req) => {
+          if (!isCurrent(session)) return
+          if (!mcpPendingConfirms.value.some((item) => item.requestId === req.requestId)) {
+            mcpPendingConfirms.value = [...mcpPendingConfirms.value, req]
+          }
+        })
+        if (!isCurrent(session)) {
+          release()
+          return
+        }
+        unlistenMcpConfirm = release
+      } catch (error) {
+        console.error(error)
+      }
+    }
+    if (!isCurrent(session)) return
     document.addEventListener('visibilitychange', onVisibilityChange)
     if (typeof window !== 'undefined') {
       window.addEventListener('billow-ios-vpn-status', onIosNativeSync)
@@ -3336,6 +3509,17 @@ export function createStore(backend: Backend) {
     unlistenBandwidthProgress = null
     unlistenBandwidthBatchProgress?.()
     unlistenBandwidthBatchProgress = null
+    unlistenLanGuard?.()
+    unlistenLanGuard = null
+    unlistenExitGuard?.()
+    unlistenExitGuard = null
+    unlistenCliShims?.()
+    unlistenCliShims = null
+    unlistenMcpStatus?.()
+    unlistenMcpStatus = null
+    unlistenMcpConfirm?.()
+    unlistenMcpConfirm = null
+    mcpPendingConfirms.value = []
     serviceProbeSubscribers.clear()
     leakTestSubscribers.clear()
     bandwidthProgressSubscribers.clear()
@@ -3923,6 +4107,17 @@ export function createStore(backend: Backend) {
     rulesActionRequest,
     openRulesAction,
     clearRulesAction,
+    appRuleActionRequest,
+    openAppRuleAction,
+    clearAppRuleAction,
+    appRouting: computed(() => snapshot.value.settings.app_routing ?? defaultAppRoutingConfig()),
+    appRuleDegradations: computed(() => snapshot.value.app_rule_degradations ?? []),
+    splitLanePresets,
+    lanGuard,
+    exitGuard,
+    cliShims,
+    mcpStatus,
+    mcpPendingConfirms,
     registerLeaveGuard,
     bandwidthTestRequest,
     openBandwidthTest,
@@ -5047,6 +5242,350 @@ export function createStore(backend: Backend) {
     },
     async showMainWindow() {
       await backend.showMainWindow?.().catch(() => undefined)
+    },
+
+    // --- R3: Per-Application Routing & Split-Lanes ---
+    async refreshAppRouting(): Promise<AppRoutingView | null> {
+      if (!backend.getAppRouting) return null
+      try {
+        const view = await backend.getAppRouting()
+        if (view.presets.length) splitLanePresets.value = view.presets
+        return view
+      } catch (error) {
+        console.error(error)
+        return null
+      }
+    },
+    async setAppRouting(config: AppRoutingConfig) {
+      if (!backend.setAppRouting) return undefined
+      return act('appRouting', () => backend.setAppRouting!(config), tr('分应用规则已保存'))
+    },
+    async resolveAppFile(path: string): Promise<ResolvedAppTarget | null> {
+      if (!backend.resolveAppFile) return null
+      lastRunError.value = null
+      try {
+        return await backend.resolveAppFile(path)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        lastRunError.value = message
+        toast(message, 'error')
+        return null
+      }
+    },
+
+    // --- R4 & R5: Custom Local Inbounds, WSL 2 Proxy & Windows Firewall ---
+    async setCustomInbounds(inbounds: CustomInbound[]) {
+      if (!backend.setCustomInbounds) return undefined
+      return act('customInbounds', () => backend.setCustomInbounds!(inbounds), tr('本地入口已保存'))
+    },
+    async setWslProxy(config: WslInboundConfig) {
+      if (!backend.setWslProxy) return undefined
+      return act('wslProxy', () => backend.setWslProxy!(config), tr('WSL 2 代理配置已保存'))
+    },
+    async wslProxyStatus(): Promise<WslStatus | null> {
+      if (!backend.wslProxyStatus) return null
+      return backend.wslProxyStatus()
+    },
+    async syncInboundFirewall(): Promise<FirewallSyncResult | null> {
+      if (!backend.syncInboundFirewall) return null
+      try {
+        const res = await backend.syncInboundFirewall()
+        toast(tr('Windows 防火墙规则已同步'), 'success')
+        return res
+      } catch (error) {
+        toast(error instanceof Error ? error.message : String(error), 'error')
+        return null
+      }
+    },
+    async detectInboundFirewallDrift(): Promise<FirewallDriftReport | null> {
+      if (!backend.detectInboundFirewallDrift) return null
+      return backend.detectInboundFirewallDrift()
+    },
+
+    // --- R7: LAN Exposure Guard & Live Network Context ---
+    async refreshLanGuard(): Promise<LanGuardView | null> {
+      if (!backend.getLanGuard) return null
+      try {
+        const view = await backend.getLanGuard()
+        lanGuard.value = view
+        return view
+      } catch (error) {
+        console.error(error)
+        return null
+      }
+    },
+    async setLanGuard(settings: LanGuardSettings): Promise<LanGuardView | null> {
+      if (!backend.setLanGuard) return null
+      busy.lanGuard = true
+      try {
+        const view = await backend.setLanGuard(settings)
+        lanGuard.value = view
+        toast(tr('局域网暴露防护已更新'), 'success')
+        return view
+      } catch (error) {
+        toast(error instanceof Error ? error.message : String(error), 'error')
+        return null
+      } finally {
+        delete busy.lanGuard
+      }
+    },
+    async fetchNetworkContext(): Promise<NetworkContext | null> {
+      if (!backend.networkContext) return null
+      return backend.networkContext()
+    },
+
+    // --- R8: Windows Persistent WFP Kill Switch & Emergency Unlock All ---
+    async persistentKillSwitchStatus(): Promise<PersistentKillSwitchStatus | null> {
+      if (!backend.persistentKillSwitchStatus) return null
+      return backend.persistentKillSwitchStatus()
+    },
+    async syncPersistentKillSwitch(): Promise<PersistentKillSwitchStatus | null> {
+      if (!backend.syncPersistentKillSwitch) return null
+      return backend.syncPersistentKillSwitch()
+    },
+    async emergencyUnlockAll(): Promise<UnlockAllReport | null> {
+      if (!backend.emergencyUnlockAll) return null
+      busy.unlockAll = true
+      try {
+        const report = await backend.emergencyUnlockAll()
+        await run(null, () => backend.state())
+        toast(tr('已完成紧急解除网络锁'), 'success')
+        return report
+      } catch (error) {
+        toast(error instanceof Error ? error.message : String(error), 'error')
+        return null
+      } finally {
+        delete busy.unlockAll
+      }
+    },
+
+    // --- R9: AI & Exit Risk Guard ---
+    async refreshExitGuard(): Promise<ExitGuardView | null> {
+      if (!backend.exitGuardStatus) return null
+      try {
+        const view = await backend.exitGuardStatus()
+        exitGuard.value = view
+        return view
+      } catch (error) {
+        console.error(error)
+        return null
+      }
+    },
+    async setExitGuardConfig(config: ExitGuardConfig): Promise<ExitGuardView | null> {
+      if (!backend.setExitGuardConfig) return null
+      busy.exitGuard = true
+      lastRunError.value = null
+      try {
+        const view = await backend.setExitGuardConfig(config)
+        exitGuard.value = view
+        toast(tr('出口风控守护配置已保存'), 'success')
+        return view
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        lastRunError.value = message
+        toast(message, 'error')
+        return null
+      } finally {
+        delete busy.exitGuard
+      }
+    },
+    async exitGuardCheckNow(ruleId?: string | null): Promise<ExitGuardView | null> {
+      if (!backend.exitGuardCheckNow) return null
+      busy.exitGuardCheck = true
+      try {
+        const view = await backend.exitGuardCheckNow(ruleId ?? null)
+        exitGuard.value = view
+        return view
+      } catch (error) {
+        toast(error instanceof Error ? error.message : String(error), 'error')
+        return null
+      } finally {
+        delete busy.exitGuardCheck
+      }
+    },
+    async exitGuardAdoptBaseline(ruleId: string): Promise<ExitGuardView | null> {
+      if (!backend.exitGuardAdoptBaseline) return null
+      busy.exitGuard = true
+      try {
+        const view = await backend.exitGuardAdoptBaseline(ruleId)
+        exitGuard.value = view
+        toast(tr('已采纳当前出口为新基线'), 'success')
+        return view
+      } catch (error) {
+        toast(error instanceof Error ? error.message : String(error), 'error')
+        return null
+      } finally {
+        delete busy.exitGuard
+      }
+    },
+    async exitGuardPause(ruleId?: string | null, durationSecs = 1800): Promise<ExitGuardView | null> {
+      if (!backend.exitGuardPause) return null
+      busy.exitGuard = true
+      try {
+        const view = await backend.exitGuardPause(ruleId ?? null, durationSecs)
+        exitGuard.value = view
+        toast(tr('已暂停出口风控守护 30 分钟'), 'info')
+        return view
+      } catch (error) {
+        toast(error instanceof Error ? error.message : String(error), 'error')
+        return null
+      } finally {
+        delete busy.exitGuard
+      }
+    },
+    async exitGuardResume(ruleId?: string | null): Promise<ExitGuardView | null> {
+      if (!backend.exitGuardResume) return null
+      busy.exitGuard = true
+      try {
+        const view = await backend.exitGuardResume(ruleId ?? null)
+        exitGuard.value = view
+        toast(tr('已恢复出口风控守护'), 'success')
+        return view
+      } catch (error) {
+        toast(error instanceof Error ? error.message : String(error), 'error')
+        return null
+      } finally {
+        delete busy.exitGuard
+      }
+    },
+    async testDesktopNotification(): Promise<boolean> {
+      if (!backend.testDesktopNotification) return false
+      try {
+        await backend.testDesktopNotification()
+        toast(tr('已发送测试桌面通知'), 'success')
+        return true
+      } catch (error) {
+        toast(error instanceof Error ? error.message : String(error), 'error')
+        return false
+      }
+    },
+
+    // --- R10: Connection Diagnostics & Process Tree ---
+    async fetchConnectionDiagnostics(
+      query?: ConnectionDiagnosticsQuery | null,
+    ): Promise<ConnectionDiagnosticsSnapshotView | null> {
+      if (!backend.connectionDiagnostics) return null
+      try {
+        return await backend.connectionDiagnostics(query ?? null)
+      } catch (error) {
+        console.error(error)
+        return null
+      }
+    },
+    async fetchProcessTree(
+      filter?: string | null,
+      onlyWithConnections = false,
+    ): Promise<ProcessTreeSnapshotView | null> {
+      if (!backend.processTree) return null
+      try {
+        return await backend.processTree(filter ?? null, onlyWithConnections)
+      } catch (error) {
+        console.error(error)
+        return null
+      }
+    },
+
+    // --- R12: Sanitized Plaintext Export & Restore Journal ---
+    async exportSanitizedPlaintext(): Promise<string | null> {
+      if (!backend.exportSanitizedPlaintext) return null
+      return backend.exportSanitizedPlaintext()
+    },
+    async restoreJournalStatus(): Promise<RestoreJournal | null> {
+      if (!backend.restoreJournalStatus) return null
+      return backend.restoreJournalStatus()
+    },
+
+    // --- R6: CLI Shims ---
+    async refreshCliShims(): Promise<CliShimsConfig | null> {
+      if (!backend.getCliShims) return null
+      try {
+        const cfg = await backend.getCliShims()
+        cliShims.value = cfg
+        return cfg
+      } catch (error) {
+        console.error(error)
+        return null
+      }
+    },
+    async setCliShims(config: CliShimsConfig): Promise<CliShimsConfig | null> {
+      if (!backend.setCliShims) return null
+      busy.cliShims = true
+      try {
+        const next = await backend.setCliShims(config)
+        cliShims.value = next
+        toast(tr('CLI 命令托管配置已保存'), 'success')
+        return next
+      } catch (error) {
+        toast(error instanceof Error ? error.message : String(error), 'error')
+        return null
+      } finally {
+        delete busy.cliShims
+      }
+    },
+
+    // --- R11: MCP Server & Interactive Confirmation ---
+    async refreshMcpStatus(): Promise<McpStatusView | null> {
+      if (!backend.mcpStatus) return null
+      try {
+        const status = await backend.mcpStatus()
+        mcpStatus.value = status
+        return status
+      } catch (error) {
+        console.error(error)
+        return null
+      }
+    },
+    async setMcpConfig(config: McpConfigUpdate): Promise<McpStatusView | null> {
+      if (!backend.setMcpConfig) return null
+      busy.mcp = true
+      try {
+        const status = await backend.setMcpConfig(config)
+        mcpStatus.value = status
+        toast(tr('MCP 服务设置已更新'), 'success')
+        return status
+      } catch (error) {
+        toast(error instanceof Error ? error.message : String(error), 'error')
+        return null
+      } finally {
+        delete busy.mcp
+      }
+    },
+    async mcpResetToken(): Promise<McpTokenResetView | null> {
+      if (!backend.mcpResetToken) return null
+      busy.mcp = true
+      try {
+        const res = await backend.mcpResetToken()
+        mcpStatus.value = res.status
+        toast(tr('已重置 MCP 访问令牌'), 'success')
+        return res
+      } catch (error) {
+        toast(error instanceof Error ? error.message : String(error), 'error')
+        return null
+      } finally {
+        delete busy.mcp
+      }
+    },
+    async mcpAuditLogs(limit = 100): Promise<McpAuditEntry[]> {
+      if (!backend.mcpAuditLogs) return []
+      try {
+        return await backend.mcpAuditLogs(limit)
+      } catch {
+        return []
+      }
+    },
+    async respondMcpConfirmation(requestId: string, approved: boolean): Promise<boolean> {
+      mcpPendingConfirms.value = mcpPendingConfirms.value.filter(
+        (item) => item.requestId !== requestId,
+      )
+      if (!backend.mcpRespondConfirmation) return false
+      try {
+        const ok = await backend.mcpRespondConfirmation(requestId, approved)
+        toast(approved ? tr('已批准 MCP 高危操作') : tr('已拒绝 MCP 高危操作'), approved ? 'success' : 'info')
+        return ok
+      } catch (error) {
+        toast(error instanceof Error ? error.message : String(error), 'error')
+        return false
+      }
     },
   }
 }

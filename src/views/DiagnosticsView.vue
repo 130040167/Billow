@@ -6,6 +6,7 @@ import { tr } from '../lib/i18n'
 import ToolsView from './ToolsView.vue'
 
 const TroubleshootingPanel = defineAsyncComponent(() => import('../components/TroubleshootingPanel.vue'))
+const ExitGuardPanel = defineAsyncComponent(() => import('../components/ExitGuardPanel.vue'))
 
 /**
  * Troubleshooting first, the other tools listed below with their last results
@@ -19,6 +20,9 @@ defineProps<{ compact?: boolean }>()
     <PageHeader :title="tr('诊断')" />
     <GroupedList :title="tr('连接排障')" data-testid="diagnostics-troubleshooting">
       <TroubleshootingPanel />
+    </GroupedList>
+    <GroupedList :title="tr('AI 与出口风控守护')" data-testid="diagnostics-exit-guard">
+      <ExitGuardPanel :compact="compact" />
     </GroupedList>
     <ToolsView :compact="compact" />
   </div>

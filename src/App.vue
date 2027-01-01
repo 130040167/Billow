@@ -119,6 +119,7 @@ const DnsQueryDialog = defineAsyncComponent(() => import('./components/DnsQueryD
 const NetworkCheckDialog = defineAsyncComponent(() => import('./components/NetworkCheckDialog.vue'))
 const BandwidthTestDialog = defineAsyncComponent(() => import('./components/BandwidthTestDialog.vue'))
 const ExitIpSheet = defineAsyncComponent(() => import('./components/ExitIpSheet.vue'))
+const McpConfirmModal = defineAsyncComponent(() => import('./components/McpConfirmModal.vue'))
 /** The DNS dialog stays mounted after its first open so it can animate closed and keep its state. */
 const dnsQueryMounted = ref(false)
 watch(
@@ -1746,6 +1747,8 @@ defineExpose({ store })
       v-if="store.exitIpSheetOpen.value"
       @close="store.closeExitIpSheet()"
     />
+
+    <McpConfirmModal v-if="store.mcpPendingConfirms.value.length" />
 
     <Modal :open="helpOpen" :title="tr('快捷键')" @close="helpOpen = false">
       <div class="shortcut-sheet" :class="{ 'has-global': !isAndroid && !isIosUi }">

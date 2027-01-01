@@ -30,18 +30,23 @@ const GeoPanel = defineAsyncComponent(() => import('../components/resources/GeoP
 const RulePacks = defineAsyncComponent(() => import('../components/resources/RulePacks.vue'))
 const RuleSetForm = defineAsyncComponent(() => import('../components/resources/RuleSetForm.vue'))
 const VisualRulesModal = defineAsyncComponent(() => import('../components/VisualRulesModal.vue'))
+const AppRulesPanel = defineAsyncComponent(() => import('../components/AppRulesPanel.vue'))
 
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
-const activeTab = computed<RulesTab>(() =>
-  store.tabs.rules === 'sets' && !store.ruleSetsVisible.value ? 'running' : store.tabs.rules,
-)
+const activeTab = computed<RulesTab>(() => {
+  if (store.tabs.rules === 'sets' && !store.ruleSetsVisible.value) return 'running'
+  if (store.tabs.rules === 'apps' && (store.isAndroid.value || store.isIos.value)) return 'running'
+  return store.tabs.rules
+})
 const visualRulesProfileId = ref<string | null>(null)
 const visualRulePrefill = ref<VisualRulePrefill | null>(null)
 const visualRuleEdit = shallowRef<{ id: string } | null>(null)
 const warningCount = computed(() => store.visualRuleWarnings.value.length)
 const customRulesCount = computed(() => store.visualRules.value.rules.filter((rule) => rule.enabled).length)
+const appRulesCount = computed(() => store.appRouting.value.rules.filter((rule) => rule.enabled).length)
+const appDegradeCount = computed(() => store.appRuleDegradations.value.length)
 const tabs = computed<PageTab[]>(() => [
   { id: 'running', label: tr('生效规则'), testId: 'rules-tab-running' },
   {
@@ -51,6 +56,15 @@ const tabs = computed<PageTab[]>(() => [
     alert: warningCount.value ? tr('{0} 条规则的策略已失效', { 0: warningCount.value }) : undefined,
     testId: 'rules-tab-custom',
   },
+  ...(!store.isAndroid.value && !store.isIos.value
+    ? [{
+        id: 'apps',
+        label: tr('应用'),
+        count: appRulesCount.value || undefined,
+        alert: appDegradeCount.value ? tr('{0} 项在当前内核已降级', { 0: appDegradeCount.value }) : undefined,
+        testId: 'rules-tab-apps',
+      }]
+    : []),
   ...(store.ruleSetsVisible.value ? [{ id: 'sets', label: tr('规则集'), testId: 'rules-tab-sets' }] : []),
 ])
 provideTabMemory()
@@ -1987,6 +2001,10 @@ function onMore(item: MenuItem) {
       @keep="newRuleGuard.keep"
       @discard="newRuleGuard.discard"
     />
+    </div>
+
+    <div v-else-if="activeTab === 'apps'" id="rules-panel" class="tab-panel" role="tabpanel" aria-labelledby="rules-panel-tab-apps">
+      <AppRulesPanel :compact="compact" />
     </div>
 
     <div v-else-if="activeTab === 'sets'" id="rules-panel" class="tab-panel" role="tabpanel" aria-labelledby="rules-panel-tab-sets">

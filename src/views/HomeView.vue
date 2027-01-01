@@ -950,11 +950,15 @@ const profileFailure = computed(() => {
   if (current.action === 'retry' && failureText.value && tr(failureText.value) === tr(current.reason)) return null
   return current
 })
-type NoticeId = 'kill-switch' | 'failure' | 'profile' | 'override' | 'sync'
+const exitGuardAlerts = computed(() => store.exitGuard.value.status.bannerAlerts)
+const topExitGuardAlert = computed(() => exitGuardAlerts.value[0] ?? null)
+
+type NoticeId = 'kill-switch' | 'exit-guard' | 'failure' | 'profile' | 'override' | 'sync'
 const notices = computed<NoticeId[]>(() => {
   const own = store.hasProfiles.value
   const active: [NoticeId, boolean][] = [
     ['kill-switch', store.killSwitchBlock.value.blocking],
+    ['exit-guard', Boolean(topExitGuardAlert.value)],
     ['failure', own && Boolean(failureText.value)],
     ['profile', own && Boolean(profileFailure.value)],
     ['override', own && Boolean(profile.value?.override_error)],
@@ -1254,6 +1258,48 @@ function refreshExitIp() {
             data-testid="kill-switch-restore"
             @click="store.restoreNetwork()"
           >{{ tr('恢复网络') }}</button>
+        </div>
+      </div>
+
+      <div
+        v-if="shownNotices.has('exit-guard') && topExitGuardAlert"
+        class="home-notice"
+        :class="topExitGuardAlert.severity === 'error' ? 'error' : 'warn'"
+        role="alert"
+        data-testid="exit-guard-banner"
+      >
+        <Icon name="shield" :size="18" class="home-notice-icon" />
+        <div class="home-notice-text">
+          <strong>
+            {{ tr('出口风控告警：{0}', { 0: topExitGuardAlert.ruleName || topExitGuardAlert.ruleId }) }}
+            <template v-if="exitGuardAlerts.length > 1">
+              {{ tr('（共 {0} 项）', { 0: exitGuardAlerts.length }) }}
+            </template>
+          </strong>
+          <span>{{ topExitGuardAlert.summary }}</span>
+        </div>
+        <div class="home-notice-actions">
+          <button
+            v-if="topExitGuardAlert.canAdoptBaseline"
+            type="button"
+            class="btn sm"
+            :disabled="Boolean(store.busy.exitGuard)"
+            data-testid="exit-guard-adopt-baseline"
+            @click="store.exitGuardAdoptBaseline(topExitGuardAlert.ruleId)"
+          >{{ tr('采纳基线') }}</button>
+          <button
+            type="button"
+            class="btn sm"
+            :disabled="Boolean(store.busy.exitGuard)"
+            data-testid="exit-guard-pause-30m"
+            @click="store.exitGuardPause(topExitGuardAlert.ruleId, 1800)"
+          >{{ tr('暂停 30 分钟') }}</button>
+          <button
+            type="button"
+            class="btn ghost sm"
+            data-testid="exit-guard-open"
+            @click="store.go({ page: 'diagnostics' })"
+          >{{ tr('查看规则') }}</button>
         </div>
       </div>
 

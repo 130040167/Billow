@@ -13,7 +13,7 @@ export type PageId = 'home' | 'proxies' | 'profiles' | 'rules' | 'activity' | 'd
 /** In-page tabs in display order; the first one is the default. */
 export const PAGE_TABS = {
   profiles: ['subscriptions', 'overrides', 'providers', 'nodes'],
-  rules: ['running', 'custom', 'sets'],
+  rules: ['running', 'custom', 'apps', 'sets'],
   activity: ['connections', 'logs', 'traffic'],
   diagnostics: ['troubleshooting', 'dns-query', 'exit-ip', 'service-check', 'leak-test', 'bandwidth-test'],
 } as const satisfies Partial<Record<PageId, readonly string[]>>
@@ -135,7 +135,7 @@ export function inReturnTarget(target: ReturnTarget, place: Place): boolean {
  */
 export function entryOf(place: Place): string {
   if (place.page === 'activity') return place.tab === 'traffic' ? 'home' : (place.tab ?? 'connections')
-  if (place.page === 'rules') return place.tab === 'sets' ? 'resources' : place.tab === 'custom' ? 'home' : 'rules'
+  if (place.page === 'rules') return place.tab === 'sets' ? 'resources' : (place.tab === 'custom' || place.tab === 'apps') ? 'home' : 'rules'
   if (place.page === 'profiles') return samePlace(place, resolveTarget('profiles')) ? 'profiles' : 'home'
   if (place.page === 'diagnostics') return 'home'
   return place.page

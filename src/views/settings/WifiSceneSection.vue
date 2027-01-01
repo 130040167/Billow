@@ -94,6 +94,8 @@ function conditionLabel(kind: SceneConditionKind): string {
       return tr('有线网络')
     case 'default_fallback':
       return tr('默认回退')
+    default:
+      return kind
   }
 }
 

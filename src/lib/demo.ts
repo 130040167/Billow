@@ -29,8 +29,16 @@ import {
   RUNTIME_LOG_LEVELS,
   TRAFFIC_DIRECT,
   VISUAL_RULE_TYPES,
+  DEFAULT_SPLIT_LANE_PRESETS,
+  defaultAppRoutingConfig,
+  defaultCliShimsConfig,
+  defaultExitGuardView,
+  defaultLanGuardSettings,
   defaultLandingPresets,
+  defaultMcpStatusView,
+  defaultNetworkContext,
   defaultTailscaleRoutingState,
+  defaultWslInboundConfig,
   defaultWebsiteCheckTargets,
   defaultWifiSceneCapabilities,
   defaultWifiSceneSettings,
@@ -45,7 +53,10 @@ import {
   isValidDnsName,
   emptySnapshot,
   localDateKey,
+  normalizeAppRoutingConfig,
+  normalizeCliShimsConfig,
   normalizeCompositeConfig,
+  normalizeCustomInbound,
   normalizeCustomNodesState,
   normalizeDesktopAppSplit,
   normalizeExternalController,
@@ -59,9 +70,13 @@ import {
   normalizeVisualProvidersState,
   normalizeVisualRulesState,
   normalizeWebsiteCheckTargets,
+  normalizeWslInboundConfig,
   shiftDateKey,
   visualRuleSupportsNoResolve,
   type AppInfo,
+  type AppRoutingConfig,
+  type AppRoutingView,
+  type AppRuleDegradation,
   type BackupCategory,
   type BackupDiffSummary,
   type BandwidthBatchItemResult,
@@ -75,8 +90,13 @@ import {
   type BandwidthTestResult,
   type BandwidthUpload,
   type CategoryDiff,
+  type CliShimsConfig,
   type CompositeConfig,
+  type ConnectionDiagnosticsQuery,
+  type ConnectionDiagnosticsSnapshotView,
   type CuratedRulePack,
+  type CustomInbound,
+  type CustomInboundTraySummary,
   type CustomNode,
   type CustomNodeDelayResult,
   type CustomNodeShare,
@@ -88,7 +108,26 @@ import {
   type DesktopProcessList,
   type DialerTarget,
   type DnsCompareResult,
+  type ExitGuardConfig,
+  type ExitGuardView,
+  type FirewallDriftReport,
+  type FirewallSyncResult,
   type KernelSettings,
+  type LanGuardSettings,
+  type LanGuardView,
+  type McpAuditEntry,
+  type McpConfigUpdate,
+  type McpConfirmRequest,
+  type McpStatusView,
+  type McpTokenResetView,
+  type NetworkContext,
+  type PersistentKillSwitchStatus,
+  type ProcessTreeSnapshotView,
+  type ResolvedAppTarget,
+  type RestoreJournal,
+  type UnlockAllReport,
+  type WslInboundConfig,
+  type WslStatus,
   type ConfigOverview,
   type ConnectionRow,
   type DnsQueryResult,
@@ -728,6 +767,116 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   let syncLocalDirty = Boolean(options.syncConflict)
   const syncListeners = new Set<(status: SyncStatus) => void>()
   const shellListeners = new Set<(shell: ShellState) => void>()
+  const lanGuardListeners = new Set<(view: LanGuardView) => void>()
+  const exitGuardListeners = new Set<(view: ExitGuardView) => void>()
+  const cliShimsListeners = new Set<(config: CliShimsConfig) => void>()
+  const mcpStatusListeners = new Set<(status: McpStatusView) => void>()
+  const mcpConfirmListeners = new Set<(req: McpConfirmRequest) => void>()
+
+  let demoLanGuardSettings: LanGuardSettings = defaultLanGuardSettings()
+  let demoExitGuard: ExitGuardView = defaultExitGuardView()
+  let demoCliShims: CliShimsConfig = defaultCliShimsConfig()
+  let demoMcpStatus: McpStatusView = { ...defaultMcpStatusView(), toolCount: 22 }
+  let demoMcpToken = 'blw_demo000000000000000000000000000000000000000000000000000000demo'
+  const demoMcpAudit: McpAuditEntry[] = []
+  const demoPendingConfirms = new Map<string, McpConfirmRequest>()
+  let demoFirewallInSync = true
+  const demoRestoreJournal: RestoreJournal | null = null
+
+  function buildDemoLanGuardView(): LanGuardView {
+    const narrowed = demoLanGuardSettings.enabled && demoLanGuardSettings.policy === 'trusted_only'
+    return {
+      settings: JSON.parse(JSON.stringify(demoLanGuardSettings)),
+      status: {
+        enabled: demoLanGuardSettings.enabled,
+        policy: demoLanGuardSettings.policy,
+        narrowed,
+        trust_state: demoLanGuardSettings.enabled ? (narrowed ? 'untrusted_other' : 'trusted') : 'trusted',
+        reason: !demoLanGuardSettings.enabled ? 'disabled' : narrowed ? 'untrusted_network' : 'trusted_network',
+        detail: !demoLanGuardSettings.enabled
+          ? '局域网暴露防护未开启'
+          : narrowed
+            ? '当前网络未匹配信任列表，已临时收窄监听至 127.0.0.1'
+            : '当前网络受信任，保持用户局域网监听配置',
+      },
+    }
+  }
+
+  function buildDemoAppRuleDegradations(cfg: AppRoutingConfig): AppRuleDegradation[] {
+    if (state.engine === 'rust' || !cfg.enabled) return []
+    const out: AppRuleDegradation[] = []
+    for (const rule of cfg.rules) {
+      if (!rule.enabled) continue
+      if (rule.msix_package_families.length) {
+        out.push({
+          rule_id: rule.id,
+          feature: 'msix_package_family',
+          message: `规则「${rule.name}」的 MSIX 包匹配仅 Billow Rust 版支持`,
+        })
+      }
+      if (rule.cmdline_patterns.length || rule.cwd_prefixes.length) {
+        out.push({
+          rule_id: rule.id,
+          feature: 'shared_runtime_filter',
+          message: `规则「${rule.name}」的命令行/CWD 过滤仅 Billow Rust 版支持`,
+        })
+      }
+      if (rule.split_lanes.some((lane) => lane.enabled && lane.child_processes.length)) {
+        out.push({
+          rule_id: rule.id,
+          feature: 'split_lane_child_process',
+          message: `规则「${rule.name}」的子进程副通道仅 Billow Rust 版支持`,
+        })
+      }
+    }
+    return out
+  }
+
+  function syncDemoInboundSummaries() {
+    const inbounds = state.settings.custom_inbounds ?? []
+    const narrowed = buildDemoLanGuardView().status.narrowed
+    const list: CustomInboundTraySummary[] = inbounds.map((ib) => {
+      const effectiveListen = narrowed || !ib.allow_lan ? '127.0.0.1' : (ib.listen?.trim() || '0.0.0.0')
+      const scheme = ib.protocol === 'socks5' ? 'socks5' : 'http'
+      const host = effectiveListen === '0.0.0.0' ? '127.0.0.1' : effectiveListen
+      return {
+        id: ib.id,
+        name: ib.name,
+        protocol: ib.protocol === 'socks5' ? 'SOCKS5' : ib.protocol === 'http' ? 'HTTP' : 'Mixed',
+        effective_listen: effectiveListen,
+        port: ib.port,
+        enabled: ib.enabled,
+        allow_lan: ib.allow_lan,
+        lan_narrowed: narrowed && ib.allow_lan,
+        is_wsl: false,
+        has_auth: Boolean(ib.username && ib.password),
+        target_label: ib.target_type === 'direct' ? 'DIRECT' : ib.target || '默认分流',
+        proxy_url: `${scheme}://${host}:${ib.port}`,
+      }
+    })
+    const wsl = state.settings.wsl_proxy
+    if (wsl?.enabled) {
+      list.push({
+        id: 'wsl-proxy',
+        name: 'WSL 代理',
+        protocol: 'Mixed',
+        effective_listen: '172.24.16.1',
+        port: wsl.port || 7898,
+        enabled: true,
+        allow_lan: false,
+        lan_narrowed: false,
+        is_wsl: true,
+        has_auth: false,
+        target_label: wsl.target_type === 'direct' ? 'DIRECT' : wsl.target || '默认分流',
+        proxy_url: `http://172.24.16.1:${wsl.port || 7898}`,
+      })
+    }
+    state.lan_guard_narrowed = narrowed
+    state.custom_inbound_summaries = list
+    state.app_rule_degradations = buildDemoAppRuleDegradations(
+      state.settings.app_routing ?? defaultAppRoutingConfig(),
+    )
+  }
   /** Reusable override library items (R1). */
   interface DemoOverrideRecord {
     id: string
@@ -6147,9 +6296,27 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         processes: [
           { name: 'Billow', path: '/Applications/Billow.app/Contents/MacOS/Billow', protected: true },
           { name: 'Code', path: '/Applications/Visual Studio Code.app/Contents/MacOS/Electron', protected: false },
+          { name: 'Cursor', path: '/Applications/Cursor.app/Contents/MacOS/Cursor', protected: false },
           { name: 'Firefox', path: '/Applications/Firefox.app/Contents/MacOS/firefox', protected: false },
           { name: 'Google Chrome', path: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', protected: false },
           { name: 'Telegram', path: '/Applications/Telegram.app/Contents/MacOS/Telegram', protected: false },
+          {
+            name: 'node',
+            path: '/usr/local/bin/node',
+            protected: false,
+            is_shared_runtime: true,
+            active_instances: [
+              {
+                pid: 4821,
+                name: 'node',
+                path: '/usr/local/bin/node',
+                cmdline_sanitized: 'node /Users/dev/mcp/server.js --api-key ***',
+                cwd: '/Users/dev/projects/claude-workspace',
+                msix_package_family: null,
+                protected: false,
+              },
+            ],
+          },
           { name: 'curl', path: '/usr/bin/curl', protected: false },
           { name: 'mihomo', path: '/usr/local/bin/mihomo', protected: true },
         ],
@@ -7067,6 +7234,692 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     async onShellChanged(handler) {
       shellListeners.add(handler)
       return () => shellListeners.delete(handler)
+    },
+
+    // --- R3: Per-Application Fine-Grained Routing & Split-Lanes ---
+    async getAppRouting(): Promise<AppRoutingView> {
+      const cfg = normalizeAppRoutingConfig(state.settings.app_routing ?? defaultAppRoutingConfig())
+      return {
+        config: JSON.parse(JSON.stringify(cfg)),
+        presets: DEFAULT_SPLIT_LANE_PRESETS,
+        degradations: buildDemoAppRuleDegradations(cfg),
+        engine: state.engine,
+      }
+    },
+    async setAppRouting(config: AppRoutingConfig) {
+      const normalized = normalizeAppRoutingConfig(config)
+      state.settings = {
+        ...state.settings,
+        app_routing: JSON.parse(JSON.stringify(normalized)),
+      }
+      syncDemoInboundSummaries()
+      markSyncDirty()
+      return done(180)
+    },
+    async resolveAppFile(path: string): Promise<ResolvedAppTarget> {
+      const clean = path.trim()
+      if (!clean) throw new Error('文件路径不能为空')
+      const lower = clean.toLowerCase()
+      const base = clean.split(/[\\/]/).pop() || clean
+      const stem = base.replace(/\.(exe|lnk|msix|msixbundle|app|desktop)$/i, '')
+      if (lower.endsWith('.msix') || lower.endsWith('.msixbundle')) {
+        return {
+          kind: 'msix_package',
+          display_name: stem,
+          process_name: `${stem}.exe`,
+          path: clean,
+          package_family: `Contoso.${stem}_8wekyb3d8bbwe`,
+          icon: null,
+          protected: false,
+        }
+      }
+      if (lower.endsWith('.lnk')) {
+        return {
+          kind: 'shortcut',
+          display_name: stem,
+          process_name: `${stem}.exe`,
+          path: `C:\\Program Files\\${stem}\\${stem}.exe`,
+          package_family: null,
+          icon: null,
+          protected: false,
+        }
+      }
+      return {
+        kind: 'executable',
+        display_name: stem,
+        process_name: base,
+        path: clean,
+        package_family: null,
+        icon: null,
+        protected: stem.toLowerCase() === 'billow' || stem.toLowerCase() === 'mihomo',
+      }
+    },
+    async appRuleDegradations(): Promise<AppRuleDegradation[]> {
+      return buildDemoAppRuleDegradations(state.settings.app_routing ?? defaultAppRoutingConfig())
+    },
+
+    // --- R4 & R5: Custom Local Inbounds, WSL 2 Proxy & Windows Firewall ---
+    async getCustomInbounds(): Promise<CustomInbound[]> {
+      return JSON.parse(JSON.stringify(state.settings.custom_inbounds ?? []))
+    },
+    async setCustomInbounds(inbounds: CustomInbound[]) {
+      const normalized = inbounds
+        .map(normalizeCustomInbound)
+        .filter((item): item is CustomInbound => item !== null)
+        .slice(0, 16)
+      state.settings = {
+        ...state.settings,
+        custom_inbounds: JSON.parse(JSON.stringify(normalized)),
+      }
+      syncDemoInboundSummaries()
+      markSyncDirty()
+      return done(180)
+    },
+    async getWslProxy(): Promise<WslInboundConfig> {
+      return JSON.parse(JSON.stringify(state.settings.wsl_proxy ?? defaultWslInboundConfig()))
+    },
+    async setWslProxy(config: WslInboundConfig) {
+      state.settings = {
+        ...state.settings,
+        wsl_proxy: normalizeWslInboundConfig(config),
+      }
+      syncDemoInboundSummaries()
+      markSyncDirty()
+      return done(180)
+    },
+    async wslProxyStatus(): Promise<WslStatus> {
+      const cfg = normalizeWslInboundConfig(state.settings.wsl_proxy)
+      const isWin = app.platform === 'windows'
+      const proxyHost = isWin ? '172.24.16.1' : '127.0.0.1'
+      const port = cfg.port || 7898
+      return {
+        config: cfg,
+        detection: {
+          supported: isWin,
+          wsl_installed: isWin,
+          network_mode: isWin ? 'nat' : 'unknown',
+          wslconfig_path: isWin ? 'C:\\Users\\demo\\.wslconfig' : null,
+          adapter: isWin
+            ? {
+                name: 'vEthernet (WSL)',
+                ipv4: '172.24.16.1',
+                prefix_len: 20,
+                subnet_cidr: '172.24.16.0/20',
+              }
+            : null,
+          listen_addresses: isWin ? ['127.0.0.1', '172.24.16.1'] : ['127.0.0.1'],
+          firewall_subnets: isWin ? ['172.24.16.0/20'] : [],
+          proxy_host: proxyHost,
+          detail: isWin ? null : 'WSL 2 仅支持 Windows 桌面端',
+        },
+        inbound_name: 'WSL 代理',
+        shell_export_command: `export http_proxy="http://${proxyHost}:${port}" https_proxy="http://${proxyHost}:${port}" all_proxy="socks5h://${proxyHost}:${port}" HTTP_PROXY="http://${proxyHost}:${port}" HTTPS_PROXY="http://${proxyHost}:${port}" ALL_PROXY="socks5h://${proxyHost}:${port}"`,
+        active: isWin && cfg.enabled && state.connected && state.kernel_running,
+        firewall_synced: demoFirewallInSync,
+      }
+    },
+    async syncInboundFirewall(): Promise<FirewallSyncResult> {
+      const isWin = app.platform === 'windows'
+      demoFirewallInSync = true
+      return {
+        supported: isWin,
+        added: [],
+        updated: [],
+        removed: [],
+        backend: isWin ? 'netfw' : 'unsupported',
+      }
+    },
+    async detectInboundFirewallDrift(): Promise<FirewallDriftReport> {
+      const isWin = app.platform === 'windows'
+      return {
+        supported: isWin,
+        in_sync: demoFirewallInSync,
+        desired_count: 0,
+        observed_count: 0,
+        missing: [],
+        stale: [],
+        mismatched: [],
+      }
+    },
+
+    // --- R7: LAN Exposure Guard & Live Network Context ---
+    async getLanGuard(): Promise<LanGuardView> {
+      return buildDemoLanGuardView()
+    },
+    async setLanGuard(settings: LanGuardSettings): Promise<LanGuardView> {
+      demoLanGuardSettings = JSON.parse(JSON.stringify(settings))
+      syncDemoInboundSummaries()
+      const view = buildDemoLanGuardView()
+      lanGuardListeners.forEach((handler) => handler(view))
+      markSyncDirty()
+      return view
+    },
+    async networkContext(): Promise<NetworkContext> {
+      return {
+        ...defaultNetworkContext(),
+        ssid: 'Office-5G',
+        network_kind: 'wifi',
+        ipv4_gateways: ['192.168.10.1'],
+        local_cidrs: ['192.168.10.0/24'],
+        local_ips: ['192.168.10.42'],
+        interface_names: [app.platform === 'windows' ? 'WLAN' : 'en0'],
+        dns_suffixes: ['corp.local'],
+        windows_network_category: app.platform === 'windows' ? 'private' : null,
+        windows_network_categories: app.platform === 'windows' ? ['private'] : [],
+      }
+    },
+    async onLanGuardChanged(handler) {
+      lanGuardListeners.add(handler)
+      return () => lanGuardListeners.delete(handler)
+    },
+
+    // --- R8: Windows Persistent WFP Kill Switch & Emergency Unlock All ---
+    async persistentKillSwitchStatus(): Promise<PersistentKillSwitchStatus> {
+      const isWin = app.platform === 'windows'
+      const active = isWin && Boolean(state.settings.persistent_kill_switch)
+      return {
+        supported: isWin,
+        active,
+        persistent_filter_count: active ? 6 : 0,
+        dynamic_permit_active: active && state.connected,
+        skipped_rules: [],
+      }
+    },
+    async syncPersistentKillSwitch(): Promise<PersistentKillSwitchStatus> {
+      return this.persistentKillSwitchStatus!()
+    },
+    async emergencyUnlockAll(): Promise<UnlockAllReport> {
+      const prevGlobal = Boolean(state.settings.persistent_kill_switch || state.settings.kill_switch)
+      let disabledAppKs = 0
+      let disabledBlocks = 0
+      const routing = normalizeAppRoutingConfig(state.settings.app_routing)
+      for (const rule of routing.rules) {
+        if (rule.kill_switch) {
+          rule.kill_switch = false
+          disabledAppKs += 1
+        }
+        if (rule.action === 'block' && rule.enabled) {
+          rule.enabled = false
+          disabledBlocks += 1
+        }
+      }
+      const resetDefault = routing.default_policy === 'block'
+      if (resetDefault) routing.default_policy = 'direct'
+      state.settings = {
+        ...state.settings,
+        kill_switch: false,
+        persistent_kill_switch: false,
+        app_routing: routing,
+      }
+      state.kill_switch_blocking = false
+      const wifiWasEnabled = wifiSettings.enabled
+      wifiSettings.enabled = false
+      emitWifiSceneChanged()
+      await done(120)
+      return {
+        wfp_filters_removed: prevGlobal ? 6 : 0,
+        dynamic_session_disarmed: prevGlobal,
+        global_kill_switch_disabled: prevGlobal,
+        disabled_app_kill_switches: disabledAppKs,
+        disabled_block_rules: disabledBlocks,
+        default_policy_reset_to_direct: resetDefault,
+        wifi_scene_disabled: wifiWasEnabled,
+        lan_guard_preserved: true,
+        changed_files: [],
+        summary: '已清除所有持久化 WFP 网络锁规则并重置受影响策略',
+        recovery_hint: '局域网暴露防护已保留；如需恢复网络锁，请在设置中重新开启。',
+      }
+    },
+
+    // --- R9: AI & Exit Risk Guard + Desktop Native Notifications ---
+    async exitGuardStatus(): Promise<ExitGuardView> {
+      return JSON.parse(JSON.stringify(demoExitGuard))
+    },
+    async setExitGuardConfig(config: ExitGuardConfig): Promise<ExitGuardView> {
+      demoExitGuard = {
+        config: JSON.parse(JSON.stringify(config)),
+        status: {
+          ...demoExitGuard.status,
+          enabled: config.enabled,
+          desktopNotifications: config.desktopNotifications,
+          rules: config.rules.map((r) => {
+            const existing = demoExitGuard.status.rules.find((s) => s.ruleId === r.id)
+            return existing ?? {
+              ruleId: r.id,
+              phase: config.enabled && r.enabled ? 'idle' : 'disabled',
+              circuitBroken: false,
+              circuitBreakDegraded: false,
+              lastViolations: [],
+              nextDueAtMs: Date.now() + (r.intervalSecs ?? config.defaultIntervalSecs) * 1000,
+              consecutiveFailures: 0,
+            }
+          }),
+          bannerAlerts: config.enabled
+            ? demoExitGuard.status.bannerAlerts.filter((a) => config.rules.some((r) => r.id === a.ruleId && r.enabled))
+            : [],
+        },
+      }
+      const next = JSON.parse(JSON.stringify(demoExitGuard)) as ExitGuardView
+      exitGuardListeners.forEach((handler) => handler(next))
+      markSyncDirty()
+      return next
+    },
+    async exitGuardCheckNow(ruleId?: string | null): Promise<ExitGuardView> {
+      if (!demoExitGuard.config.enabled) throw new Error('exit_guard_disabled')
+      const now = Date.now()
+      const targets = ruleId
+        ? demoExitGuard.config.rules.filter((r) => r.id === ruleId)
+        : demoExitGuard.config.rules.filter((r) => r.enabled)
+      for (const rule of targets) {
+        const idx = demoExitGuard.status.rules.findIndex((s) => s.ruleId === rule.id)
+        const nextRuntime = {
+          ruleId: rule.id,
+          phase: 'healthy' as const,
+          circuitBroken: false,
+          circuitBreakDegraded: false,
+          activeNode: 'Tokyo 01',
+          lastObservation: {
+            node: 'Tokyo 01',
+            ip: '203.0.113.10',
+            region: 'Tokyo, JP',
+            isp: 'Example ISP',
+            countryCode: 'JP',
+            ipType: 'residential',
+            risk: 'low' as const,
+            observedAtMs: now,
+            fromCache: false,
+          },
+          lastViolations: [],
+          lastCheckedAtMs: now,
+          nextDueAtMs: now + (rule.intervalSecs ?? demoExitGuard.config.defaultIntervalSecs) * 1000,
+          consecutiveFailures: 0,
+        }
+        if (idx >= 0) demoExitGuard.status.rules[idx] = nextRuntime
+        else demoExitGuard.status.rules.push(nextRuntime)
+        demoExitGuard.status.bannerAlerts = demoExitGuard.status.bannerAlerts.filter((a) => a.ruleId !== rule.id)
+      }
+      const next = JSON.parse(JSON.stringify(demoExitGuard)) as ExitGuardView
+      exitGuardListeners.forEach((handler) => handler(next))
+      return next
+    },
+    async exitGuardAdoptBaseline(ruleId: string): Promise<ExitGuardView> {
+      const rule = demoExitGuard.config.rules.find((r) => r.id === ruleId)
+      const rt = demoExitGuard.status.rules.find((s) => s.ruleId === ruleId)
+      if (rule) {
+        rule.baseline = {
+          ip: rt?.lastObservation?.ip || '203.0.113.10',
+          countryCode: rt?.lastObservation?.countryCode || 'JP',
+          node: rt?.activeNode || 'Tokyo 01',
+          adoptedAtMs: Date.now(),
+        }
+      }
+      if (rt) {
+        rt.phase = 'healthy'
+        rt.circuitBroken = false
+        rt.lastViolations = []
+      }
+      demoExitGuard.status.bannerAlerts = demoExitGuard.status.bannerAlerts.filter((a) => a.ruleId !== ruleId)
+      const next = JSON.parse(JSON.stringify(demoExitGuard)) as ExitGuardView
+      exitGuardListeners.forEach((handler) => handler(next))
+      return next
+    },
+    async exitGuardPause(ruleId?: string | null, durationSecs?: number | null): Promise<ExitGuardView> {
+      const until = Date.now() + (durationSecs ?? 1800) * 1000
+      if (ruleId) {
+        const rt = demoExitGuard.status.rules.find((s) => s.ruleId === ruleId)
+        if (rt) {
+          rt.phase = 'paused'
+          rt.pausedUntilMs = until
+          rt.circuitBroken = false
+        }
+        demoExitGuard.status.bannerAlerts = demoExitGuard.status.bannerAlerts.filter((a) => a.ruleId !== ruleId)
+      } else {
+        demoExitGuard.status.globalPausedUntilMs = until
+        demoExitGuard.status.rules.forEach((rt) => {
+          rt.phase = 'paused'
+          rt.pausedUntilMs = until
+          rt.circuitBroken = false
+        })
+        demoExitGuard.status.bannerAlerts = []
+      }
+      const next = JSON.parse(JSON.stringify(demoExitGuard)) as ExitGuardView
+      exitGuardListeners.forEach((handler) => handler(next))
+      return next
+    },
+    async exitGuardResume(ruleId?: string | null): Promise<ExitGuardView> {
+      if (ruleId) {
+        const rt = demoExitGuard.status.rules.find((s) => s.ruleId === ruleId)
+        if (rt) {
+          rt.phase = 'idle'
+          rt.pausedUntilMs = null
+        }
+      } else {
+        demoExitGuard.status.globalPausedUntilMs = null
+        demoExitGuard.status.rules.forEach((rt) => {
+          if (rt.phase === 'paused') {
+            rt.phase = 'idle'
+            rt.pausedUntilMs = null
+          }
+        })
+      }
+      const next = JSON.parse(JSON.stringify(demoExitGuard)) as ExitGuardView
+      exitGuardListeners.forEach((handler) => handler(next))
+      return next
+    },
+    async testDesktopNotification() {},
+    async onExitGuardChanged(handler) {
+      exitGuardListeners.add(handler)
+      return () => exitGuardListeners.delete(handler)
+    },
+
+    // --- R10: Connection Diagnostics & Process Tree ---
+    async connectionDiagnostics(query?: ConnectionDiagnosticsQuery | null): Promise<ConnectionDiagnosticsSnapshotView> {
+      if (!state.kernel_running) {
+        return {
+          supported: false,
+          unsupportedReason: 'kernel_not_running',
+          events: [],
+          total: 0,
+          capacity: 512,
+          circuitBreakers: [],
+        }
+      }
+      if (state.engine !== 'rust') {
+        return {
+          supported: false,
+          unsupportedReason: 'kernel_unsupported',
+          events: [],
+          total: 0,
+          capacity: 512,
+          circuitBreakers: [],
+        }
+      }
+      const readOnly = Boolean(query?.readOnly)
+      return {
+        supported: true,
+        unsupportedReason: null,
+        events: [
+          {
+            id: 1,
+            timestampMs: Date.now() - 8000,
+            diagnosticCode: 'quic_fallback',
+            network: 'udp',
+            host: 'api.anthropic.com',
+            destinationPort: 443,
+            sourcePort: 54321,
+            inboundName: 'tun',
+            processName: 'Cursor',
+            processPath: '/Applications/Cursor.app/Contents/MacOS/Cursor',
+            pid: 4120,
+            rule: 'APP-RULE',
+            target: 'Proxy',
+            matchOrigin: 'direct',
+            lineageChain: [
+              {
+                pid: 4120,
+                creation_time: Date.now() - 3600_000,
+                ppid: 1,
+                name: 'Cursor',
+                image_path: '/Applications/Cursor.app/Contents/MacOS/Cursor',
+                redacted_cmdline: null,
+                cwd: '/Users/dev/project',
+                msix_package_family: null,
+                tombstone: false,
+              },
+            ],
+            detail: 'UDP/443 QUIC dropped to force TCP proxy fallback',
+            attribution: {
+              code: 'quic_fallback',
+              severity: 'info',
+              titleKey: 'connections.diag.quic_fallback.title',
+              descriptionKey: 'connections.diag.quic_fallback.desc',
+              readOnly,
+              fixActions: readOnly
+                ? []
+                : [
+                    {
+                      action: 'create_app_rule',
+                      labelKey: 'connections.fix.create_app_rule',
+                      primary: true,
+                      params: { processName: 'Cursor', allowQuic: 'true' },
+                    },
+                  ],
+            },
+          },
+        ],
+        total: 1,
+        capacity: 512,
+        circuitBreakers: [],
+      }
+    },
+    async processTree(filter?: string | null, onlyWithConnections = false): Promise<ProcessTreeSnapshotView> {
+      if (!state.kernel_running) {
+        return {
+          supported: false,
+          unsupportedReason: 'kernel_not_running',
+          trees: [],
+          totalTrees: 0,
+          totalNodes: 0,
+          truncated: false,
+        }
+      }
+      if (state.engine !== 'rust') {
+        return {
+          supported: false,
+          unsupportedReason: 'kernel_unsupported',
+          trees: [],
+          totalTrees: 0,
+          totalNodes: 0,
+          truncated: false,
+        }
+      }
+      const allTrees = [
+        {
+          pid: 4120,
+          creation_time: Date.now() - 3600_000,
+          ppid: 1,
+          name: 'Cursor',
+          image_path: '/Applications/Cursor.app/Contents/MacOS/Cursor',
+          redacted_cmdline: null,
+          cwd: '/Users/dev/workspace',
+          msix_package_family: null,
+          tombstone: false,
+          origin: 'direct',
+          rule_id: 'cursor-ide',
+          target: 'Proxy',
+          session_id: null,
+          active_connections: 3,
+          top_domains: [
+            ['api.anthropic.com', 18],
+            ['api2.cursor.sh', 12],
+          ] as [string, number][],
+          children: [
+            {
+              pid: 4821,
+              creation_time: Date.now() - 1200_000,
+              ppid: 4120,
+              name: 'node',
+              image_path: '/usr/local/bin/node',
+              redacted_cmdline: 'node mcp-server.js --token ***',
+              cwd: '/Users/dev/workspace',
+              msix_package_family: null,
+              tombstone: false,
+              origin: 'parent',
+              rule_id: 'cursor-ide',
+              target: 'Proxy',
+              session_id: null,
+              active_connections: 2,
+              top_domains: [
+                ['registry.npmjs.org', 9],
+                ['api.github.com', 4],
+              ] as [string, number][],
+              children: [],
+            },
+          ],
+        },
+        {
+          pid: 5102,
+          creation_time: Date.now() - 900_000,
+          ppid: 1,
+          name: 'claude',
+          image_path: '/usr/local/bin/claude',
+          redacted_cmdline: 'claude --model sonnet',
+          cwd: '/Users/dev/workspace',
+          msix_package_family: null,
+          tombstone: false,
+          origin: 'shim',
+          rule_id: null,
+          target: 'Proxy',
+          session_id: 'shim-claude-1',
+          active_connections: 1,
+          top_domains: [['api.anthropic.com', 7]] as [string, number][],
+          children: [],
+        },
+      ]
+      const filtered = allTrees.filter((tree) => {
+        if (onlyWithConnections && tree.active_connections === 0 && tree.children.every((c) => c.active_connections === 0)) {
+          return false
+        }
+        if (filter === 'cli_shim') {
+          return tree.origin === 'cli' || tree.origin === 'shim' || Boolean(tree.session_id)
+        }
+        if (filter === 'managed') {
+          return Boolean(tree.rule_id || tree.session_id)
+        }
+        return true
+      })
+      return {
+        supported: true,
+        unsupportedReason: null,
+        trees: filtered,
+        totalTrees: filtered.length,
+        totalNodes: filtered.reduce((sum, t) => sum + 1 + t.children.length, 0),
+        truncated: false,
+      }
+    },
+
+    // --- R12: Sanitized Plaintext Export & Restore Journal ---
+    async exportSanitizedPlaintext(): Promise<string | null> {
+      return null
+    },
+    async restoreJournalStatus(): Promise<RestoreJournal | null> {
+      return demoRestoreJournal
+    },
+
+    // --- R6: CLI Shims ---
+    async getCliShims(): Promise<CliShimsConfig> {
+      return JSON.parse(JSON.stringify(demoCliShims))
+    },
+    async setCliShims(config: CliShimsConfig): Promise<CliShimsConfig> {
+      demoCliShims = normalizeCliShimsConfig(config)
+      const next = JSON.parse(JSON.stringify(demoCliShims)) as CliShimsConfig
+      cliShimsListeners.forEach((handler) => handler(next))
+      markSyncDirty()
+      return next
+    },
+    async onCliShimsChanged(handler) {
+      cliShimsListeners.add(handler)
+      return () => cliShimsListeners.delete(handler)
+    },
+
+    // --- R11: MCP Server & Interactive Confirmation ---
+    async mcpStatus(): Promise<McpStatusView> {
+      return JSON.parse(JSON.stringify(demoMcpStatus))
+    },
+    async setMcpConfig(config: McpConfigUpdate): Promise<McpStatusView> {
+      const port = config.httpPort && config.httpPort >= 1024 && config.httpPort <= 65535
+        ? Math.trunc(config.httpPort)
+        : demoMcpStatus.httpPort
+      const httpEnabled = config.httpEnabled ?? demoMcpStatus.httpEnabled
+      demoMcpStatus = {
+        ...demoMcpStatus,
+        stdioEnabled: config.stdioEnabled ?? demoMcpStatus.stdioEnabled,
+        httpEnabled,
+        httpRunning: httpEnabled,
+        httpPort: port,
+        httpListenAddr: `127.0.0.1:${port}`,
+        httpEndpointUrl: `http://127.0.0.1:${port}/mcp`,
+        permissionTier: config.permissionTier ?? demoMcpStatus.permissionTier,
+        confirmTimeoutSecs: config.confirmTimeoutSecs ?? demoMcpStatus.confirmTimeoutSecs,
+        hasToken: true,
+        tokenMasked: 'blw_****demo',
+        httpClientConfigMasked: {
+          mcpServers: {
+            billow: {
+              url: `http://127.0.0.1:${port}/mcp`,
+              headers: { Authorization: 'Bearer blw_****demo' },
+            },
+          },
+        },
+      }
+      const next = JSON.parse(JSON.stringify(demoMcpStatus)) as McpStatusView
+      mcpStatusListeners.forEach((handler) => handler(next))
+      markSyncDirty()
+      return next
+    },
+    async mcpResetToken(): Promise<McpTokenResetView> {
+      demoMcpToken = `blw_${Math.random().toString(16).slice(2).padEnd(64, '0').slice(0, 64)}`
+      const masked = `blw_****${demoMcpToken.slice(-4)}`
+      demoMcpStatus = {
+        ...demoMcpStatus,
+        hasToken: true,
+        tokenMasked: masked,
+        httpClientConfigMasked: {
+          mcpServers: {
+            billow: {
+              url: demoMcpStatus.httpEndpointUrl,
+              headers: { Authorization: `Bearer ${masked}` },
+            },
+          },
+        },
+      }
+      const next = JSON.parse(JSON.stringify(demoMcpStatus)) as McpStatusView
+      mcpStatusListeners.forEach((handler) => handler(next))
+      return {
+        token: demoMcpToken,
+        tokenMasked: masked,
+        httpEndpointUrl: demoMcpStatus.httpEndpointUrl,
+        httpClientConfig: {
+          mcpServers: {
+            billow: {
+              url: demoMcpStatus.httpEndpointUrl,
+              headers: { Authorization: `Bearer ${demoMcpToken}` },
+            },
+          },
+        },
+        status: next,
+      }
+    },
+    async mcpAuditLogs(limit?: number | null): Promise<McpAuditEntry[]> {
+      return demoMcpAudit.slice(0, limit ?? 100)
+    },
+    async mcpRespondConfirmation(requestId: string, approved: boolean): Promise<boolean> {
+      const req = demoPendingConfirms.get(requestId)
+      if (!req) return false
+      demoPendingConfirms.delete(requestId)
+      demoMcpAudit.unshift({
+        timestampMs: Date.now(),
+        transport: req.transport,
+        clientName: req.clientName,
+        tool: req.tool,
+        tier: 'full_ops',
+        decision: approved ? 'approved' : 'denied_by_user',
+        redactedArgs: req.redactedArgs,
+        durationMs: 12,
+        error: approved ? null : 'denied_by_user',
+      })
+      return true
+    },
+    async mcpPendingConfirmations(): Promise<McpConfirmRequest[]> {
+      return Array.from(demoPendingConfirms.values())
+    },
+    async onMcpStatusChanged(handler) {
+      mcpStatusListeners.add(handler)
+      return () => mcpStatusListeners.delete(handler)
+    },
+    async onMcpConfirmRequest(handler) {
+      mcpConfirmListeners.add(handler)
+      return () => mcpConfirmListeners.delete(handler)
     },
   }
 }
