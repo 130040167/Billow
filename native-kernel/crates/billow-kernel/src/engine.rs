@@ -4434,6 +4434,10 @@ async fn serve_udp_associate_inner(
     // client_udp fixes the sender. Keep a bounded set of recently observed
     // destinations for interleaved datagrams; allocate only on actual lookup.
     let mut process_owners: Option<lru::LruCache<outbound::Target, OwnerObservation>> = None;
+    // Keep a single pinned idle timer across UDP packets and only re-arm when
+    // it expires rather than touching the timer wheel on every datagram.
+    let mut idle_armed = client_state.idle_deadline;
+    let mut idle_timer = std::pin::pin!(tokio::time::sleep_until(idle_armed));
     'associate: loop {
         if let Some(route) = udp.pinned() {
             if !route.flow.is_current() {
@@ -4460,17 +4464,29 @@ async fn serve_udp_associate_inner(
             }
             client_state.retiring = None;
         }
+        if client_state.idle_deadline < idle_armed {
+            idle_armed = client_state.idle_deadline;
+            idle_timer.as_mut().reset(idle_armed);
+        }
         let event = tokio::select! {
             biased;
-            _ = tokio::time::sleep_until(client_state.idle_deadline) => {
+            _ = &mut idle_timer => {
+                let now = tokio::time::Instant::now();
+                if client_state.idle_deadline > now {
+                    idle_armed = client_state.idle_deadline;
+                    idle_timer.as_mut().reset(idle_armed);
+                    continue;
+                }
                 let newest_reply = udp.pinned().map(|route| &route.last_reply).into_iter()
                     .chain(pinned_tasks.values().map(|task| &task.last_reply))
                     .filter_map(|last| *last.lock().unwrap_or_else(|error| error.into_inner()))
                     .chain(connections.last_reply)
                     .max();
                 if let Some(next) = newest_reply.map(|at| at + limits.udp_idle_timeout) {
-                    if next > tokio::time::Instant::now() {
+                    if next > now {
                         client_state.idle_deadline = next;
+                        idle_armed = next;
+                        idle_timer.as_mut().reset(idle_armed);
                         continue;
                     }
                 }
@@ -6154,13 +6170,57 @@ async fn finish_relay(
     }
 }
 
+/// Align long-backoff Darwin retry timers onto a shared per-runtime grid so
+/// hundreds of idle connections coalesce into a single OS wakeup.
+#[cfg(target_os = "macos")]
+fn coalesced_retry_deadline(now: tokio::time::Instant, interval: Duration) -> tokio::time::Instant {
+    const COALESCE_FROM: Duration = Duration::from_secs(1);
+    if interval < COALESCE_FROM {
+        return now + interval;
+    }
+    let id = tokio::runtime::Handle::current().id();
+    thread_local! {
+        static LOCAL_EPOCH: std::cell::Cell<Option<(tokio::runtime::Id, tokio::time::Instant)>> =
+            const { std::cell::Cell::new(None) };
+    }
+    let epoch = LOCAL_EPOCH.with(|cell| {
+        if let Some((cached_id, epoch)) = cell.get() {
+            if cached_id == id {
+                return epoch;
+            }
+        }
+        static EPOCHS: OnceLock<Mutex<Vec<(tokio::runtime::Id, tokio::time::Instant)>>> =
+            OnceLock::new();
+        let mut table = EPOCHS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let epoch = if let Some(&(_, epoch)) = table.iter().find(|(entry_id, _)| *entry_id == id) {
+            epoch
+        } else {
+            if table.len() >= 8 {
+                table.remove(0);
+            }
+            table.push((id, now));
+            now
+        };
+        cell.set(Some((id, epoch)));
+        epoch
+    });
+    let step_ms = interval.as_millis() as u64;
+    let elapsed_ms = now.saturating_duration_since(epoch).as_millis() as u64;
+    let next_ms = (elapsed_ms / step_ms + 1) * step_ms;
+    epoch + Duration::from_millis(next_ms)
+}
+
 /// Darwin reads have occasionally missed a reactor wake while the peer
-/// suite runs. Keep a fast first retry and a bounded fallback. Normal I/O
-/// wakes the original future immediately, even during the longest backoff.
+/// suite runs. Keep a fast first retry and a bounded, coalesced fallback.
+/// Normal I/O wakes the original future immediately, even during the longest
+/// backoff.
 #[cfg(target_os = "macos")]
 async fn with_relay_read_retry<F: Future>(read: F) -> F::Output {
     const MAX: Duration = Duration::from_secs(4);
-    let mut interval = Duration::from_millis(1);
+    let mut interval = Duration::from_millis(4);
     tokio::pin!(read);
     let mut timer = std::pin::pin!(None::<tokio::time::Sleep>);
     poll_fn(|cx| {
@@ -6175,7 +6235,8 @@ async fn with_relay_read_retry<F: Future>(read: F) -> F::Output {
         // Poll again after reset to register this task for the next retry.
         while sleep.as_mut().poll(cx).is_ready() {
             interval = (interval * 4).min(MAX);
-            sleep.as_mut().reset(tokio::time::Instant::now() + interval);
+            let deadline = coalesced_retry_deadline(tokio::time::Instant::now(), interval);
+            sleep.as_mut().reset(deadline);
         }
         Poll::Pending
     }).await
@@ -6212,6 +6273,21 @@ async fn relay_wakes_on_data_and_half_close_during_long_backoff() {
     peer.shutdown().await.unwrap();
     let data = tokio::time::timeout(Duration::from_millis(10), reader).await.unwrap().unwrap();
     assert_eq!(data, b"resume");
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test(start_paused = true)]
+async fn long_backoff_retries_coalesce_onto_shared_runtime_grid() {
+    let base = tokio::time::Instant::now();
+    // Anchor epoch at `base`, then check two later staggered timestamps.
+    let _ = coalesced_retry_deadline(base, Duration::from_secs(4));
+    let t1 = base + Duration::from_millis(300);
+    let t2 = base + Duration::from_millis(2100);
+    let first = coalesced_retry_deadline(t1, Duration::from_secs(4));
+    let second = coalesced_retry_deadline(t2, Duration::from_secs(4));
+    assert_eq!(first, second);
+    assert!(first > t2);
+    assert!(first <= t1 + Duration::from_secs(4));
 }
 
 thread_local! {

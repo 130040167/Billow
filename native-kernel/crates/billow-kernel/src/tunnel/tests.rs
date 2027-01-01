@@ -152,6 +152,33 @@ fn ready_uploads_validate_each_packet_and_flush_before_control_segments() {
     tunnel.stop();
 }
 
+#[test]
+fn cumulative_pure_acks_coalesce_while_duplicate_acks_stay_distinct() {
+    let tunnel = test_tunnel(TunnelOptions::default());
+    let key = FlowKey {
+        proto: ipstack::IPPROTO_TCP,
+        src: "198.18.0.2:51001".parse().unwrap(),
+        dst: "192.0.2.42:443".parse().unwrap(),
+    };
+    let (sender, rx) = mpsc::channel(32);
+    tunnel.inner.tcp.lock().unwrap().insert(key, TcpFlowEntry { id: 0, sender });
+    let ack = |ack_num| build_tcp_packet(
+        key.src.ip(), key.dst.ip(), key.src.port(), key.dst.port(),
+        10, ack_num, FLAG_ACK, 8192, None, &[], HOP_LIMIT,
+    ).unwrap();
+    let mut batch = IngressBatch::default();
+    for ack_num in [1000, 2460, 3920, 5380] {
+        assert_eq!(tunnel.ingest_batch_packet(&ack(ack_num), None, &mut batch), Ingest::Accepted);
+    }
+    // Three duplicate ACKs for 5380 must not be collapsed into one.
+    for _ in 0..3 {
+        assert_eq!(tunnel.ingest_batch_packet(&ack(5380), None, &mut batch), Ingest::Accepted);
+    }
+    batch.flush();
+    assert_eq!(rx.len(), 4);
+    tunnel.stop();
+}
+
 fn ipv4(src: [u8; 4], dst: [u8; 4], protocol: u8, payload: &[u8]) -> Vec<u8> {
     ipstack::build_packet(IpAddr::from(src), IpAddr::from(dst), protocol, payload, 64)
         .expect("packet builds")

@@ -7,10 +7,11 @@
 //! packets (counted) instead of growing memory (R3/R4). This is the same shape
 //! Android's inherited-fd pump uses; both entries share it.
 
+use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -39,13 +40,119 @@ pub struct PumpStats {
     pub write_errors: u64,
 }
 
+struct EgressQueue {
+    packets: Mutex<EgressBuffer>,
+    ready: Condvar,
+    capacity: usize,
+    data_limit: usize,
+    low_water: usize,
+    /// Total packets either queued, being written by the writer thread, or in
+    /// flight on a direct single-packet write.
+    queued: AtomicUsize,
+    space_available: Arc<tokio::sync::Notify>,
+}
+
+struct EgressBuffer {
+    ring: VecDeque<Vec<u8>>,
+    closed: bool,
+}
+
+impl EgressQueue {
+    fn new(capacity: usize, space_available: Arc<tokio::sync::Notify>) -> Self {
+        let capacity = capacity.max(1);
+        let (data_limit, low_water) = egress_watermarks(capacity);
+        Self {
+            packets: Mutex::new(EgressBuffer {
+                ring: VecDeque::new(),
+                closed: false,
+            }),
+            ready: Condvar::new(),
+            capacity,
+            data_limit,
+            low_water,
+            queued: AtomicUsize::new(0),
+            space_available,
+        }
+    }
+
+    fn close(&self) {
+        let mut buffer = self.packets.lock().unwrap_or_else(|e| e.into_inner());
+        if !buffer.closed {
+            buffer.closed = true;
+            self.ready.notify_one();
+        }
+    }
+
+    fn push_one(&self, packet: Vec<u8>) -> bool {
+        let mut buffer = self.packets.lock().unwrap_or_else(|e| e.into_inner());
+        if buffer.closed || buffer.ring.len() >= self.capacity {
+            return false;
+        }
+        let was_empty = buffer.ring.is_empty();
+        buffer.ring.push_back(packet);
+        if was_empty {
+            self.ready.notify_one();
+        }
+        true
+    }
+
+    fn push_batch(&self, packets: &mut [Vec<u8>]) -> (usize, usize, usize) {
+        let mut buffer = self.packets.lock().unwrap_or_else(|e| e.into_inner());
+        if buffer.closed {
+            return (0, 0, packets.len());
+        }
+        let was_empty = buffer.ring.is_empty();
+        let mut accepted = 0;
+        let mut bytes = 0;
+        let mut dropped = 0;
+        for packet in packets {
+            if packet.is_empty() {
+                continue;
+            }
+            if buffer.ring.len() < self.capacity {
+                bytes += packet.len();
+                buffer.ring.push_back(std::mem::take(packet));
+                accepted += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+        if accepted > 0 {
+            self.queued.fetch_add(accepted, Ordering::AcqRel);
+            if was_empty {
+                self.ready.notify_one();
+            }
+        }
+        (accepted, bytes, dropped)
+    }
+
+    fn take_batch(&self, out: &mut Vec<Vec<u8>>, limit: usize) -> bool {
+        let mut buffer = self.packets.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if !buffer.ring.is_empty() {
+                let count = buffer.ring.len().min(limit);
+                out.extend(buffer.ring.drain(..count));
+                return true;
+            }
+            if buffer.closed {
+                return false;
+            }
+            buffer = self.ready.wait(buffer).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn release_slot(&self) {
+        let prev = self.queued.fetch_sub(1, Ordering::AcqRel);
+        if prev == self.data_limit || prev == self.low_water + 1 {
+            self.space_available.notify_waiters();
+        }
+    }
+}
+
 struct DeviceSink {
     stop: std::sync::Weak<Shutdown>,
-    tx: SyncSender<Vec<u8>>,
+    egress: Arc<EgressQueue>,
     counters: Arc<PumpCounters>,
-    queued: Arc<AtomicUsize>,
-    data_limit: usize,
-    space_available: Arc<tokio::sync::Notify>,
 }
 
 fn egress_watermarks(capacity: usize) -> (usize, usize) {
@@ -61,48 +168,34 @@ fn egress_watermarks(capacity: usize) -> (usize, usize) {
 
 impl PacketSink for DeviceSink {
     fn emit_batch(&self, packets: &mut [Vec<u8>]) -> (usize, usize) {
-        // Keep bulk writes on the writer thread, parallel with packet assembly.
-        let single = packets.len() == 1;
-        let mut accepted = (0, 0);
-        for packet in packets {
-            let len = packet.len();
-            if self.send(std::mem::take(packet), single) {
-                accepted.0 += 1;
-                accepted.1 += len;
-            }
+        if let [single] = packets {
+            let len = single.len();
+            return if self.send_single(std::mem::take(single)) {
+                (1, len)
+            } else {
+                (0, 0)
+            };
         }
-        accepted
+        // Keep bulk writes on the writer thread under one queue lock,
+        // parallel with packet assembly.
+        let (accepted, bytes, dropped) = self.egress.push_batch(packets);
+        if dropped > 0 {
+            self.counters.dropped.fetch_add(dropped as u64, Ordering::Relaxed);
+        }
+        (accepted, bytes)
     }
 
     fn emit(&self, packet: &[u8]) -> bool {
-        self.emit_owned(packet.to_vec())
-    }
-
-    fn emit_owned(&self, packet: Vec<u8>) -> bool {
-        self.send(packet, true)
-    }
-
-    fn available_data_slots(&self) -> usize {
-        self.data_limit.saturating_sub(self.queued.load(Ordering::Acquire))
-    }
-
-    fn capacity_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
-        Some(self.space_available.clone())
-    }
-}
-
-impl DeviceSink {
-    fn send(&self, packet: Vec<u8>, single: bool) -> bool {
         if packet.is_empty() {
             return false;
         }
-        let previous = self.queued.fetch_add(1, Ordering::AcqRel);
-        if single && previous == 0 {
+        let previous = self.egress.queued.fetch_add(1, Ordering::AcqRel);
+        if previous == 0 {
             if let Some(stop) = self.stop.upgrade().filter(|stop| !stop.requested()) {
-                match stop.device.try_write_packet(&packet) {
+                match stop.device.try_write_packet(packet) {
                     Ok(true) => {
                         self.counters.written.fetch_add(1, Ordering::Relaxed);
-                        self.release_slot();
+                        self.release_single_slot();
                         return true;
                     }
                     Ok(false) => {}
@@ -110,25 +203,73 @@ impl DeviceSink {
                         self.counters.write_errors.fetch_add(1, Ordering::Relaxed);
                         tracing::warn!(%error, "desktop TUN write failed; stopping the pump");
                         stop.signal(true);
-                        self.release_slot();
+                        self.release_single_slot();
                         return false;
                     }
                 }
             }
         }
-        match self.tx.try_send(packet) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                self.release_slot();
-                self.counters.dropped.fetch_add(1, Ordering::Relaxed);
-                false
-            }
+        if self.egress.push_one(packet.to_vec()) {
+            true
+        } else {
+            self.release_single_slot();
+            self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            false
         }
     }
 
-    fn release_slot(&self) {
-        if self.queued.fetch_sub(1, Ordering::AcqRel) == self.data_limit {
-            self.space_available.notify_waiters();
+    fn emit_owned(&self, packet: Vec<u8>) -> bool {
+        self.send_single(packet)
+    }
+
+    fn available_data_slots(&self) -> usize {
+        self.egress
+            .data_limit
+            .saturating_sub(self.egress.queued.load(Ordering::Acquire))
+    }
+
+    fn capacity_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(self.egress.space_available.clone())
+    }
+}
+
+impl DeviceSink {
+    fn send_single(&self, packet: Vec<u8>) -> bool {
+        if packet.is_empty() {
+            return false;
+        }
+        let previous = self.egress.queued.fetch_add(1, Ordering::AcqRel);
+        if previous == 0 {
+            if let Some(stop) = self.stop.upgrade().filter(|stop| !stop.requested()) {
+                match stop.device.try_write_packet(&packet) {
+                    Ok(true) => {
+                        self.counters.written.fetch_add(1, Ordering::Relaxed);
+                        self.release_single_slot();
+                        return true;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.counters.write_errors.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(%error, "desktop TUN write failed; stopping the pump");
+                        stop.signal(true);
+                        self.release_single_slot();
+                        return false;
+                    }
+                }
+            }
+        }
+        if self.egress.push_one(packet) {
+            true
+        } else {
+            self.release_single_slot();
+            self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    fn release_single_slot(&self) {
+        if self.egress.queued.fetch_sub(1, Ordering::AcqRel) == self.egress.data_limit {
+            self.egress.space_available.notify_waiters();
         }
     }
 }
@@ -143,7 +284,7 @@ pub struct Pump {
 
 struct Shutdown {
     requested: AtomicBool,
-    wake_writer: SyncSender<Vec<u8>>,
+    egress: Arc<EgressQueue>,
     space_available: Arc<tokio::sync::Notify>,
     device: Arc<dyn TunDevice>,
     on_failure: Option<Arc<tokio::sync::Notify>>,
@@ -160,9 +301,7 @@ impl Shutdown {
 
     fn signal(&self, failed: bool) {
         if !self.requested.swap(true, Ordering::AcqRel) {
-            // An empty packet only wakes a blocked writer. If the queue is
-            // full, its existing packets already make the writer runnable.
-            let _ = self.wake_writer.try_send(Vec::new());
+            self.egress.close();
             self.space_available.notify_waiters();
             self.device.interrupt_read();
             if failed {
@@ -192,15 +331,12 @@ impl Pump {
         on_failure: Option<Arc<tokio::sync::Notify>>,
     ) -> Result<Pump, String> {
         let counters = Arc::new(PumpCounters::default());
-        let capacity = egress_queue.max(1);
-        let (data_limit, low_water) = egress_watermarks(capacity);
-        let queued = Arc::new(AtomicUsize::new(0));
         let space_available = Arc::new(tokio::sync::Notify::new());
-        let (tx, rx) = sync_channel::<Vec<u8>>(capacity);
+        let egress = Arc::new(EgressQueue::new(egress_queue, space_available.clone()));
         let stop = Arc::new(Shutdown {
             requested: AtomicBool::new(false),
-            wake_writer: tx.clone(),
-            space_available: space_available.clone(),
+            egress: egress.clone(),
+            space_available,
             device,
             on_failure,
         });
@@ -225,13 +361,10 @@ impl Pump {
         let writer = {
             let stop = stop.clone();
             let counters = counters.clone();
-            let queued = queued.clone();
-            let space_available = space_available.clone();
+            let egress = egress.clone();
             std::thread::Builder::new()
                 .name("billow-tun-write".to_string())
-                .spawn(move || {
-                    writer_loop(stop, counters, rx, queued, data_limit, low_water, space_available)
-                })
+                .spawn(move || writer_loop(stop, counters, egress))
         };
         let writer = match writer {
             Ok(handle) => handle,
@@ -243,11 +376,8 @@ impl Pump {
         };
         tunnel.set_sink(Arc::new(DeviceSink {
             stop: Arc::downgrade(&stop),
-            tx,
+            egress,
             counters: counters.clone(),
-            queued,
-            data_limit,
-            space_available,
         }));
         let _ = start_reader.send(());
         Ok(Pump {
@@ -339,40 +469,48 @@ fn reader_loop(
 fn writer_loop(
     stop: Arc<Shutdown>,
     counters: Arc<PumpCounters>,
-    rx: Receiver<Vec<u8>>,
-    queued: Arc<AtomicUsize>,
-    data_limit: usize,
-    low_water: usize,
-    space_available: Arc<tokio::sync::Notify>,
+    egress: Arc<EgressQueue>,
 ) {
-    while let Ok(packet) = rx.recv() {
-        if stop.requested() {
+    let mut batch = Vec::with_capacity(crate::tunnel::EGRESS_BATCH);
+    while egress.take_batch(&mut batch, crate::tunnel::EGRESS_BATCH) {
+        let mut written = 0u64;
+        let mut dropped = 0u64;
+        let mut failed = false;
+        for packet in batch.drain(..) {
+            if stop.requested() {
+                egress.release_slot();
+                failed = true;
+                continue;
+            }
+            // Keep the slot until the write completes so an immediate reply
+            // cannot overtake the last queued packet.
+            let result = stop.device.write_packet(&packet);
+            egress.release_slot();
+            match result {
+                Ok(()) => written += 1,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        || error.kind() == io::ErrorKind::TimedOut =>
+                {
+                    // A full device ring is a counted drop, not a dead device.
+                    dropped += 1;
+                }
+                Err(error) => {
+                    counters.write_errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(%error, "desktop TUN write failed; stopping the pump");
+                    stop.signal(true);
+                    failed = true;
+                }
+            }
+        }
+        if written > 0 {
+            counters.written.fetch_add(written, Ordering::Relaxed);
+        }
+        if dropped > 0 {
+            counters.dropped.fetch_add(dropped, Ordering::Relaxed);
+        }
+        if failed || stop.requested() {
             break;
-        }
-        // Keep the slot until the write completes so an immediate reply
-        // cannot overtake the last queued packet.
-        let result = stop.device.write_packet(&packet);
-        let prev = queued.fetch_sub(1, Ordering::AcqRel);
-        if prev == data_limit || prev == low_water + 1 {
-            space_available.notify_waiters();
-        }
-        match result {
-            Ok(()) => {
-                counters.written.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(error)
-                if error.kind() == io::ErrorKind::WouldBlock
-                    || error.kind() == io::ErrorKind::TimedOut =>
-            {
-                // A full device ring is a counted drop, not a dead device.
-                counters.dropped.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(error) => {
-                counters.write_errors.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(%error, "desktop TUN write failed; stopping the pump");
-                stop.signal(true);
-                break;
-            }
         }
     }
 }
@@ -407,34 +545,32 @@ mod tests {
 
     #[test]
     fn immediate_writes_respect_backlog_capacity_and_device_failure() {
-        let (tx, rx) = sync_channel(2);
+        let space_available = Arc::new(tokio::sync::Notify::new());
+        let egress = Arc::new(EgressQueue::new(2, space_available.clone()));
         let stop = Arc::new(Shutdown {
             requested: AtomicBool::new(false),
-            wake_writer: tx.clone(),
-            space_available: Arc::default(),
+            egress: egress.clone(),
+            space_available,
             device: Arc::new(TestDevice),
             on_failure: None,
         });
         let sink = DeviceSink {
             stop: Arc::downgrade(&stop),
-            tx,
+            egress: egress.clone(),
             counters: Arc::default(),
-            queued: Arc::default(),
-            data_limit: 1,
-            space_available: stop.space_available.clone(),
         };
         assert!(sink.emit(&[1]));
         assert_eq!(sink.counters.written.load(Ordering::Relaxed), 1);
         assert_eq!(sink.available_data_slots(), 1);
-        assert!(rx.try_recv().is_err());
+        assert!(egress.packets.lock().unwrap().ring.is_empty());
         assert!(sink.emit(&[0]));
         assert_eq!(sink.available_data_slots(), 0);
         assert!(sink.emit(&[1]));
         assert!(!sink.emit(&[1]));
         assert_eq!(sink.counters.dropped.load(Ordering::Relaxed), 1);
         for value in [0, 1] {
-            assert_eq!(rx.try_recv().unwrap(), [value]);
-            sink.release_slot();
+            assert_eq!(egress.packets.lock().unwrap().ring.pop_front().unwrap(), [value]);
+            egress.release_slot();
         }
         assert!(!sink.emit(&[2]));
         assert_eq!(sink.counters.write_errors.load(Ordering::Relaxed), 1);

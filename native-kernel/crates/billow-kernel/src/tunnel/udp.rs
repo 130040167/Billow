@@ -807,6 +807,7 @@ async fn association_task_inner(
     let mut resolved_peer = None;
     let idle_limit = inner.udp_idle();
     let mut idle = tokio::time::Instant::now() + idle_limit;
+    let mut idle_timer = std::pin::pin!(tokio::time::sleep_until(idle));
     let mut turns = DatagramTurns::default();
     loop {
         let event = tokio::select! {
@@ -815,7 +816,13 @@ async fn association_task_inner(
                 commands.recv(),
                 forward_reply(&mut transport, &mut buffer, &replies, fake_host.as_deref(), resolved_peer),
             ) => event,
-            _ = tokio::time::sleep_until(idle) => break,
+            _ = &mut idle_timer => {
+                if tokio::time::Instant::now() >= idle {
+                    break;
+                }
+                idle_timer.as_mut().reset(idle);
+                continue;
+            }
         };
         match event {
             DatagramEvent::Reply(reply) => match reply {

@@ -53,7 +53,9 @@ const AUTH_HEADER: usize = 34;
 const HEADER: usize = 7;
 const MAX_FRAME: usize = 0xFF_FF;
 const RECEIVE_BUFFER: usize = MAX_FRAME + 1;
-const WRITE_FRAME: usize = 16 * 1024;
+/// Leave room for the 7-byte frame header so each full PSH frame fits into a
+/// single 16 KiB TLS record instead of spilling a 7-byte runt record.
+const WRITE_FRAME: usize = 16 * 1024 - HEADER;
 const REUSED_STREAM_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_MAX_IDLE_SESSIONS: usize = 16;
 
@@ -411,6 +413,28 @@ impl<W> AsyncWrite for AnytlsStream<W> {
                 return Poll::Ready(Ok(()));
             }
             ready!(this.writes.poll_reserve(cx)).map_err(|_| writer_closed())?;
+            if this.session.is_closed() {
+                this.writes.abort_send();
+                return Poll::Ready(Err(writer_closed()));
+            }
+            // Flush directly on an idle carrier to avoid a oneshot allocation
+            // and cross-task wakeup at the end of every write burst.
+            let direct = this.session.idle_writer.try_lock().ok().and_then(|mut slot| {
+                slot.as_mut().map(|writer| Pin::new(writer).poll_flush(cx))
+            });
+            match direct {
+                Some(Poll::Ready(Ok(()))) => {
+                    this.writes.abort_send();
+                    this.needs_flush = false;
+                    return Poll::Ready(Ok(()));
+                }
+                Some(Poll::Ready(Err(error))) => {
+                    this.session.close();
+                    this.writes.abort_send();
+                    return Poll::Ready(Err(error));
+                }
+                Some(Poll::Pending) | None => {}
+            }
             let (flushed, reply) = oneshot::channel();
             this.writes.send_item(WriteCommand { bytes: Vec::new(), flushed: Some(flushed) })
                 .map_err(|_| writer_closed())?;
@@ -1783,5 +1807,10 @@ mod tests {
             .await.unwrap();
         session.close();
         driver.await.unwrap();
+    }
+
+    #[test]
+    fn write_frame_plus_header_fits_one_tls_record() {
+        assert_eq!(HEADER + WRITE_FRAME, 16 * 1024);
     }
 }

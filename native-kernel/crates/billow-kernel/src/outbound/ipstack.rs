@@ -413,18 +413,64 @@ pub fn build_udp_packet(
 }
 
 /// The RFC 1071 one's-complement sum used by both checksums.
+///
+/// Sums 8-byte native-endian chunks (4-way unrolled) into 64-bit accumulators
+/// and converts the folded result once at the end. RFC 1071 §2(B) guarantees
+/// that summing in native byte order and byte-swapping the final 16-bit fold
+/// produces the exact same big-endian checksum.
 fn checksum_accumulate(parts: &[&[u8]]) -> u32 {
-    let mut sum = 0u32;
-    for bytes in parts {
-        let mut chunks = bytes.chunks_exact(2);
-        for chunk in &mut chunks {
-            sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
-        }
-        if let [last] = chunks.remainder() {
-            sum += u32::from(u16::from_be_bytes([*last, 0]));
-        }
+    let mut sum = 0u64;
+    for &bytes in parts {
+        sum = add_with_carry(sum, checksum_slice_native(bytes));
+    }
+    let folded = fold_u64(sum);
+    u32::from(if cfg!(target_endian = "little") {
+        folded.swap_bytes()
+    } else {
+        folded
+    })
+}
+
+#[inline]
+fn add_with_carry(acc: u64, value: u64) -> u64 {
+    let (sum, carry) = acc.overflowing_add(value);
+    sum + u64::from(carry)
+}
+
+#[inline]
+fn checksum_slice_native(bytes: &[u8]) -> u64 {
+    let mut s0 = 0u64;
+    let mut s1 = 0u64;
+    let mut s2 = 0u64;
+    let mut s3 = 0u64;
+    let mut blocks = bytes.chunks_exact(32);
+    for block in &mut blocks {
+        s0 = add_with_carry(s0, u64::from_ne_bytes(block[0..8].try_into().unwrap()));
+        s1 = add_with_carry(s1, u64::from_ne_bytes(block[8..16].try_into().unwrap()));
+        s2 = add_with_carry(s2, u64::from_ne_bytes(block[16..24].try_into().unwrap()));
+        s3 = add_with_carry(s3, u64::from_ne_bytes(block[24..32].try_into().unwrap()));
+    }
+    let mut sum = add_with_carry(add_with_carry(s0, s1), add_with_carry(s2, s3));
+    let mut words = blocks.remainder().chunks_exact(8);
+    for word in &mut words {
+        sum = add_with_carry(sum, u64::from_ne_bytes(word.try_into().unwrap()));
+    }
+    let mut pairs = words.remainder().chunks_exact(2);
+    for pair in &mut pairs {
+        sum = add_with_carry(sum, u64::from(u16::from_ne_bytes([pair[0], pair[1]])));
+    }
+    if let [last] = pairs.remainder() {
+        sum = add_with_carry(sum, u64::from(u16::from_ne_bytes([*last, 0])));
     }
     sum
+}
+
+#[inline]
+fn fold_u64(mut sum: u64) -> u16 {
+    sum = (sum & 0xffff_ffff) + (sum >> 32);
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum as u16
 }
 
 /// Fold the 32-bit sum to its 16-bit one's-complement value (`0xffff` when the
@@ -673,5 +719,37 @@ mod tests {
             64
         )
         .is_err());
+    }
+
+    #[test]
+    fn fast_checksum_matches_scalar_reference_for_all_lengths_and_carries() {
+        fn scalar_reference(parts: &[&[u8]]) -> u16 {
+            let mut sum = 0u32;
+            for bytes in parts {
+                let mut chunks = bytes.chunks_exact(2);
+                for chunk in &mut chunks {
+                    sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+                }
+                if let [last] = chunks.remainder() {
+                    sum += u32::from(u16::from_be_bytes([*last, 0]));
+                }
+            }
+            !checksum_fold(sum)
+        }
+
+        for len in (0..=129).chain([512, 1459, 1460, 1500, 8959, 8960, 9000]) {
+            let pattern: Vec<u8> = (0..len).map(|i| ((i * 131 + 17) & 0xff) as u8).collect();
+            assert_eq!(checksum16(&pattern), scalar_reference(&[&pattern]), "pattern len={len}");
+            let ones = vec![0xffu8; len];
+            assert_eq!(checksum16(&ones), scalar_reference(&[&ones]), "ones len={len}");
+            let zeros = vec![0x00u8; len];
+            assert_eq!(checksum16(&zeros), scalar_reference(&[&zeros]), "zeros len={len}");
+        }
+        let pseudo_v4 = [198u8, 18, 0, 2, 198, 18, 1, 1, 0, IPPROTO_TCP, 0x23, 0x28];
+        let jumbo = vec![0xffu8; 9000];
+        assert_eq!(
+            !checksum_fold(checksum_accumulate(&[&pseudo_v4, &jumbo])),
+            scalar_reference(&[&pseudo_v4, &jumbo])
+        );
     }
 }

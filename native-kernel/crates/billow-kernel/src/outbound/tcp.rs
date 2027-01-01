@@ -229,7 +229,30 @@ pub(crate) fn build_tcp_packet_with_ws(
     payload: &[u8],
     hop_limit: u8,
 ) -> Result<Vec<u8>, ipstack::IpError> {
-    let segment_len = options_header_len(mss, ws) + payload.len();
+    build_tcp_packet_with_ws_slices(
+        src, dst, src_port, dst_port, seq, ack, flags, window, mss, ws, payload, &[], hop_limit,
+    )
+}
+
+/// Same as [`build_tcp_packet_with_ws`] but gathers a ring-buffer payload from
+/// two slices without allocating an intermediate contiguous buffer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_tcp_packet_with_ws_slices(
+    src: IpAddr,
+    dst: IpAddr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    mss: Option<u16>,
+    ws: Option<u8>,
+    head: &[u8],
+    tail: &[u8],
+    hop_limit: u8,
+) -> Result<Vec<u8>, ipstack::IpError> {
+    let segment_len = options_header_len(mss, ws) + head.len() + tail.len();
     ipstack::build_packet_with(
         src,
         dst,
@@ -237,13 +260,14 @@ pub(crate) fn build_tcp_packet_with_ws(
         segment_len,
         hop_limit,
         |packet| {
-            append_segment(
-                packet, src, dst, src_port, dst_port, seq, ack, flags, window, mss, ws, payload,
+            append_segment_slices(
+                packet, src, dst, src_port, dst_port, seq, ack, flags, window, mss, ws, head, tail,
             );
         },
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn append_segment(
     packet: &mut Vec<u8>,
@@ -258,6 +282,27 @@ fn append_segment(
     mss: Option<u16>,
     ws: Option<u8>,
     payload: &[u8],
+) {
+    append_segment_slices(
+        packet, src, dst, src_port, dst_port, seq, ack, flags, window, mss, ws, payload, &[],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_segment_slices(
+    packet: &mut Vec<u8>,
+    src: IpAddr,
+    dst: IpAddr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    mss: Option<u16>,
+    ws: Option<u8>,
+    head: &[u8],
+    tail: &[u8],
 ) {
     let start = packet.len();
     packet.extend_from_slice(&src_port.to_be_bytes());
@@ -276,7 +321,8 @@ fn append_segment(
         // NOP pad keeps the following data 32-bit aligned.
         packet.extend_from_slice(&[1, 3, 3, shift]);
     }
-    packet.extend_from_slice(payload);
+    packet.extend_from_slice(head);
+    packet.extend_from_slice(tail);
     let segment = &mut packet[start..];
     let checksum = ipstack::transport_checksum(src, dst, ipstack::IPPROTO_TCP, segment);
     segment[16..18].copy_from_slice(&checksum.to_be_bytes());

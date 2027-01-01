@@ -29,7 +29,8 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use crate::outbound::tcp::{
-    build_tcp_packet_with_ws, parse_segment, TcpSegment, FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_RST, FLAG_SYN,
+    build_tcp_packet_with_ws_slices, parse_segment, TcpSegment, FLAG_ACK, FLAG_FIN, FLAG_PSH,
+    FLAG_RST, FLAG_SYN,
 };
 
 /// Default per-flow window: bytes the application may queue for transmission.
@@ -105,11 +106,12 @@ pub struct ServerConfig {
 }
 
 /// One segment sent and not cumulatively acknowledged.
+/// Data bytes stay in `ServerTcp::send_queue` until cumulatively acknowledged,
+/// avoiding a per-segment heap allocation and extra copy on the download path.
 struct Sent {
     seq: u32,
     flags: u8,
     len: usize,
-    payload: Vec<u8>,
     mss: Option<u16>,
     sent_at: Instant,
     // A partial ACK restarts the retry budget but cannot make a retransmitted
@@ -148,13 +150,35 @@ impl IncomingSegment {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn append(&mut self, next: &TcpSegment<'_>) -> bool {
+        self.append_with_hint(next, 1)
+    }
+
+    pub(super) fn append_with_hint(&mut self, next: &TcpSegment<'_>, remaining: usize) -> bool {
+        if self.flags == FLAG_ACK
+            && next.flags == FLAG_ACK
+            && self.payload.is_empty()
+            && next.payload.is_empty()
+            && self.seq == next.seq
+            && seq_after(next.ack, self.ack)
+        {
+            // Strictly advancing pure ACK supersedes the previous cumulative ACK
+            // in the same device burst, while preserving duplicate ACKs for fast retransmit.
+            self.ack = next.ack;
+            self.window = next.window;
+            return true;
+        }
         if self.flags != FLAG_ACK || next.flags & !FLAG_PSH != FLAG_ACK
             || self.stride == 0 || self.stride != next.payload.len()
             || self.seq.wrapping_add(self.payload.len() as u32) != next.seq
             || self.ack != next.ack || self.window != next.window
         {
             return false;
+        }
+        if self.payload.len() == self.stride && remaining > 1 {
+            // Reserve once when a second segment confirms an upload burst.
+            self.payload.reserve(self.stride * remaining);
         }
         self.flags = next.flags;
         self.payload.extend_from_slice(next.payload);
@@ -181,7 +205,9 @@ pub struct ServerTcp {
     snd_wl1: u32,
     snd_wl2: u32,
     rcv_nxt: u32,
+    /// Holds unacked data bytes at `0..unacked_data` followed by unsent data bytes.
     send_queue: VecDeque<u8>,
+    unacked_data: usize,
     unacked: VecDeque<Sent>,
     head_retries: u32,
     received: VecDeque<Vec<u8>>,
@@ -256,6 +282,7 @@ impl ServerTcp {
             snd_wl2: 0,
             rcv_nxt: syn.seq.wrapping_add(1),
             send_queue: VecDeque::new(),
+            unacked_data: 0,
             unacked: VecDeque::new(),
             head_retries: 0,
             received: VecDeque::new(),
@@ -333,6 +360,26 @@ impl ServerTcp {
         self.send_capacity() > 0
     }
 
+    #[inline]
+    fn unsent_len(&self) -> usize {
+        self.send_queue.len() - self.unacked_data
+    }
+
+    fn send_queue_slices(&self, offset: usize, len: usize) -> (&[u8], &[u8]) {
+        if len == 0 {
+            return (&[], &[]);
+        }
+        let (front, back) = self.send_queue.as_slices();
+        if offset >= front.len() {
+            let back_off = offset - front.len();
+            (&back[back_off..back_off + len], &[])
+        } else {
+            let head_len = (front.len() - offset).min(len);
+            let tail_len = len - head_len;
+            (&front[offset..offset + head_len], &back[..tail_len])
+        }
+    }
+
     pub(super) fn send_capacity(&self) -> usize {
         if self.error.is_none()
             && matches!(
@@ -341,10 +388,11 @@ impl ServerTcp {
             )
             && !self.app_shutdown
         {
+            let unsent = self.unsent_len();
             let (limit, inflight) = self.buffer_limit.map_or((self.window, 0), |limit| {
                 (limit, self.snd_nxt.wrapping_sub(self.snd_una) as usize)
             });
-            limit.saturating_sub(self.send_queue.len() + inflight)
+            limit.saturating_sub(unsent + inflight)
         } else {
             0
         }
@@ -359,7 +407,7 @@ impl ServerTcp {
         if queued + accepted > capacity {
             // Geometric growth can otherwise allocate nearly twice the
             // configured send limit when a nearly full queue grows once.
-            let limit = self.buffer_limit.unwrap_or(self.window);
+            let limit = self.buffer_limit.unwrap_or_else(|| self.window.saturating_add(self.unacked_data));
             let next = capacity.saturating_mul(2).max(8).max(queued + accepted).min(limit);
             self.send_queue.reserve_exact(next - queued);
         }
@@ -383,6 +431,7 @@ impl ServerTcp {
             self.state = ServerState::Closed;
             self.unacked.clear();
             self.send_queue.clear();
+            self.unacked_data = 0;
             self.received.clear();
             self.buffered = 0;
         }
@@ -531,6 +580,12 @@ impl ServerTcp {
             return;
         }
         if seq_after(segment.ack, self.snd_una) {
+            let advance = segment.ack.wrapping_sub(self.snd_una) as usize;
+            let acked_data = advance.min(self.unacked_data);
+            if acked_data > 0 {
+                self.send_queue.drain(..acked_data);
+                self.unacked_data -= acked_data;
+            }
             self.snd_una = segment.ack;
             let mut rtt_sample = None;
             while let Some(front) = self.unacked.front() {
@@ -750,11 +805,17 @@ impl ServerTcp {
         front.retransmitted = true;
         self.head_retries = retransmits;
         let front = &self.unacked[0];
-        // A partial ACK can split a data segment. Keep the original storage
-        // until the entire segment is acknowledged, and retransmit its tail.
-        let acknowledged = self.snd_una.wrapping_sub(front.seq) as usize;
-        let packet = self.packet(
-            self.snd_una, self.rcv_nxt, front.flags, front.mss, &front.payload[acknowledged..],
+        let (head, tail) = if front.flags & (FLAG_SYN | FLAG_FIN) != 0 {
+            (&[][..], &[][..])
+        } else {
+            // A partial ACK already drained the acknowledged prefix from
+            // `send_queue`, so the remaining tail sits at index 0.
+            let acknowledged = self.snd_una.wrapping_sub(front.seq) as usize;
+            let remaining = front.len.saturating_sub(acknowledged);
+            self.send_queue_slices(0, remaining)
+        };
+        let packet = self.packet_slices(
+            self.snd_una, self.rcv_nxt, front.flags, front.mss, head, tail,
         );
         self.outbox.push_back(packet);
     }
@@ -771,8 +832,9 @@ impl ServerTcp {
         {
             return false;
         }
-        let fin_due = self.app_shutdown && self.send_queue.is_empty() && !self.fin_sent;
-        if self.send_queue.is_empty() && !fin_due {
+        let unsent = self.unsent_len();
+        let fin_due = self.app_shutdown && unsent == 0 && !self.fin_sent;
+        if unsent == 0 && !fin_due {
             return false;
         }
         let inflight = self.snd_nxt.wrapping_sub(self.snd_una) as usize;
@@ -812,7 +874,6 @@ impl ServerTcp {
                 seq,
                 flags: FLAG_SYN | FLAG_ACK,
                 len: 1,
-                payload: Vec::new(),
                 mss: Some(self.cfg.mss),
                 sent_at: now,
                 retransmitted: false,
@@ -833,28 +894,22 @@ impl ServerTcp {
         ) && self.error.is_none();
         let inflight = self.snd_nxt.wrapping_sub(self.snd_una) as usize;
         let allowed = (self.snd_wnd as usize).saturating_sub(inflight);
+        let unsent = self.unsent_len();
         if can_send {
-            let count = self
-                .send_queue
-                .len()
+            let count = unsent
                 .min(usize::from(self.snd_mss))
                 .min(allowed);
             if count > 0 {
-                // Copy the contiguous halves; collecting a byte drain is a
-                // per-byte loop on the hottest download path.
-                let mut payload = Vec::with_capacity(count);
-                let (front, back) = self.send_queue.as_slices();
-                let head = front.len().min(count);
-                payload.extend_from_slice(&front[..head]);
-                payload.extend_from_slice(&back[..count - head]);
-                self.send_queue.drain(..count);
+                // Copy directly from the ring buffer's slices into the wire
+                // packet and retain the bytes in `send_queue` until ACKed.
+                let (head, tail) = self.send_queue_slices(self.unacked_data, count);
                 let seq = self.snd_nxt;
-                let packet = self.packet(seq, self.rcv_nxt, FLAG_ACK | FLAG_PSH, None, &payload);
+                let packet = self.packet_slices(seq, self.rcv_nxt, FLAG_ACK | FLAG_PSH, None, head, tail);
+                self.unacked_data += count;
                 self.unacked.push_back(Sent {
                     seq,
                     flags: FLAG_ACK | FLAG_PSH,
                     len: count,
-                    payload,
                     mss: None,
                     sent_at: now,
                     retransmitted: false,
@@ -863,7 +918,7 @@ impl ServerTcp {
                 return Some(packet);
             }
         }
-        let fin_due = can_send && self.app_shutdown && self.send_queue.is_empty() && !self.fin_sent;
+        let fin_due = can_send && self.app_shutdown && unsent == 0 && !self.fin_sent;
         if fin_due && allowed > 0 {
             let seq = self.snd_nxt;
             let packet = self.packet(seq, self.rcv_nxt, FLAG_FIN | FLAG_ACK, None, &[]);
@@ -872,7 +927,6 @@ impl ServerTcp {
                 seq,
                 flags: FLAG_FIN | FLAG_ACK,
                 len: 1,
-                payload: Vec::new(),
                 mss: None,
                 sent_at: now,
                 retransmitted: false,
@@ -886,7 +940,7 @@ impl ServerTcp {
             return Some(packet);
         }
         if can_send && self.snd_wnd == 0 && inflight == 0
-            && (!self.send_queue.is_empty() || fin_due)
+            && (unsent > 0 || fin_due)
         {
             self.window_probe.get_or_insert(now + self.window_probe_interval);
         }
@@ -919,8 +973,20 @@ impl ServerTcp {
     }
 
     fn packet(&self, seq: u32, ack: u32, flags: u8, mss: Option<u16>, payload: &[u8]) -> Vec<u8> {
+        self.packet_slices(seq, ack, flags, mss, payload, &[])
+    }
+
+    fn packet_slices(
+        &self,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        mss: Option<u16>,
+        head: &[u8],
+        tail: &[u8],
+    ) -> Vec<u8> {
         let syn = flags & FLAG_SYN != 0;
-        build_tcp_packet_with_ws(
+        build_tcp_packet_with_ws_slices(
             self.cfg.local,
             self.cfg.remote,
             self.cfg.local_port,
@@ -931,7 +997,8 @@ impl ServerTcp {
             self.advertised_window(syn),
             mss,
             self.scale.filter(|_| syn).map(|(_, ours)| ours),
-            payload,
+            head,
+            tail,
             self.cfg.hop_limit,
         )
         .unwrap_or_default()
@@ -1388,10 +1455,10 @@ mod tests {
         };
         let first_end = connection.snd_nxt;
         connection.on_segment(ack(first_end), now);
-        assert_eq!(connection.send_queue.capacity(), SEND_BUFFER);
+        assert!(connection.send_queue.capacity() <= SEND_BUFFER + usize::from(config().mss));
         while connection.poll_transmit(now).is_some() {}
-        assert!(connection.send_queue.is_empty());
-        assert_eq!(connection.send_queue.capacity(), SEND_BUFFER);
+        assert_eq!(connection.unsent_len(), 0);
+        assert!(connection.send_queue.capacity() <= SEND_BUFFER + usize::from(config().mss));
         let end = connection.snd_nxt;
         connection.on_segment(ack(end), now);
         assert_eq!(connection.send_queue.capacity(), 0);

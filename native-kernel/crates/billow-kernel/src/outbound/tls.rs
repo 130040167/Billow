@@ -15,8 +15,9 @@
 //! thread, and a kernel merges it with its own anchors on the first TLS use,
 //! so neither a start nor a reload waits for it before listening.
 
+use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{EchMode, WebPkiServerVerifier};
@@ -60,17 +61,40 @@ pub fn known_client_fingerprint(name: &str) -> bool {
 
 /// Provider with the client-fingerprint approximation applied.
 fn provider_for(fingerprint: Option<&str>) -> Arc<CryptoProvider> {
-    let mut base = ring::default_provider();
-    if let Some(name) = fingerprint {
-        if known_client_fingerprint(name) {
-            base.kx_groups.retain(|group| {
-                group.name() == rustls::NamedGroup::X25519
-                    || group.name() == rustls::NamedGroup::secp256r1
-            });
-        }
+    static DEFAULT: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    static FINGERPRINT: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    if fingerprint.is_some_and(known_client_fingerprint) {
+        FINGERPRINT
+            .get_or_init(|| {
+                let mut base = ring::default_provider();
+                base.kx_groups.retain(|group| {
+                    group.name() == rustls::NamedGroup::X25519
+                        || group.name() == rustls::NamedGroup::secp256r1
+                });
+                Arc::new(base)
+            })
+            .clone()
+    } else {
+        DEFAULT
+            .get_or_init(|| Arc::new(ring::default_provider()))
+            .clone()
     }
-    Arc::new(base)
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ClientConfigKey {
+    skip_cert_verify: bool,
+    alpn: Vec<String>,
+    versions: Versions,
+    enable_sni: bool,
+    resumption: bool,
+    fingerprint: Option<Vec<u8>>,
+    name_cert_verify: Option<String>,
+    verify_name: bool,
+    known_client_fingerprint: bool,
+}
+
+const MAX_CACHED_CLIENT_CONFIGS: usize = 64;
 
 /// Trust anchors for one kernel: the platform store plus the configuration's
 /// `tls.custom-cert`/`tls.certificate` entries. Built once at start so the
@@ -79,6 +103,9 @@ fn provider_for(fingerprint: Option<&str>) -> Arc<CryptoProvider> {
 pub struct ClientTls {
     /// Platform anchors plus `own`, built on first use and shared by clones.
     roots: Arc<OnceLock<Arc<RootCertStore>>>,
+    /// Cached `ClientConfig` instances per kernel, avoiding repeated root-store
+    /// cloning and enabling TLS 1.3 session resumption across dials.
+    configs: Arc<Mutex<HashMap<ClientConfigKey, Arc<ClientConfig>>>>,
     /// The configuration's anchors that parsed as trust anchors.
     own: Arc<RootCertStore>,
     extra: usize,
@@ -144,6 +171,7 @@ impl ClientTls {
         let _ = own.add_parsable_certificates(extra.to_vec());
         ClientTls {
             roots: Arc::new(OnceLock::new()),
+            configs: Arc::new(Mutex::new(HashMap::new())),
             extra: own.len(),
             own: Arc::new(own),
             #[cfg(target_os = "ios")]
@@ -161,6 +189,7 @@ impl ClientTls {
         let _ = cell.set(Arc::clone(&arc));
         ClientTls {
             roots: Arc::new(cell),
+            configs: Arc::new(Mutex::new(HashMap::new())),
             extra: arc.len(),
             own: arc,
             #[cfg(target_os = "ios")]
@@ -633,7 +662,7 @@ pub fn jls_tcp_client_config(
 }
 
 /// Protocol versions a caller allows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Versions {
     Any,
     Tls13Only,
@@ -680,8 +709,37 @@ fn client_config_with(
     resumption: bool,
     ech: Option<EchMode>,
 ) -> io::Result<Arc<ClientConfig>> {
+    let cacheable = ech.is_none() && settings.certificate.is_none() && settings.private_key.is_none();
+    let cache_key = cacheable.then(|| ClientConfigKey {
+        skip_cert_verify: settings.skip_cert_verify,
+        alpn: alpn.to_vec(),
+        versions,
+        enable_sni,
+        resumption,
+        fingerprint: settings.fingerprint.clone(),
+        name_cert_verify: settings.name_cert_verify.clone(),
+        verify_name: settings.name_cert_verify.is_some() || settings.sni.as_deref() != Some(""),
+        known_client_fingerprint: settings
+            .client_fingerprint
+            .as_deref()
+            .is_some_and(known_client_fingerprint),
+    });
+    if let Some(key) = &cache_key {
+        let cache = tls.configs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(config) = cache.get(key) {
+            return Ok(Arc::clone(config));
+        }
+    }
     let provider = provider_for(settings.client_fingerprint.as_deref());
-    client_config_with_provider(settings, tls, alpn, versions, enable_sni, resumption, ech, provider)
+    let config = client_config_with_provider(settings, tls, alpn, versions, enable_sni, resumption, ech, provider)?;
+    if let Some(key) = cache_key {
+        let mut cache = tls.configs.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_CACHED_CLIENT_CONFIGS && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, Arc::clone(&config));
+    }
+    Ok(config)
 }
 
 fn client_config_with_provider(
@@ -743,7 +801,7 @@ fn client_config_with_provider(
         #[cfg(target_os = "ios")]
         { builder.dangerous().with_custom_certificate_verifier(tls.server_verifier(provider)?) }
         #[cfg(not(target_os = "ios"))]
-        { builder.with_root_certificates(tls.roots().clone()) }
+        { builder.with_root_certificates(Arc::clone(tls.trust_store())) }
     };
     let mut config = match client_auth(settings)? {
         Some((certs, key)) => builder
@@ -799,4 +857,24 @@ where
             };
             io::Error::new(kind, format!("TLS to {name} failed: {e}"))
         })
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn client_config_is_cached_per_kernel_and_isolated_across_kernels() {
+        let settings = TlsSettings {
+            skip_cert_verify: true,
+            ..TlsSettings::default()
+        };
+        let tls_a = ClientTls::new(&[]);
+        let tls_b = ClientTls::new(&[]);
+        let first = client_config(&settings, &tls_a).unwrap();
+        let second = client_config(&settings, &tls_a).unwrap();
+        let other = client_config(&settings, &tls_b).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &other));
+    }
 }

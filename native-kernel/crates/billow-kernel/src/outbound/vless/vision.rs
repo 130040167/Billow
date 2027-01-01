@@ -15,7 +15,9 @@ const DIRECT: u8 = 2;
 const FRAME_BYTES: usize = 16 * 1024;
 
 /// Limit the TLS reader to one record at a time so rustls cannot buffer the
-/// next, raw packet before the Vision decoder sees a Direct command.
+/// next, raw packet before the Vision decoder sees a Direct command. Once the
+/// stream can never transition to Direct (non-Vision or after END), bypass
+/// record framing and read full buffers directly.
 pub(super) struct RecordStream<S> {
     // Keep read-ahead below the TLS record boundary. The Direct reader
     // uses this same buffer, including any already received raw bytes.
@@ -24,13 +26,21 @@ pub(super) struct RecordStream<S> {
     read: usize,
     sent: usize,
     body: usize,
+    passthrough: bool,
 }
 
 impl<S: AsyncRead> RecordStream<S> {
     pub(super) fn new(inner: S) -> Self {
         Self {
             inner: BufReader::with_capacity(2048, inner),
-            header: [0; 5], read: 0, sent: 0, body: 0,
+            header: [0; 5], read: 0, sent: 0, body: 0, passthrough: false,
+        }
+    }
+
+    pub(super) fn enter_passthrough(&mut self) {
+        self.passthrough = true;
+        if self.read == 0 {
+            self.body = 0;
         }
     }
 }
@@ -59,6 +69,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for RecordStream<S> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         if buf.remaining() == 0 { return Poll::Ready(Ok(())); }
         let this = self.as_mut().get_mut();
+        if this.passthrough && this.read == 0 {
+            return Pin::new(&mut this.inner).poll_read(cx, buf);
+        }
         if this.body != 0 {
             let read = ready!(poll_limited(&mut this.inner, cx, buf, this.body))?;
             if read == 0 { return Poll::Ready(Err(truncated())); }
@@ -78,15 +91,22 @@ impl<S: AsyncRead + Unpin> AsyncRead for RecordStream<S> {
         buf.put_slice(&this.header[this.sent..end]);
         this.sent = end;
         if end == this.header.len() {
-            this.body = usize::from(u16::from_be_bytes([this.header[3], this.header[4]]));
+            let body = usize::from(u16::from_be_bytes([this.header[3], this.header[4]]));
             this.read = 0;
             this.sent = 0;
-            // Hand rustls the available body with the header. Never wait
-            // for additional bytes or include part of the next record.
-            let n = this.body.min(this.inner.buffer().len()).min(buf.remaining());
-            buf.put_slice(&this.inner.buffer()[..n]);
-            Pin::new(&mut this.inner).consume(n);
-            this.body -= n;
+            if this.passthrough {
+                let n = this.inner.buffer().len().min(buf.remaining());
+                buf.put_slice(&this.inner.buffer()[..n]);
+                Pin::new(&mut this.inner).consume(n);
+            } else {
+                this.body = body;
+                // Hand rustls the available body with the header. Never wait
+                // for additional bytes or include part of the next record.
+                let n = this.body.min(this.inner.buffer().len()).min(buf.remaining());
+                buf.put_slice(&this.inner.buffer()[..n]);
+                Pin::new(&mut this.inner).consume(n);
+                this.body -= n;
+            }
         }
         Poll::Ready(Ok(()))
     }
@@ -95,6 +115,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for RecordStream<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for RecordStream<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_flush(cx)
@@ -119,16 +149,19 @@ enum ReadStage {
 /// Only the authenticated TLS transport can expose its underlying stream.
 pub(super) trait Transport: Stream {
     fn raw(&mut self) -> &mut dyn Stream;
+    fn enter_passthrough(&mut self);
     fn version(&self) -> Option<rustls::ProtocolVersion>;
 }
 
 impl<S: Stream> Transport for TlsStream<RecordStream<S>> {
     fn raw(&mut self) -> &mut dyn Stream { &mut self.get_mut().0.inner }
+    fn enter_passthrough(&mut self) { self.get_mut().0.enter_passthrough(); }
     fn version(&self) -> Option<rustls::ProtocolVersion> { self.get_ref().1.protocol_version() }
 }
 
 impl<S: Stream> Transport for TlsIo<RecordStream<S>> {
     fn raw(&mut self) -> &mut dyn Stream { &mut self.raw_stream().inner }
+    fn enter_passthrough(&mut self) { self.raw_stream().enter_passthrough(); }
     fn version(&self) -> Option<rustls::ProtocolVersion> { self.protocol_version() }
 }
 
@@ -153,9 +186,12 @@ pub(super) struct Client<T> {
 }
 
 impl<T: Transport> Client<T> {
-    pub(super) fn new(tls: T, uuid: [u8; 16], vision: bool) -> io::Result<Self> {
+    pub(super) fn new(mut tls: T, uuid: [u8; 16], vision: bool) -> io::Result<Self> {
         if tls.version() != Some(rustls::ProtocolVersion::TLSv1_3) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "VLESS Vision requires TLS 1.3"));
+        }
+        if !vision {
+            tls.enter_passthrough();
         }
         Ok(Self {
             tls, uuid, vision, read_stage: ReadStage::Response, header: [0; 16], header_read: 0,
@@ -223,11 +259,19 @@ impl<T: Transport> AsyncRead for Client<T> {
                         continue;
                     }
                     this.read_stage = if matches!(this.read_stage, ReadStage::Addons) {
-                        if this.vision { ReadStage::Uuid } else { ReadStage::Tls }
+                        if this.vision {
+                            ReadStage::Uuid
+                        } else {
+                            this.tls.enter_passthrough();
+                            ReadStage::Tls
+                        }
                     } else {
                         match this.read_command {
                             CONTINUE => ReadStage::Header,
-                            END => ReadStage::Tls,
+                            END => {
+                                this.tls.enter_passthrough();
+                                ReadStage::Tls
+                            }
                             DIRECT => ReadStage::Direct,
                             _ => unreachable!("command validated at header"),
                         }
@@ -386,5 +430,16 @@ mod tests {
         assert_eq!(&data[..n], &[23, 3, 3, 0, 4, 1, 2]);
         peer.shutdown().await.unwrap();
         assert_eq!(stream.read(&mut data).await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn passthrough_reads_multiple_records_without_per_record_splitting() {
+        let mut wire = b"\x17\x03\x03\x00\x04abcd".to_vec();
+        wire.extend_from_slice(b"\x17\x03\x03\x00\x04efgh");
+        let mut stream = RecordStream::new(wire.as_slice());
+        stream.enter_passthrough();
+        let mut data = [0; 64];
+        let n = stream.read(&mut data).await.unwrap();
+        assert_eq!(&data[..n], wire.as_slice());
     }
 }

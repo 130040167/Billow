@@ -633,12 +633,19 @@ impl IngressBatch {
         limit: usize,
     ) -> bool {
         let size = segment.payload.len();
-        if segment.flags != FLAG_ACK || size < 512 {
+        if segment.flags != FLAG_ACK {
             return false;
         }
-        let count = (limit.min(tcp_server::SEND_BUFFER) / size).min(16);
+        let count = if size == 0 {
+            // Coalesce consecutive strictly-advancing pure ACKs in one read burst.
+            32
+        } else if size >= 512 {
+            (limit.min(tcp_server::SEND_BUFFER) / size).min(16)
+        } else {
+            return false;
+        };
         let capacity = entry.sender.max_capacity();
-        if count < 2 || capacity - entry.sender.capacity() >= capacity / 16 {
+        if count < 2 || (size > 0 && capacity - entry.sender.capacity() >= capacity / 16) {
             return false;
         }
         let Ok(permit) = entry.sender.clone().try_reserve_owned() else {
@@ -1213,7 +1220,7 @@ impl Tunnel {
         };
         if let Some(batch) = batch.as_deref_mut() {
             if let Some((pending_key, _, pending)) = &mut batch.pending {
-                if *pending_key == key && pending.append(&segment) {
+                if *pending_key == key && pending.append_with_hint(&segment, batch.remaining) {
                     batch.remaining -= 1;
                     if batch.remaining == 0 || segment.flags != FLAG_ACK {
                         batch.flush();
@@ -1833,7 +1840,8 @@ fn reset_for(segment: &crate::outbound::tcp::TcpSegment<'_>) -> Option<Vec<u8>> 
 }
 
 fn flush(inner: &Inner, tcp: &mut ServerTcp) {
-    let ready = std::iter::from_fn(|| tcp.poll_transmit(Instant::now()));
+    let now = Instant::now();
+    let ready = std::iter::from_fn(|| tcp.poll_transmit(now));
     emit_ready(ready, |packets| {
         let _ = inner.emit_batch(packets);
     });
@@ -1843,13 +1851,14 @@ fn flush(inner: &Inner, tcp: &mut ServerTcp) {
 /// Returns `true` when stream data remains queued waiting for egress space.
 fn flush_tcp(inner: &Inner, tcp: &mut ServerTcp) -> bool {
     // Empty polls and standalone ACKs need no heap-allocated packet list.
+    let now = Instant::now();
     let mut batch = Vec::new();
     loop {
         let data_budget = inner.available_data_slots().min(EGRESS_BATCH);
-        let Some(first) = tcp.poll_transmit_with_data(Instant::now(), data_budget > 0) else {
+        let Some(first) = tcp.poll_transmit_with_data(now, data_budget > 0) else {
             break;
         };
-        let Some(second) = tcp.poll_transmit_with_data(Instant::now(), data_budget > 1) else {
+        let Some(second) = tcp.poll_transmit_with_data(now, data_budget > 1) else {
             let dropped = inner.emit_batch(&mut [first]);
             // A control packet may have used the only slot. If it was
             // delivered immediately we must still drive the queued data.
@@ -1864,7 +1873,7 @@ fn flush_tcp(inner: &Inner, tcp: &mut ServerTcp) -> bool {
         batch.extend([first, second]);
         while batch.len() < EGRESS_BATCH {
             let allow_data = batch.len() < data_budget;
-            let Some(packet) = tcp.poll_transmit_with_data(Instant::now(), allow_data) else {
+            let Some(packet) = tcp.poll_transmit_with_data(now, allow_data) else {
                 break;
             };
             batch.push(packet);
@@ -2042,13 +2051,25 @@ async fn tcp_flow(
                 ),
             ),
         )));
+        let mut armed = tcp.next_timer().unwrap_or(idle).min(idle);
+        let mut timer = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::from_std(armed)));
         loop {
             let deadline = tcp.next_timer().unwrap_or(idle).min(idle);
+            if deadline < armed {
+                armed = deadline;
+                timer.as_mut().reset(tokio::time::Instant::from_std(armed));
+            }
             tokio::select! {
                 biased;
                 result = &mut dial => break result,
-                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                _ = &mut timer => {
                     let now = Instant::now();
+                    let current = tcp.next_timer().unwrap_or(idle).min(idle);
+                    if now < current {
+                        armed = current;
+                        timer.as_mut().reset(tokio::time::Instant::from_std(armed));
+                        continue;
+                    }
                     if now >= idle {
                         tcp.reset();
                         flush(inner, &mut tcp);
@@ -2059,6 +2080,8 @@ async fn tcp_flow(
                     if tcp.failure().is_some() {
                         return;
                     }
+                    armed = tcp.next_timer().unwrap_or(idle).min(idle);
+                    timer.as_mut().reset(tokio::time::Instant::from_std(armed));
                 },
                 packet = rx.recv() => match packet {
                     Some(packet) => {
@@ -2155,6 +2178,10 @@ async fn tcp_flow(
     let mut upstream_half_closed = false;
     let mut upstream_needs_flush = false;
     let drain_timeout = session.limits.half_close_timeout;
+    // Reuse a single pinned timer and only shorten or re-arm on expiry so
+    // high-throughput flows avoid per-packet timer-wheel churn and clock reads.
+    let mut armed = tcp.next_timer().unwrap_or(idle).min(idle);
+    let mut timer = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::from_std(armed)));
     loop {
         if let Some(error) = tcp.failure() {
             tracing::debug!(dst = %key.dst, error = %error, "tunnel TCP flow failed");
@@ -2176,6 +2203,10 @@ async fn tcp_flow(
             break;
         }
         let deadline = tcp.next_timer().unwrap_or(idle).min(idle);
+        if deadline < armed {
+            armed = deadline;
+            timer.as_mut().reset(tokio::time::Instant::from_std(armed));
+        }
         let space_notify = egress_backpressured
             .then(|| inner.egress_space_notify())
             .flatten();
@@ -2295,8 +2326,14 @@ async fn tcp_flow(
                 flush(inner, &mut tcp);
                 break;
             },
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+            _ = &mut timer => {
                 let now = Instant::now();
+                let current = tcp.next_timer().unwrap_or(idle).min(idle);
+                if now < current {
+                    armed = current;
+                    timer.as_mut().reset(tokio::time::Instant::from_std(armed));
+                    continue;
+                }
                 if now >= idle {
                     tracing::debug!(dst = %key.dst, "tunnel TCP flow idle timeout");
                     tcp.reset();
@@ -2304,6 +2341,8 @@ async fn tcp_flow(
                     break;
                 }
                 tcp.on_timer(now);
+                armed = tcp.next_timer().unwrap_or(idle).min(idle);
+                timer.as_mut().reset(tokio::time::Instant::from_std(armed));
             },
         }
     }
@@ -2344,6 +2383,8 @@ async fn dns_tcp_flow(
     let mut cursor = 0;
     let mut reply: Option<(Vec<u8>, usize)> = None;
     let mut idle = Instant::now() + idle_limit;
+    let mut armed = tcp.next_timer().unwrap_or(idle).min(idle);
+    let mut timer = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::from_std(armed)));
     loop {
         flush(inner, &mut tcp);
         if tcp.finished() || tcp.failure().is_some() {
@@ -2417,16 +2458,18 @@ async fn dns_tcp_flow(
             tcp.shutdown();
             flush(inner, &mut tcp);
         }
-        let timer = tcp
-            .next_timer()
-            .map(tokio::time::Instant::from_std)
-            .unwrap_or_else(|| tokio::time::Instant::now() + idle_limit);
+        let deadline = tcp.next_timer().unwrap_or(idle).min(idle);
+        if deadline < armed {
+            armed = deadline;
+            timer.as_mut().reset(tokio::time::Instant::from_std(armed));
+        }
         tokio::select! {
             biased;
             packet = rx.recv() => match packet {
                 Some(packet) => {
-                    idle = Instant::now() + idle_limit;
-                    tcp.on_segment(packet, Instant::now());
+                    let now = Instant::now();
+                    idle = now + idle_limit;
+                    tcp.on_segment(packet, now);
                 }
                 None => {
                     tcp.reset();
@@ -2434,11 +2477,22 @@ async fn dns_tcp_flow(
                     break;
                 }
             },
-            _ = tokio::time::sleep_until(timer) => tcp.on_timer(Instant::now()),
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(idle)) => {
-                tcp.reset();
-                flush(inner, &mut tcp);
-                break;
+            _ = &mut timer => {
+                let now = Instant::now();
+                let current = tcp.next_timer().unwrap_or(idle).min(idle);
+                if now < current {
+                    armed = current;
+                    timer.as_mut().reset(tokio::time::Instant::from_std(armed));
+                    continue;
+                }
+                if now >= idle {
+                    tcp.reset();
+                    flush(inner, &mut tcp);
+                    break;
+                }
+                tcp.on_timer(now);
+                armed = tcp.next_timer().unwrap_or(idle).min(idle);
+                timer.as_mut().reset(tokio::time::Instant::from_std(armed));
             },
         }
     }
@@ -2744,19 +2798,28 @@ async fn udp_task(
         ConfigChanged,
         Timer,
     }
+    let mut armed: Option<tokio::time::Instant> = None;
+    let mut timer = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
     loop {
         let deadline = state.next_expiry.into_iter().chain(state.sniffs.next_deadline()).min();
+        if let Some(target) = deadline {
+            if armed.is_none_or(|current| target < current) {
+                armed = Some(target);
+                timer.as_mut().reset(target);
+            }
+        } else {
+            armed = None;
+        }
+        let has_timer = armed.is_some();
         let event = tokio::select! {
             command = rx.recv() => Event::Command(command),
             _ = inner.udp_close.notified() => Event::Close,
             Some(ready) = ready_rx.recv() => Event::AssociationReady(ready),
             _ = control_updates.changed() => Event::ConfigChanged,
-            _ = async {
-                match deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => Event::Timer,
+            _ = &mut timer, if has_timer => {
+                armed = None;
+                Event::Timer
+            }
         };
         // The generation also invalidates queued work when the control
         // notification could not enter a full datagram channel.
