@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 /// or its managed proxy kernels, protected against split-routing loops.
 const BUILTIN_PROTECTED_STEMS: &[&str] = &[
     "billow",
+    "billow-cli",
     "billow-kernel",
     "billow-rust",
     "billow-service",
@@ -31,6 +32,41 @@ const BUILTIN_PROTECTED_STEMS: &[&str] = &[
     "clash-meta",
     "clash.meta",
 ];
+
+/// Shared script/interpreter hosts eligible for fine-grained cmdline/CWD filtering (R3).
+const SHARED_RUNTIME_STEMS: &[&str] = &[
+    "node",
+    "python",
+    "pythonw",
+    "bun",
+    "deno",
+    "uv",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "java",
+];
+
+/// Maximum active instances captured per shared-runtime entry for UI preview.
+const MAX_ACTIVE_RUNTIME_INSTANCES: usize = 16;
+
+/// One active instance of a shared runtime (e.g. `node`, `python`, `pwsh`) with
+/// sanitized command-line and working directory for one-click rule prefill (R3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveRuntimeInstance {
+    pub pid: u32,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmdline_sanitized: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msix_package_family: Option<String>,
+    #[serde(default)]
+    pub protected: bool,
+}
 
 /// One deduplicated running process shown in the desktop split-routing picker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +79,15 @@ pub struct DesktopProcessEntry {
     /// True when this process belongs to Billow or a managed kernel binary.
     #[serde(default)]
     pub protected: bool,
+    /// True when this executable is a shared runtime (`node`, `python`, `pwsh`, etc.).
+    #[serde(default)]
+    pub is_shared_runtime: bool,
+    /// Windows MSIX `PackageFamilyName` when the process runs from an MSIX package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msix_package_family: Option<String>,
+    /// Active instances with sanitized cmdline/CWD for shared runtimes (R3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_instances: Vec<ActiveRuntimeInstance>,
 }
 
 /// Result of enumerating running desktop processes for split-routing UI.
@@ -57,7 +102,7 @@ pub struct DesktopProcessList {
     pub processes: Vec<DesktopProcessEntry>,
 }
 
-/// One installed desktop application discovered for split-routing selection (R8).
+/// One installed desktop application discovered for split-routing selection (R8 / R3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopInstalledApp {
     /// Human-readable application name (e.g. `Google Chrome`, `Firefox`).
@@ -67,7 +112,7 @@ pub struct DesktopInstalledApp {
     /// Full executable or bundle path when discoverable, for `PROCESS-PATH` matching.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// Optional platform identifier (macOS bundle ID or Linux desktop ID).
+    /// Optional platform identifier (macOS bundle ID, Linux desktop ID, or MSIX PackageFamilyName).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
     /// Optional lightweight icon data URI when available.
@@ -76,6 +121,61 @@ pub struct DesktopInstalledApp {
     /// True when this app belongs to Billow itself or a managed kernel binary.
     #[serde(default)]
     pub protected: bool,
+    /// Windows MSIX `PackageFamilyName` when discovered from an MSIX package (R3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_family: Option<String>,
+    /// True when discovered from a Windows MSIX / Store package.
+    #[serde(default)]
+    pub is_msix: bool,
+}
+
+/// Kind of target resolved when the user browses a local file (R3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedAppTargetKind {
+    Executable,
+    Shortcut,
+    MsixPackage,
+    AppExecLink,
+    Directory,
+}
+
+/// Resolved metadata from a local `.exe`, `.lnk`, `.msix`, `.msixbundle`, `AppExecLink`,
+/// macOS `.app`, Linux `.desktop`, or directory selection (R3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedAppTarget {
+    pub kind: ResolvedAppTargetKind,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub protected: bool,
+}
+
+/// Decoded Windows `IO_REPARSE_TAG_APPEXECLINK` reparse buffer fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppExecLinkInfo {
+    pub package_family: String,
+    pub app_user_model_id: String,
+    pub target_exe: String,
+}
+
+/// Detailed raw process snapshot used to populate `DesktopProcessEntry` and
+/// shared-runtime active instances.
+#[derive(Debug, Clone, Default)]
+pub struct RawProcessRecord {
+    pub pid: u32,
+    pub name: String,
+    pub path: Option<String>,
+    pub cmdline: Option<String>,
+    pub cwd: Option<String>,
+    pub msix_package_family: Option<String>,
 }
 
 /// Result of scanning installed desktop applications (cached asynchronously, R8).
@@ -111,7 +211,161 @@ fn normalize_stem(raw: &str) -> String {
         .unwrap_or(trimmed)
         .trim();
     let lower = base.to_ascii_lowercase();
-    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+    lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".com"))
+        .unwrap_or(&lower)
+        .to_string()
+}
+
+/// Returns `true` when `name_or_path` refers to a known shared runtime host
+/// (`node`, `python`, `pythonw`, `bun`, `deno`, `uv`, `pwsh`, `powershell`, `cmd`, `java`).
+pub fn is_shared_runtime(name_or_path: &str) -> bool {
+    let stem = normalize_stem(name_or_path);
+    if SHARED_RUNTIME_STEMS.contains(&stem.as_str()) {
+        return true;
+    }
+    // Match versioned python binaries such as `python3`, `python3.12`.
+    stem.starts_with("python3")
+        && stem["python3".len()..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.')
+}
+
+/// Sanitizes a process command line for UI display by redacting credentials,
+/// tokens, passwords, API keys, and embedded URL userinfo (R1 / R3).
+pub fn sanitize_cmdline(raw: &str) -> String {
+    let tokens = split_cmdline_tokens(raw);
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut redact_next = false;
+
+    for token in tokens {
+        if redact_next {
+            out.push("***".to_string());
+            redact_next = false;
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+
+        // Flag followed by separate value: `--token <val>`, `--password <val>`, `--api-key <val>`
+        if is_sensitive_flag_name(&lower) {
+            out.push(token);
+            redact_next = true;
+            continue;
+        }
+
+        // `Authorization: Bearer <val>` or `Bearer <val>`
+        if lower == "bearer" {
+            out.push(token);
+            redact_next = true;
+            continue;
+        }
+
+        // `--flag=value` or `ENV_VAR=value`
+        if let Some((lhs, _rhs)) = token.split_once('=') {
+            let lhs_lower = lhs.trim_start_matches('-').to_ascii_lowercase();
+            if is_sensitive_key_name(&lhs_lower) {
+                out.push(format!("{lhs}=***"));
+                continue;
+            }
+        }
+
+        // `scheme://user:pass@host/...`
+        if let Some(redacted_url) = redact_url_credentials(&token) {
+            out.push(redacted_url);
+            continue;
+        }
+
+        out.push(token);
+    }
+
+    let joined = out.join(" ");
+    let cleaned: String = joined
+        .chars()
+        .filter(|ch| !ch.is_control() || *ch == ' ')
+        .take(512)
+        .collect();
+    cleaned.trim().to_string()
+}
+
+fn split_cmdline_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() || ch == '\0' {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn is_sensitive_flag_name(lower: &str) -> bool {
+    matches!(
+        lower,
+        "--token"
+            | "-token"
+            | "--password"
+            | "--passwd"
+            | "--pass"
+            | "--secret"
+            | "--api-key"
+            | "--apikey"
+            | "--auth"
+            | "--auth-token"
+            | "--access-token"
+            | "--bearer"
+            | "--proxy-user"
+            | "-u"
+            | "--user"
+    )
+}
+
+fn is_sensitive_key_name(lower: &str) -> bool {
+    const NEEDLES: &[&str] = &[
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "api_key",
+        "api-key",
+        "apikey",
+        "private_key",
+        "private-key",
+        "authorization",
+        "credential",
+        "cookie",
+        "auth",
+    ];
+    NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
+fn redact_url_credentials(token: &str) -> Option<String> {
+    let scheme_pos = token.find("://")?;
+    let after_scheme = &token[scheme_pos + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let at_pos = authority.rfind('@')?;
+    let prefix = &token[..scheme_pos + 3];
+    let host_and_rest = &after_scheme[at_pos + 1..];
+    Some(format!("{prefix}***@{host_and_rest}"))
 }
 
 fn normalize_path_key(raw: &str) -> String {
@@ -230,10 +484,32 @@ pub fn normalize_and_dedup_processes(
     raw: Vec<(String, Option<String>)>,
     extra_kernel_paths: &[&Path],
 ) -> Vec<DesktopProcessEntry> {
+    let detailed = raw
+        .into_iter()
+        .map(|(name, path)| RawProcessRecord {
+            pid: 0,
+            name,
+            path,
+            cmdline: None,
+            cwd: None,
+            msix_package_family: None,
+        })
+        .collect();
+    normalize_and_dedup_processes_detailed(detailed, extra_kernel_paths)
+}
+
+/// Normalizes and deduplicates detailed running process records, preserving
+/// Windows MSIX `PackageFamilyName` and active shared-runtime instances with
+/// sanitized command lines and working directories (R3).
+pub fn normalize_and_dedup_processes_detailed(
+    raw: Vec<RawProcessRecord>,
+    extra_kernel_paths: &[&Path],
+) -> Vec<DesktopProcessEntry> {
     let mut by_key: BTreeMap<String, DesktopProcessEntry> = BTreeMap::new();
 
-    for (raw_name, raw_path) in raw {
-        let cleaned_path = raw_path
+    for rec in raw {
+        let cleaned_path = rec
+            .path
             .map(|p| {
                 let trimmed = p.trim();
                 trimmed
@@ -245,7 +521,7 @@ pub fn normalize_and_dedup_processes(
             .filter(|p| !p.is_empty());
 
         let name = {
-            let trimmed = raw_name.trim();
+            let trimmed = rec.name.trim();
             if !trimmed.is_empty() {
                 trimmed.to_string()
             } else if let Some(ref path) = cleaned_path {
@@ -273,10 +549,42 @@ pub fn normalize_and_dedup_processes(
 
         let key = name.to_ascii_lowercase();
         let protected = is_protected_process(&name, cleaned_path.as_deref(), extra_kernel_paths);
+        let shared = is_shared_runtime(&name);
+        let msix = rec
+            .msix_package_family
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cmdline_sanitized = rec
+            .cmdline
+            .as_deref()
+            .map(sanitize_cmdline)
+            .filter(|s| !s.is_empty());
+        let cwd = rec
+            .cwd
+            .map(|c| c.trim().trim_end_matches(['\\', '/']).to_string())
+            .filter(|c| !c.is_empty());
+
+        let instance = if shared && rec.pid > 0 && (cmdline_sanitized.is_some() || cwd.is_some() || cleaned_path.is_some()) {
+            Some(ActiveRuntimeInstance {
+                pid: rec.pid,
+                name: name.clone(),
+                path: cleaned_path.clone(),
+                cmdline_sanitized,
+                cwd,
+                msix_package_family: msix.clone(),
+                protected,
+            })
+        } else {
+            None
+        };
 
         match by_key.get_mut(&key) {
             Some(existing) => {
                 existing.protected |= protected;
+                existing.is_shared_runtime |= shared;
+                if existing.msix_package_family.is_none() && msix.is_some() {
+                    existing.msix_package_family = msix;
+                }
                 match (&existing.path, cleaned_path) {
                     (None, Some(path)) => existing.path = Some(path),
                     (Some(current), Some(candidate)) if candidate.len() < current.len() => {
@@ -284,18 +592,36 @@ pub fn normalize_and_dedup_processes(
                     }
                     _ => {}
                 }
+                if let Some(inst) = instance {
+                    if !existing.active_instances.iter().any(|e| e.pid == inst.pid)
+                        && existing.active_instances.len() < MAX_ACTIVE_RUNTIME_INSTANCES
+                    {
+                        existing.active_instances.push(inst);
+                    }
+                }
             }
             None => {
+                let mut active_instances = Vec::new();
+                if let Some(inst) = instance {
+                    active_instances.push(inst);
+                }
                 by_key.insert(
                     key,
                     DesktopProcessEntry {
                         name,
                         path: cleaned_path,
                         protected,
+                        is_shared_runtime: shared,
+                        msix_package_family: msix,
+                        active_instances,
                     },
                 );
             }
         }
+    }
+
+    for entry in by_key.values_mut() {
+        entry.active_instances.sort_by_key(|inst| inst.pid);
     }
 
     by_key.into_values().collect()
@@ -358,6 +684,10 @@ pub fn normalize_and_dedup_installed_apps(
                 if existing.icon.is_none() && app.icon.is_some() {
                     existing.icon = app.icon;
                 }
+                if existing.package_family.is_none() && app.package_family.is_some() {
+                    existing.package_family = app.package_family;
+                }
+                existing.is_msix |= app.is_msix;
             }
             None => {
                 by_key.insert(key, app);
@@ -466,6 +796,8 @@ pub fn parse_macos_app_bundles(
                     app_id,
                     icon: None,
                     protected: false,
+                    package_family: None,
+                    is_msix: false,
                 });
             } else if depth < 1 && entry.file_type().is_ok_and(|t| t.is_dir()) {
                 stack.push((path, depth + 1));
@@ -615,6 +947,8 @@ pub fn parse_linux_desktop_dirs(
                 app_id,
                 icon: None,
                 protected: false,
+                package_family: None,
+                is_msix: false,
             });
         }
     }
@@ -673,10 +1007,795 @@ pub fn parse_windows_app_dirs(
                 app_id: None,
                 icon: None,
                 protected: false,
+                package_family: None,
+                is_msix: false,
             });
         }
     }
     normalize_and_dedup_installed_apps(apps, extra_kernel_paths)
+}
+
+/// Converts a Windows MSIX `PackageFullName` (e.g.
+/// `Microsoft.WindowsTerminal_1.20.11781.0_x64__8wekyb3d8bbwe`) into its stable
+/// `PackageFamilyName` (`Microsoft.WindowsTerminal_8wekyb3d8bbwe`).
+pub fn msix_package_full_name_to_family(full_name: &str) -> Option<String> {
+    let trimmed = full_name.trim();
+    let first_sep = trimmed.find('_')?;
+    let last_sep = trimmed.rfind('_')?;
+    if first_sep >= last_sep {
+        return None;
+    }
+    let name = trimmed[..first_sep].trim();
+    let pub_id = trimmed[last_sep + 1..].trim();
+    if name.is_empty() || pub_id.len() != 13 || !pub_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(format!("{name}_{pub_id}"))
+}
+
+/// Computes the 13-character Windows Appx/MSIX `PublisherId` from an `Identity/@Publisher`
+/// string using Microsoft's documented SHA-256 (UTF-16LE) + Crockford Base32 algorithm.
+pub fn compute_msix_publisher_id(publisher: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+    let mut utf16_le = Vec::with_capacity(publisher.len() * 2);
+    for unit in publisher.encode_utf16() {
+        utf16_le.extend_from_slice(&unit.to_le_bytes());
+    }
+    let hash = Sha256::digest(&utf16_le);
+    let first8 = &hash[..8];
+    let mut bits: u64 = 0;
+    let mut bit_count = 0usize;
+    let mut out = String::with_capacity(13);
+    for &byte in first8 {
+        bits = (bits << 8) | u64::from(byte);
+        bit_count += 8;
+        while bit_count >= 5 {
+            bit_count -= 5;
+            let idx = ((bits >> bit_count) & 0x1f) as usize;
+            out.push(ALPHABET[idx] as char);
+        }
+    }
+    if bit_count > 0 {
+        let idx = ((bits << (5 - bit_count)) & 0x1f) as usize;
+        out.push(ALPHABET[idx] as char);
+    }
+    out
+}
+
+fn read_png_data_uri(path: &Path) -> Option<String> {
+    use base64::Engine as _;
+
+    const MAX_ICON_BYTES: u64 = 64 * 1024;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_ICON_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    Some(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    ))
+}
+
+fn resolve_msix_logo_icon(install_dir: &Path, logo_rel: &str) -> Option<String> {
+    let normalized = logo_rel.trim().replace('\\', "/");
+    if normalized.is_empty() || normalized.contains("..") {
+        return None;
+    }
+    let direct = install_dir.join(&normalized);
+    if let Some(uri) = read_png_data_uri(&direct) {
+        return Some(uri);
+    }
+    // MSIX assets often live at `<stem>.scale-100.png` or `<stem>.scale-200.png`.
+    let rel_path = Path::new(&normalized);
+    let parent = rel_path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = rel_path.file_stem().and_then(|s| s.to_str())?;
+    let ext = rel_path.extension().and_then(|e| e.to_str()).unwrap_or("png");
+    for suffix in ["scale-100", "scale-125", "scale-150", "scale-200", "targetsize-48"] {
+        let candidate = install_dir
+            .join(parent)
+            .join(format!("{stem}.{suffix}.{ext}"));
+        if let Some(uri) = read_png_data_uri(&candidate) {
+            return Some(uri);
+        }
+    }
+    None
+}
+
+fn attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
+    let raw: &str = attr.value.as_ref();
+    quick_xml::escape::unescape(raw)
+        .map(|c| c.into_owned())
+        .unwrap_or_else(|_| raw.to_string())
+}
+
+/// Parses a Windows `AppxManifest.xml` into installed MSIX app entries (R3).
+pub fn parse_windows_msix_manifest(
+    manifest_xml: &str,
+    install_dir: Option<&Path>,
+    package_family_override: Option<&str>,
+    extra_kernel_paths: &[&Path],
+) -> Vec<DesktopInstalledApp> {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    let mut reader = Reader::from_str(manifest_xml);
+    reader.config_mut().trim_text(true);
+
+    let mut identity_name = String::new();
+    let mut identity_publisher = String::new();
+    let mut display_name = String::new();
+    let mut logo_rel = String::new();
+    let mut executables: Vec<(String, Option<String>)> = Vec::new();
+    let mut in_display_name = false;
+    let mut in_logo = false;
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                let local_name = e.local_name().as_ref().to_string();
+                match local_name.as_str() {
+                    "Identity" => {
+                        for attr in e.attributes().flatten() {
+                            let k = attr.key.local_name();
+                            let v = attr_str(&attr);
+                            if k.as_ref() == "Name" && identity_name.is_empty() {
+                                identity_name = v;
+                            } else if k.as_ref() == "Publisher" && identity_publisher.is_empty() {
+                                identity_publisher = v;
+                            }
+                        }
+                    }
+                    "DisplayName" => in_display_name = true,
+                    "Logo" => in_logo = true,
+                    "Application" => {
+                        let mut exe = String::new();
+                        for attr in e.attributes().flatten() {
+                            if attr.key.local_name().as_ref() == "Executable" {
+                                exe = attr_str(&attr);
+                            }
+                        }
+                        if !exe.is_empty() {
+                            executables.push((exe, None));
+                        }
+                    }
+                    "VisualElements" => {
+                        let mut ve_display = None;
+                        let mut ve_logo = None;
+                        for attr in e.attributes().flatten() {
+                            let k = attr.key.local_name();
+                            let v = attr_str(&attr);
+                            if k.as_ref() == "DisplayName" && !v.starts_with("ms-resource:") && !v.is_empty() {
+                                ve_display = Some(v);
+                            } else if (k.as_ref() == "Square44x44Logo" || k.as_ref() == "Square150x150Logo")
+                                && ve_logo.is_none()
+                                && !v.is_empty()
+                            {
+                                ve_logo = Some(v);
+                            }
+                        }
+                        if let Some(last) = executables.last_mut() {
+                            if last.1.is_none() {
+                                last.1 = ve_display;
+                            }
+                        }
+                        if logo_rel.is_empty() {
+                            if let Some(l) = ve_logo {
+                                logo_rel = l;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let local_name = e.local_name().as_ref().to_string();
+                match local_name.as_str() {
+                    "Identity" => {
+                        for attr in e.attributes().flatten() {
+                            let k = attr.key.local_name();
+                            let v = attr_str(&attr);
+                            if k.as_ref() == "Name" && identity_name.is_empty() {
+                                identity_name = v;
+                            } else if k.as_ref() == "Publisher" && identity_publisher.is_empty() {
+                                identity_publisher = v;
+                            }
+                        }
+                    }
+                    "Application" => {
+                        let mut exe = String::new();
+                        for attr in e.attributes().flatten() {
+                            if attr.key.local_name().as_ref() == "Executable" {
+                                exe = attr_str(&attr);
+                            }
+                        }
+                        if !exe.is_empty() {
+                            executables.push((exe, None));
+                        }
+                    }
+                    "VisualElements" => {
+                        let mut ve_display = None;
+                        let mut ve_logo = None;
+                        for attr in e.attributes().flatten() {
+                            let k = attr.key.local_name();
+                            let v = attr_str(&attr);
+                            if k.as_ref() == "DisplayName" && !v.starts_with("ms-resource:") && !v.is_empty() {
+                                ve_display = Some(v);
+                            } else if (k.as_ref() == "Square44x44Logo" || k.as_ref() == "Square150x150Logo")
+                                && ve_logo.is_none()
+                                && !v.is_empty()
+                            {
+                                ve_logo = Some(v);
+                            }
+                        }
+                        if let Some(last) = executables.last_mut() {
+                            if last.1.is_none() {
+                                last.1 = ve_display;
+                            }
+                        }
+                        if logo_rel.is_empty() {
+                            if let Some(l) = ve_logo {
+                                logo_rel = l;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(e)) => {
+                let raw_text: &str = e.as_ref();
+                let text = quick_xml::escape::unescape(raw_text)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| raw_text.to_string());
+                let s = text.trim();
+                if in_display_name && display_name.is_empty() && !s.starts_with("ms-resource:") {
+                    display_name = s.to_string();
+                } else if in_logo && logo_rel.is_empty() && !s.is_empty() {
+                    logo_rel = s.to_string();
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let local_name = e.local_name();
+                if local_name.as_ref() == "DisplayName" {
+                    in_display_name = false;
+                } else if local_name.as_ref() == "Logo" {
+                    in_logo = false;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let family = package_family_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if !identity_name.is_empty() && !identity_publisher.is_empty() {
+                Some(format!(
+                    "{identity_name}_{}",
+                    compute_msix_publisher_id(&identity_publisher)
+                ))
+            } else {
+                None
+            }
+        });
+
+    let Some(package_family) = family else {
+        return Vec::new();
+    };
+
+    let icon = install_dir.and_then(|dir| resolve_msix_logo_icon(dir, &logo_rel));
+    let mut apps = Vec::new();
+    for (exe_rel, app_display) in executables {
+        let cleaned_rel = exe_rel.trim().replace('/', "\\");
+        let process_name = cleaned_rel
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&cleaned_rel)
+            .trim()
+            .to_string();
+        if process_name.is_empty() {
+            continue;
+        }
+        let full_path = install_dir.map(|dir| {
+            dir.join(cleaned_rel.replace('\\', "/"))
+                .to_string_lossy()
+                .into_owned()
+        });
+        let name = app_display
+            .or_else(|| (!display_name.is_empty()).then(|| display_name.clone()))
+            .or_else(|| (!identity_name.is_empty()).then(|| identity_name.clone()))
+            .unwrap_or_else(|| process_name.clone());
+        apps.push(DesktopInstalledApp {
+            name,
+            process_name,
+            path: full_path,
+            app_id: Some(package_family.clone()),
+            icon: icon.clone(),
+            protected: false,
+            package_family: Some(package_family.clone()),
+            is_msix: true,
+        });
+    }
+
+    normalize_and_dedup_installed_apps(apps, extra_kernel_paths)
+}
+
+/// Parses a Windows `.lnk` (MS-SHLLINK binary format) byte slice and extracts
+/// the resolved target path from `LinkInfo` or `StringData` (`RELATIVE_PATH`).
+pub fn parse_lnk_bytes(data: &[u8]) -> Option<String> {
+    if data.len() < 76 {
+        return None;
+    }
+    let header_size = u32::from_le_bytes(data[0..4].try_into().ok()?);
+    if header_size != 0x0000_004C {
+        return None;
+    }
+    // Shell Link CLSID: 00021401-0000-0000-C000-000000000046
+    const LNK_CLSID: [u8; 16] = [
+        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x46,
+    ];
+    if data[4..20] != LNK_CLSID {
+        return None;
+    }
+    let flags = u32::from_le_bytes(data[20..24].try_into().ok()?);
+    let has_id_list = (flags & 0x01) != 0;
+    let has_link_info = (flags & 0x02) != 0;
+    let has_name = (flags & 0x04) != 0;
+    let has_relative_path = (flags & 0x08) != 0;
+    let is_unicode = (flags & 0x80) != 0;
+
+    let mut pos = 76usize;
+    if has_id_list {
+        if pos + 2 > data.len() {
+            return None;
+        }
+        let id_list_size = u16::from_le_bytes(data[pos..pos + 2].try_into().ok()?) as usize;
+        pos = pos.checked_add(2)?.checked_add(id_list_size)?;
+        if pos > data.len() {
+            return None;
+        }
+    }
+
+    if has_link_info {
+        if pos + 4 > data.len() {
+            return None;
+        }
+        let link_info_size = u32::from_le_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
+        if link_info_size >= 28 && pos.checked_add(link_info_size).is_some_and(|e| e <= data.len())
+        {
+            let info = &data[pos..pos + link_info_size];
+            let li_header_size = u32::from_le_bytes(info[4..8].try_into().ok()?) as usize;
+            let li_flags = u32::from_le_bytes(info[8..12].try_into().ok()?);
+            if (li_flags & 0x01) != 0 {
+                // Prefer Unicode offsets when LinkInfoHeaderSize >= 0x24.
+                if li_header_size >= 0x24 && info.len() >= 0x24 {
+                    let base_off = u32::from_le_bytes(info[28..32].try_into().ok()?) as usize;
+                    let suffix_off = u32::from_le_bytes(info[32..36].try_into().ok()?) as usize;
+                    if let Some(base) = read_utf16le_z(info, base_off) {
+                        let suffix = read_utf16le_z(info, suffix_off).unwrap_or_default();
+                        let combined = join_lnk_parts(&base, &suffix);
+                        if !combined.is_empty() {
+                            return Some(combined);
+                        }
+                    }
+                }
+                let base_off = u32::from_le_bytes(info[16..20].try_into().ok()?) as usize;
+                let suffix_off = u32::from_le_bytes(info[24..28].try_into().ok()?) as usize;
+                if let Some(base) = read_ascii_z(info, base_off) {
+                    let suffix = read_ascii_z(info, suffix_off).unwrap_or_default();
+                    let combined = join_lnk_parts(&base, &suffix);
+                    if !combined.is_empty() {
+                        return Some(combined);
+                    }
+                }
+            }
+        }
+        pos = pos.checked_add(link_info_size)?;
+    }
+
+    // Fallback to StringData RELATIVE_PATH.
+    if has_name {
+        pos = skip_counted_string(data, pos, is_unicode)?;
+    }
+    if has_relative_path {
+        let (rel, _) = read_counted_string(data, pos, is_unicode)?;
+        let trimmed = rel.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
+fn read_ascii_z(buf: &[u8], offset: usize) -> Option<String> {
+    if offset == 0 || offset >= buf.len() {
+        return None;
+    }
+    let slice = &buf[offset..];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    Some(String::from_utf8_lossy(&slice[..end]).trim().to_string())
+}
+
+fn read_utf16le_z(buf: &[u8], offset: usize) -> Option<String> {
+    if offset == 0 || offset + 2 > buf.len() {
+        return None;
+    }
+    let mut units = Vec::new();
+    let mut idx = offset;
+    while idx + 2 <= buf.len() {
+        let u = u16::from_le_bytes([buf[idx], buf[idx + 1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+        idx += 2;
+    }
+    Some(String::from_utf16_lossy(&units).trim().to_string())
+}
+
+fn skip_counted_string(buf: &[u8], pos: usize, unicode: bool) -> Option<usize> {
+    read_counted_string(buf, pos, unicode).map(|(_, next)| next)
+}
+
+fn read_counted_string(buf: &[u8], pos: usize, unicode: bool) -> Option<(String, usize)> {
+    if pos + 2 > buf.len() {
+        return None;
+    }
+    let count = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
+    let start = pos + 2;
+    if unicode {
+        let byte_len = count.checked_mul(2)?;
+        let end = start.checked_add(byte_len)?;
+        if end > buf.len() {
+            return None;
+        }
+        let units: Vec<u16> = buf[start..end]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        Some((String::from_utf16_lossy(&units), end))
+    } else {
+        let end = start.checked_add(count)?;
+        if end > buf.len() {
+            return None;
+        }
+        Some((String::from_utf8_lossy(&buf[start..end]).into_owned(), end))
+    }
+}
+
+fn join_lnk_parts(base: &str, suffix: &str) -> String {
+    let base = base.trim();
+    let suffix = suffix.trim();
+    if suffix.is_empty() {
+        base.to_string()
+    } else if base.ends_with(['\\', '/']) {
+        format!("{base}{suffix}")
+    } else {
+        format!("{base}\\{suffix}")
+    }
+}
+
+/// Parses the data payload of a Windows `IO_REPARSE_TAG_APPEXECLINK` (0x8000001B)
+/// reparse point: `u32 version` followed by NUL-terminated UTF-16LE strings
+/// `(PackageFamilyName, AppUserModelId, TargetExePath, ...)`.
+pub fn parse_app_exec_link_payload(payload: &[u8]) -> Option<AppExecLinkInfo> {
+    if payload.len() < 8 {
+        return None;
+    }
+    let _version = u32::from_le_bytes(payload[0..4].try_into().ok()?);
+    let mut strings = Vec::new();
+    let mut cur = Vec::new();
+    for chunk in payload[4..].chunks_exact(2) {
+        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if u == 0 {
+            strings.push(String::from_utf16_lossy(&cur));
+            cur.clear();
+            if strings.len() >= 3 {
+                break;
+            }
+        } else {
+            cur.push(u);
+        }
+    }
+    if strings.len() < 3 {
+        return None;
+    }
+    let package_family = strings[0].trim().to_string();
+    let app_user_model_id = strings[1].trim().to_string();
+    let target_exe = strings[2].trim().to_string();
+    if package_family.is_empty() || target_exe.is_empty() {
+        return None;
+    }
+    Some(AppExecLinkInfo {
+        package_family,
+        app_user_model_id,
+        target_exe,
+    })
+}
+
+/// Inspects a `.msix` or `.msixbundle` archive to extract its `PackageFamilyName`,
+/// display name, and primary executable (R3).
+pub fn resolve_msix_archive(
+    path: &Path,
+    extra_kernel_paths: &[&Path],
+) -> Result<ResolvedAppTarget, String> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).map_err(|err| format!("无法打开 MSIX 文件: {err}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|err| format!("无法解析 MSIX 压缩包: {err}"))?;
+
+    // 1) Direct `.msix` containing `AppxManifest.xml`.
+    if let Ok(manifest) = archive.by_name("AppxManifest.xml") {
+        let mut xml = String::new();
+        manifest
+            .take(512 * 1024)
+            .read_to_string(&mut xml)
+            .map_err(|err| format!("读取 AppxManifest.xml 失败: {err}"))?;
+        let apps = parse_windows_msix_manifest(&xml, None, None, extra_kernel_paths);
+        if let Some(app) = apps.into_iter().next() {
+            return Ok(ResolvedAppTarget {
+                kind: ResolvedAppTargetKind::MsixPackage,
+                display_name: app.name,
+                process_name: Some(app.process_name),
+                path: None,
+                package_family: app.package_family,
+                icon: app.icon,
+                protected: app.protected,
+            });
+        }
+    }
+
+    // 2) `.msixbundle`: look for `AppxMetadata/AppxBundleManifest.xml` or nested `.msix`.
+    let mut bundle_xml = None;
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i) {
+            let name = entry.name().to_ascii_lowercase();
+            if name.ends_with("appxbundlemanifest.xml") {
+                let mut xml = String::new();
+                if entry.take(512 * 1024).read_to_string(&mut xml).is_ok() {
+                    bundle_xml = Some(xml);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(xml) = bundle_xml {
+        if let Some((name, publisher)) = extract_msix_identity(&xml) {
+            let family = format!("{name}_{}", compute_msix_publisher_id(&publisher));
+            let protected = is_protected_process(&name, None, extra_kernel_paths);
+            return Ok(ResolvedAppTarget {
+                kind: ResolvedAppTargetKind::MsixPackage,
+                display_name: name,
+                process_name: None,
+                path: None,
+                package_family: Some(family),
+                icon: None,
+                protected,
+            });
+        }
+    }
+
+    Err("该 MSIX 文件中未找到有效的 AppxManifest.xml 或 Identity 信息".to_string())
+}
+
+fn extract_msix_identity(xml: &str) -> Option<(String, String)> {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                if e.local_name().as_ref() == "Identity" {
+                    let mut name = String::new();
+                    let mut publisher = String::new();
+                    for attr in e.attributes().flatten() {
+                        let k = attr.key.local_name();
+                        let v = attr_str(&attr);
+                        if k.as_ref() == "Name" {
+                            name = v;
+                        } else if k.as_ref() == "Publisher" {
+                            publisher = v;
+                        }
+                    }
+                    if !name.is_empty() && !publisher.is_empty() {
+                        return Some((name, publisher));
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    None
+}
+
+/// Resolves a user-browsed local file (`.lnk`, `.msix`, `.msixbundle`, Windows
+/// `AppExecLink`, `.exe`, macOS `.app`, Linux `.desktop`, or directory) into
+/// normalized matching fields while preserving anti-loop protection (R3).
+pub fn resolve_app_file(
+    path: &Path,
+    extra_kernel_paths: &[&Path],
+) -> Result<ResolvedAppTarget, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // Windows AppExecLink reparse point check (`%LOCALAPPDATA%\Microsoft\WindowsApps\*.exe`).
+    #[cfg(target_os = "windows")]
+    if let Some(info) = windows::read_app_exec_link(path) {
+        let process_name = Path::new(&info.target_exe)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
+        let display_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&info.package_family)
+            .to_string();
+        let protected = is_protected_process(
+            process_name.as_deref().unwrap_or(&display_name),
+            Some(&info.target_exe),
+            extra_kernel_paths,
+        );
+        return Ok(ResolvedAppTarget {
+            kind: ResolvedAppTargetKind::AppExecLink,
+            display_name,
+            process_name,
+            path: Some(info.target_exe),
+            package_family: Some(info.package_family),
+            icon: None,
+            protected,
+        });
+    }
+
+    if matches!(ext.as_str(), "msix" | "msixbundle" | "appx" | "appxbundle") {
+        return resolve_msix_archive(path, extra_kernel_paths);
+    }
+
+    if ext == "lnk" {
+        let bytes =
+            std::fs::read(path).map_err(|err| format!("读取 .lnk 快捷方式失败: {err}"))?;
+        let raw_target = parse_lnk_bytes(&bytes)
+            .ok_or_else(|| "无法从 .lnk 快捷方式解析目标可执行路径".to_string())?;
+        let target_path = {
+            let p = PathBuf::from(&raw_target);
+            if p.is_absolute() {
+                p
+            } else if let Some(parent) = path.parent() {
+                parent.join(p)
+            } else {
+                p
+            }
+        };
+        let target_str = target_path.to_string_lossy().into_owned();
+        let process_name = target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
+        let display_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .or(process_name.as_deref())
+            .unwrap_or("Shortcut")
+            .to_string();
+        let protected = is_protected_process(
+            process_name.as_deref().unwrap_or(&display_name),
+            Some(&target_str),
+            extra_kernel_paths,
+        );
+        return Ok(ResolvedAppTarget {
+            kind: ResolvedAppTargetKind::Shortcut,
+            display_name,
+            process_name,
+            path: Some(target_str),
+            package_family: None,
+            icon: None,
+            protected,
+        });
+    }
+
+    if ext == "app" && path.is_dir() {
+        if let Some(parent) = path.parent() {
+            let bundles = parse_macos_app_bundles(&[parent.to_path_buf()], extra_kernel_paths);
+            if let Some(found) = bundles.into_iter().find(|a| {
+                a.path
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with(&*path.to_string_lossy()))
+            }) {
+                return Ok(ResolvedAppTarget {
+                    kind: ResolvedAppTargetKind::Executable,
+                    display_name: found.name,
+                    process_name: Some(found.process_name),
+                    path: found.path,
+                    package_family: None,
+                    icon: found.icon,
+                    protected: found.protected,
+                });
+            }
+        }
+    }
+
+    if ext == "desktop" && path.is_file() {
+        if let Some(parent) = path.parent() {
+            let apps = parse_linux_desktop_dirs(&[parent.to_path_buf()], extra_kernel_paths);
+            let file_name = path.file_name().and_then(|n| n.to_str());
+            if let Some(found) = apps
+                .into_iter()
+                .find(|a| a.app_id.as_deref() == file_name)
+            {
+                return Ok(ResolvedAppTarget {
+                    kind: ResolvedAppTargetKind::Executable,
+                    display_name: found.name,
+                    process_name: Some(found.process_name),
+                    path: found.path,
+                    package_family: None,
+                    icon: found.icon,
+                    protected: found.protected,
+                });
+            }
+        }
+    }
+
+    if path.is_dir() {
+        let dir_str = path.to_string_lossy().into_owned();
+        let display_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&dir_str)
+            .to_string();
+        return Ok(ResolvedAppTarget {
+            kind: ResolvedAppTargetKind::Directory,
+            display_name,
+            process_name: None,
+            path: Some(dir_str),
+            package_family: None,
+            icon: None,
+            protected: false,
+        });
+    }
+
+    let path_str = path.to_string_lossy().into_owned();
+    let process_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string);
+    let display_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .or(process_name.as_deref())
+        .unwrap_or(&path_str)
+        .to_string();
+    let protected = is_protected_process(
+        process_name.as_deref().unwrap_or(&display_name),
+        Some(&path_str),
+        extra_kernel_paths,
+    );
+    Ok(ResolvedAppTarget {
+        kind: ResolvedAppTargetKind::Executable,
+        display_name,
+        process_name,
+        path: Some(path_str),
+        package_family: None,
+        icon: None,
+        protected,
+    })
 }
 
 fn scan_host_installed_apps(extra_kernel_paths: &[&Path]) -> Vec<DesktopInstalledApp> {
@@ -718,7 +1837,9 @@ fn scan_host_installed_apps(extra_kernel_paths: &[&Path]) -> Vec<DesktopInstalle
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             dirs.push(PathBuf::from(local).join("Programs"));
         }
-        return parse_windows_app_dirs(&dirs, extra_kernel_paths);
+        let mut combined = parse_windows_app_dirs(&dirs, extra_kernel_paths);
+        combined.extend(windows::enumerate_installed_msix_apps(extra_kernel_paths));
+        return normalize_and_dedup_installed_apps(combined, extra_kernel_paths);
     }
 
     #[cfg(not(any(
@@ -855,21 +1976,21 @@ pub fn list_desktop_processes(
 
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     {
-        let raw = read_linux_proc_dir(Path::new("/proc"));
+        let raw = read_linux_proc_dir_detailed(Path::new("/proc"));
         DesktopProcessList {
             supported: true,
             reason: None,
-            processes: normalize_and_dedup_processes(raw, extra_kernel_paths),
+            processes: normalize_and_dedup_processes_detailed(raw, extra_kernel_paths),
         }
     }
 
     #[cfg(target_os = "windows")]
     {
-        let raw = windows::enumerate_processes();
+        let raw = windows::enumerate_processes_detailed();
         DesktopProcessList {
             supported: true,
             reason: None,
-            processes: normalize_and_dedup_processes(raw, extra_kernel_paths),
+            processes: normalize_and_dedup_processes_detailed(raw, extra_kernel_paths),
         }
     }
 
@@ -890,12 +2011,9 @@ pub fn list_desktop_processes(
     }
 }
 
-/// Parses a Linux-style `/proc` directory (`<root>/<pid>/{exe,comm,cmdline}`)
-/// into raw `(process_name, optional_exe_path)` tuples.
-///
-/// Kept platform-independent so unit tests can verify Linux `/proc` parsing on
-/// every host OS using temporary fixtures.
-pub fn read_linux_proc_dir(proc_root: &Path) -> Vec<(String, Option<String>)> {
+/// Parses a Linux-style `/proc` directory (`<root>/<pid>/{exe,comm,cmdline,cwd}`)
+/// into detailed [`RawProcessRecord`] entries including cmdline & CWD for shared runtimes.
+pub fn read_linux_proc_dir_detailed(proc_root: &Path) -> Vec<RawProcessRecord> {
     let Ok(entries) = std::fs::read_dir(proc_root) else {
         return Vec::new();
     };
@@ -908,6 +2026,7 @@ pub fn read_linux_proc_dir(proc_root: &Path) -> Vec<(String, Option<String>)> {
         if !pid_str.bytes().all(|b| b.is_ascii_digit()) || pid_str.is_empty() {
             continue;
         }
+        let pid = pid_str.parse::<u32>().unwrap_or(0);
         let pid_dir = entry.path();
         let exe_path = std::fs::read_link(pid_dir.join("exe"))
             .ok()
@@ -925,9 +2044,10 @@ pub fn read_linux_proc_dir(proc_root: &Path) -> Vec<(String, Option<String>)> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        // Skip kernel threads that have neither a readable `exe` nor a non-empty `cmdline`.
+        let raw_cmdline_bytes = std::fs::read(pid_dir.join("cmdline")).ok();
         if exe_path.is_none() {
-            let cmdline_empty = std::fs::read(pid_dir.join("cmdline"))
+            let cmdline_empty = raw_cmdline_bytes
+                .as_ref()
                 .map(|bytes| bytes.iter().all(|&b| b == 0))
                 .unwrap_or(false);
             if cmdline_empty {
@@ -943,10 +2063,49 @@ pub fn read_linux_proc_dir(proc_root: &Path) -> Vec<(String, Option<String>)> {
             .or(comm);
 
         if let Some(name) = name {
-            rows.push((name, exe_path));
+            let (cmdline, cwd) = if is_shared_runtime(&name) {
+                let cmd = raw_cmdline_bytes
+                    .as_deref()
+                    .map(|bytes| {
+                        bytes
+                            .split(|&b| b == 0)
+                            .filter(|part| !part.is_empty())
+                            .map(|part| String::from_utf8_lossy(part).into_owned())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .filter(|s| !s.is_empty());
+                let cwd = std::fs::read_link(pid_dir.join("cwd"))
+                    .ok()
+                    .and_then(|p| p.to_str().map(str::to_string))
+                    .filter(|s| !s.is_empty());
+                (cmd, cwd)
+            } else {
+                (None, None)
+            };
+            rows.push(RawProcessRecord {
+                pid,
+                name,
+                path: exe_path,
+                cmdline,
+                cwd,
+                msix_package_family: None,
+            });
         }
     }
     rows
+}
+
+/// Parses a Linux-style `/proc` directory (`<root>/<pid>/{exe,comm,cmdline}`)
+/// into raw `(process_name, optional_exe_path)` tuples.
+///
+/// Kept platform-independent so unit tests can verify Linux `/proc` parsing on
+/// every host OS using temporary fixtures.
+pub fn read_linux_proc_dir(proc_root: &Path) -> Vec<(String, Option<String>)> {
+    read_linux_proc_dir_detailed(proc_root)
+        .into_iter()
+        .map(|r| (r.name, r.path))
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
@@ -1006,14 +2165,39 @@ mod macos {
 #[cfg(target_os = "windows")]
 mod windows {
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStringExt;
-    use std::path::PathBuf;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        AppExecLinkInfo, DesktopInstalledApp, RawProcessRecord, is_shared_runtime,
+        msix_package_full_name_to_family, parse_app_exec_link_payload, parse_windows_msix_manifest,
+    };
 
     type Handle = *mut c_void;
+    type HKey = *mut c_void;
 
     const TH32CS_SNAPPROCESS: u32 = 0x2;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+    const PROCESS_VM_READ: u32 = 0x0010;
     const MAX_PATH_CHARS: usize = 32_768;
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const ERROR_NO_MORE_ITEMS: u32 = 259;
+
+    const HKEY_CURRENT_USER: HKey = 0x8000_0001usize as HKey;
+    const KEY_READ: u32 = 0x20019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    const FILE_SHARE_DELETE: u32 = 4;
+    const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+    const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
 
     #[repr(C)]
     struct ProcessEntry {
@@ -1029,6 +2213,23 @@ mod windows {
         exe_file: [u16; 260],
     }
 
+    #[repr(C)]
+    struct ProcessBasicInformation {
+        reserved1: *mut c_void,
+        peb_base_address: *mut c_void,
+        reserved2: [*mut c_void; 2],
+        unique_process_id: usize,
+        reserved3: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
@@ -1041,28 +2242,237 @@ mod windows {
             name: *mut u16,
             size: *mut u32,
         ) -> i32;
+        fn GetPackageFamilyName(
+            process: Handle,
+            package_family_name_length: *mut u32,
+            package_family_name: *mut u16,
+        ) -> i32;
+        fn ReadProcessMemory(
+            process: Handle,
+            base_address: *const c_void,
+            buffer: *mut c_void,
+            size: usize,
+            number_of_bytes_read: *mut usize,
+        ) -> i32;
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *mut c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: Handle,
+        ) -> Handle;
+        fn DeviceIoControl(
+            device: Handle,
+            io_control_code: u32,
+            in_buffer: *mut c_void,
+            in_buffer_size: u32,
+            out_buffer: *mut c_void,
+            out_buffer_size: u32,
+            bytes_returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
         fn CloseHandle(handle: Handle) -> i32;
     }
 
-    fn query_image_path(pid: u32) -> Option<String> {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: Handle,
+            process_information_class: u32,
+            process_information: *mut c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hkey: HKey,
+            sub_key: *const u16,
+            options: u32,
+            sam_desired: u32,
+            result: *mut HKey,
+        ) -> u32;
+        fn RegEnumKeyExW(
+            hkey: HKey,
+            index: u32,
+            name: *mut u16,
+            name_len: *mut u32,
+            reserved: *mut u32,
+            class: *mut u16,
+            class_len: *mut u32,
+            last_write_time: *mut c_void,
+        ) -> u32;
+        fn RegQueryValueExW(
+            hkey: HKey,
+            value_name: *const u16,
+            reserved: *mut u32,
+            reg_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> u32;
+        fn RegCloseKey(hkey: HKey) -> u32;
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn query_image_and_msix(pid: u32) -> (Option<String>, Option<String>) {
         unsafe {
             let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if process.is_null() {
-                return None;
+                return (None, None);
             }
             let mut buffer = vec![0u16; MAX_PATH_CHARS];
             let mut size = buffer.len() as u32;
-            let ok = QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut size);
+            let path = if QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut size) != 0
+            {
+                Some(
+                    PathBuf::from(std::ffi::OsString::from_wide(&buffer[..size as usize]))
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            } else {
+                None
+            };
+
+            let mut fam_len = 0u32;
+            let msix = if GetPackageFamilyName(process, &mut fam_len, std::ptr::null_mut())
+                == ERROR_INSUFFICIENT_BUFFER as i32
+                && fam_len > 1
+                && fam_len <= 256
+            {
+                let mut fam_buf = vec![0u16; fam_len as usize];
+                if GetPackageFamilyName(process, &mut fam_len, fam_buf.as_mut_ptr())
+                    == ERROR_SUCCESS as i32
+                {
+                    let len = fam_buf
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(fam_buf.len());
+                    let s = String::from_utf16_lossy(&fam_buf[..len]).trim().to_string();
+                    (!s.is_empty()).then_some(s)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             CloseHandle(process);
-            (ok != 0).then(|| {
-                PathBuf::from(std::ffi::OsString::from_wide(&buffer[..size as usize]))
-                    .to_string_lossy()
-                    .into_owned()
-            })
+            (path, msix)
         }
     }
 
-    pub(super) fn enumerate_processes() -> Vec<(String, Option<String>)> {
+    #[cfg(target_pointer_width = "64")]
+    unsafe fn read_remote_unicode_string(
+        process: Handle,
+        us: UnicodeString,
+        max_bytes: usize,
+    ) -> Option<String> {
+        let len = us.length as usize;
+        if len == 0 || len > max_bytes || us.buffer.is_null() || (len % 2) != 0 {
+            return None;
+        }
+        let mut raw = vec![0u16; len / 2];
+        let mut read = 0usize;
+        let ok = unsafe {
+            ReadProcessMemory(
+                process,
+                us.buffer.cast(),
+                raw.as_mut_ptr().cast(),
+                len,
+                &mut read,
+            )
+        };
+        if ok == 0 || read < 2 {
+            return None;
+        }
+        let count = (read / 2).min(raw.len());
+        let text = String::from_utf16_lossy(&raw[..count]);
+        let trimmed = text.trim_matches('\0').trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn query_cmdline_and_cwd(pid: u32) -> (Option<String>, Option<String>) {
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
+            if process.is_null() {
+                return (None, None);
+            }
+            let mut pbi: ProcessBasicInformation = std::mem::zeroed();
+            let mut ret_len = 0u32;
+            let status = NtQueryInformationProcess(
+                process,
+                0, // ProcessBasicInformation
+                (&mut pbi as *mut ProcessBasicInformation).cast(),
+                std::mem::size_of::<ProcessBasicInformation>() as u32,
+                &mut ret_len,
+            );
+            if status != 0 || pbi.peb_base_address.is_null() {
+                CloseHandle(process);
+                return (None, None);
+            }
+            // On x64 Windows, PEB.ProcessParameters is at offset 0x20.
+            let mut params_ptr: usize = 0;
+            let mut read = 0usize;
+            if ReadProcessMemory(
+                process,
+                (pbi.peb_base_address as usize + 0x20) as *const c_void,
+                (&mut params_ptr as *mut usize).cast(),
+                std::mem::size_of::<usize>(),
+                &mut read,
+            ) == 0
+                || params_ptr == 0
+            {
+                CloseHandle(process);
+                return (None, None);
+            }
+            // In RTL_USER_PROCESS_PARAMETERS (x64):
+            //   CurrentDirectory.DosPath (UNICODE_STRING) is at offset 0x38
+            //   CommandLine (UNICODE_STRING) is at offset 0x70
+            let mut cwd_us: UnicodeString = std::mem::zeroed();
+            let mut cmd_us: UnicodeString = std::mem::zeroed();
+            let cwd = if ReadProcessMemory(
+                process,
+                (params_ptr + 0x38) as *const c_void,
+                (&mut cwd_us as *mut UnicodeString).cast(),
+                std::mem::size_of::<UnicodeString>(),
+                &mut read,
+            ) != 0
+            {
+                read_remote_unicode_string(process, cwd_us, 8192)
+            } else {
+                None
+            };
+            let cmd = if ReadProcessMemory(
+                process,
+                (params_ptr + 0x70) as *const c_void,
+                (&mut cmd_us as *mut UnicodeString).cast(),
+                std::mem::size_of::<UnicodeString>(),
+                &mut read,
+            ) != 0
+            {
+                read_remote_unicode_string(process, cmd_us, 16_384)
+            } else {
+                None
+            };
+            CloseHandle(process);
+            (cmd, cwd)
+        }
+    }
+
+    #[cfg(not(target_pointer_width = "64"))]
+    fn query_cmdline_and_cwd(_pid: u32) -> (Option<String>, Option<String>) {
+        (None, None)
+    }
+
+    pub(super) fn enumerate_processes_detailed() -> Vec<RawProcessRecord> {
         let mut rows = Vec::new();
         unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -1080,14 +2490,196 @@ mod windows {
                         .position(|&c| c == 0)
                         .unwrap_or(entry.exe_file.len());
                     let name = String::from_utf16_lossy(&entry.exe_file[..len]);
-                    let path = query_image_path(entry.process_id);
-                    rows.push((name, path));
+                    let (path, msix_package_family) = query_image_and_msix(entry.process_id);
+                    let (cmdline, cwd) = if is_shared_runtime(&name) {
+                        query_cmdline_and_cwd(entry.process_id)
+                    } else {
+                        (None, None)
+                    };
+                    rows.push(RawProcessRecord {
+                        pid: entry.process_id,
+                        name,
+                        path,
+                        cmdline,
+                        cwd,
+                        msix_package_family,
+                    });
                 }
                 more = Process32NextW(snapshot, &mut entry) != 0;
             }
             CloseHandle(snapshot);
         }
         rows
+    }
+
+    /// Reads an `IO_REPARSE_TAG_APPEXECLINK` reparse point (Windows Store execution
+    /// aliases under `%LOCALAPPDATA%\Microsoft\WindowsApps\*.exe`).
+    pub(super) fn read_app_exec_link(path: &Path) -> Option<AppExecLinkInfo> {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let handle = CreateFileW(
+                wide.as_ptr(),
+                0, // metadata-only access works even on 0-byte WindowsApps stubs
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            );
+            if handle.is_null() || handle as isize == -1 {
+                return None;
+            }
+            let mut out = vec![0u8; 16 * 1024];
+            let mut returned = 0u32;
+            let ok = DeviceIoControl(
+                handle,
+                FSCTL_GET_REPARSE_POINT,
+                std::ptr::null_mut(),
+                0,
+                out.as_mut_ptr().cast(),
+                out.len() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            );
+            CloseHandle(handle);
+            if ok == 0 || (returned as usize) < 12 {
+                return None;
+            }
+            let tag = u32::from_le_bytes(out[0..4].try_into().ok()?);
+            if tag != IO_REPARSE_TAG_APPEXECLINK {
+                return None;
+            }
+            let data_len = u16::from_le_bytes(out[4..6].try_into().ok()?) as usize;
+            let payload_end = (8 + data_len).min(returned as usize);
+            parse_app_exec_link_payload(&out[8..payload_end])
+        }
+    }
+
+    fn read_reg_sz(hkey: HKey, value_name: &str) -> Option<String> {
+        let wide_name = to_wide_null(value_name);
+        let mut reg_type = 0u32;
+        let mut byte_len = 0u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                std::ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if rc != ERROR_SUCCESS || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) || byte_len < 2 || byte_len > 32_768 {
+            return None;
+        }
+        let mut buf = vec![0u8; byte_len as usize];
+        let rc2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr(),
+                &mut byte_len,
+            )
+        };
+        if rc2 != ERROR_SUCCESS {
+            return None;
+        }
+        let units: Vec<u16> = buf[..(byte_len as usize).min(buf.len())]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&u| u != 0)
+            .collect();
+        let text = String::from_utf16_lossy(&units).trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Enumerates installed Windows MSIX / Store applications for the current user
+    /// from the AppModel Repository registry key (fast, zero-PowerShell).
+    pub(super) fn enumerate_installed_msix_apps(
+        extra_kernel_paths: &[&Path],
+    ) -> Vec<DesktopInstalledApp> {
+        let subkey = to_wide_null(
+            r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+        );
+        let mut root_key: HKey = std::ptr::null_mut();
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_READ,
+                &mut root_key,
+            )
+        };
+        if rc != ERROR_SUCCESS || root_key.is_null() {
+            return Vec::new();
+        }
+
+        let mut apps = Vec::new();
+        let mut idx = 0u32;
+        const MAX_PACKAGES: u32 = 512;
+        while idx < MAX_PACKAGES {
+            let mut name_buf = vec![0u16; 512];
+            let mut name_len = name_buf.len() as u32;
+            let enum_rc = unsafe {
+                RegEnumKeyExW(
+                    root_key,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            idx += 1;
+            if enum_rc == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if enum_rc != ERROR_SUCCESS {
+                continue;
+            }
+            let full_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let Some(family) = msix_package_full_name_to_family(&full_name) else {
+                continue;
+            };
+            let wide_sub = to_wide_null(&full_name);
+            let mut pkg_key: HKey = std::ptr::null_mut();
+            let open_rc = unsafe {
+                RegOpenKeyExW(root_key, wide_sub.as_ptr(), 0, KEY_READ, &mut pkg_key)
+            };
+            if open_rc != ERROR_SUCCESS || pkg_key.is_null() {
+                continue;
+            }
+            let root_folder = read_reg_sz(pkg_key, "PackageRootFolder");
+            unsafe {
+                RegCloseKey(pkg_key);
+            }
+            let Some(folder) = root_folder else {
+                continue;
+            };
+            let install_dir = PathBuf::from(&folder);
+            let manifest_path = install_dir.join("AppxManifest.xml");
+            if let Ok(xml) = std::fs::read_to_string(&manifest_path) {
+                apps.extend(parse_windows_msix_manifest(
+                    &xml,
+                    Some(&install_dir),
+                    Some(&family),
+                    extra_kernel_paths,
+                ));
+            }
+        }
+        unsafe {
+            RegCloseKey(root_key);
+        }
+        apps
     }
 }
 
@@ -1322,5 +2914,188 @@ mod tests {
         let refreshed = list_desktop_installed_apps(false, true, &[]);
         assert!(refreshed.supported);
         assert!(!refreshed.cached);
+    }
+
+    #[test]
+    fn sanitizes_shared_runtime_cmdlines_and_groups_active_instances() {
+        assert!(is_shared_runtime("node.exe"));
+        assert!(is_shared_runtime("/usr/bin/python3.12"));
+        assert!(is_shared_runtime("pwsh"));
+        assert!(!is_shared_runtime("chrome.exe"));
+
+        let raw = r#"node server.js --token sk-secret-123 API_KEY=abcd1234 https://alice:p@ss@proxy.local:8080/x --port 3000"#;
+        let sanitized = sanitize_cmdline(raw);
+        assert!(!sanitized.contains("sk-secret-123"));
+        assert!(!sanitized.contains("abcd1234"));
+        assert!(!sanitized.contains("alice:p@ss"));
+        assert!(sanitized.contains("--token ***"));
+        assert!(sanitized.contains("API_KEY=***"));
+        assert!(sanitized.contains("https://***@proxy.local:8080/x"));
+        assert!(sanitized.contains("--port 3000"));
+
+        let records = vec![
+            RawProcessRecord {
+                pid: 4200,
+                name: "node.exe".into(),
+                path: Some(r"C:\Program Files\nodejs\node.exe".into()),
+                cmdline: Some("node.exe cli.js --api-key supersecret".into()),
+                cwd: Some(r"C:\Work\agent-a\".into()),
+                msix_package_family: None,
+            },
+            RawProcessRecord {
+                pid: 4100,
+                name: "node.exe".into(),
+                path: Some(r"C:\Program Files\nodejs\node.exe".into()),
+                cmdline: Some("node.exe worker.js".into()),
+                cwd: Some(r"C:\Work\agent-b".into()),
+                msix_package_family: None,
+            },
+        ];
+        let list = normalize_and_dedup_processes_detailed(records, &[]);
+        assert_eq!(list.len(), 1);
+        assert!(list[0].is_shared_runtime);
+        assert_eq!(list[0].active_instances.len(), 2);
+        assert_eq!(list[0].active_instances[0].pid, 4100);
+        assert_eq!(
+            list[0].active_instances[1].cmdline_sanitized.as_deref(),
+            Some("node.exe cli.js --api-key ***")
+        );
+        assert_eq!(
+            list[0].active_instances[1].cwd.as_deref(),
+            Some(r"C:\Work\agent-a")
+        );
+    }
+
+    #[test]
+    fn parses_msix_manifest_publisher_id_archive_lnk_and_app_exec_link() {
+        // Known Microsoft Appx PublisherId test vector.
+        assert_eq!(
+            compute_msix_publisher_id(
+                "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+            ),
+            "8wekyb3d8bbwe"
+        );
+        assert_eq!(
+            msix_package_full_name_to_family(
+                "Microsoft.WindowsTerminal_1.20.11781.0_x64__8wekyb3d8bbwe"
+            )
+            .as_deref(),
+            Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("pkg");
+        std::fs::create_dir_all(pkg_dir.join("Assets")).unwrap();
+        // Minimal valid PNG header for icon loading.
+        std::fs::write(
+            pkg_dir.join("Assets").join("Logo.scale-100.png"),
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+        )
+        .unwrap();
+        let manifest = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10">
+  <Identity Name="Microsoft.WindowsTerminal"
+            Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+            Version="1.20.0.0" />
+  <Properties>
+    <DisplayName>Windows Terminal</DisplayName>
+    <Logo>Assets\Logo.png</Logo>
+  </Properties>
+  <Applications>
+    <Application Id="App" Executable="WindowsTerminal.exe">
+      <uap:VisualElements DisplayName="Windows Terminal" Square44x44Logo="Assets\Logo.png" />
+    </Application>
+  </Applications>
+</Package>"#;
+
+        let msix_apps = parse_windows_msix_manifest(manifest, Some(&pkg_dir), None, &[]);
+        assert_eq!(msix_apps.len(), 1);
+        assert!(msix_apps[0].is_msix);
+        assert_eq!(
+            msix_apps[0].package_family.as_deref(),
+            Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe")
+        );
+        assert_eq!(msix_apps[0].process_name, "WindowsTerminal.exe");
+        assert!(
+            msix_apps[0]
+                .icon
+                .as_deref()
+                .is_some_and(|s| s.starts_with("data:image/png;base64,"))
+        );
+
+        // Build a synthetic .msix ZIP archive and resolve it via resolve_app_file.
+        let msix_path = dir.path().join("terminal.msix");
+        {
+            let f = std::fs::File::create(&msix_path).unwrap();
+            let mut zipw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zipw.start_file("AppxManifest.xml", opts).unwrap();
+            std::io::Write::write_all(&mut zipw, manifest.as_bytes()).unwrap();
+            zipw.finish().unwrap();
+        }
+        let resolved_msix = resolve_app_file(&msix_path, &[]).unwrap();
+        assert_eq!(resolved_msix.kind, ResolvedAppTargetKind::MsixPackage);
+        assert_eq!(
+            resolved_msix.package_family.as_deref(),
+            Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe")
+        );
+        assert_eq!(
+            resolved_msix.process_name.as_deref(),
+            Some("WindowsTerminal.exe")
+        );
+
+        // Build a synthetic MS-SHLLINK (.lnk) with LinkInfo pointing to a protected binary.
+        let target_str = r"C:\Billow\billow-kernel.exe";
+        let mut lnk = vec![0u8; 76];
+        lnk[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        lnk[4..20].copy_from_slice(&[
+            0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x46,
+        ]);
+        lnk[20..24].copy_from_slice(&0x02u32.to_le_bytes()); // HasLinkInfo
+        let base_bytes = [target_str.as_bytes(), &[0]].concat();
+        let suffix_bytes = [0u8];
+        let li_header_size = 28u32;
+        let base_off = li_header_size;
+        let suffix_off = base_off + base_bytes.len() as u32;
+        let li_size = suffix_off + suffix_bytes.len() as u32;
+        lnk.extend_from_slice(&li_size.to_le_bytes());
+        lnk.extend_from_slice(&li_header_size.to_le_bytes());
+        lnk.extend_from_slice(&0x01u32.to_le_bytes()); // VolumeIDAndLocalBasePath
+        lnk.extend_from_slice(&0u32.to_le_bytes()); // VolumeIDOffset
+        lnk.extend_from_slice(&base_off.to_le_bytes());
+        lnk.extend_from_slice(&0u32.to_le_bytes()); // CommonNetworkRelativeLinkOffset
+        lnk.extend_from_slice(&suffix_off.to_le_bytes());
+        lnk.extend_from_slice(&base_bytes);
+        lnk.extend_from_slice(&suffix_bytes);
+
+        assert_eq!(parse_lnk_bytes(&lnk).as_deref(), Some(target_str));
+        let lnk_path = dir.path().join("kernel.lnk");
+        std::fs::write(&lnk_path, &lnk).unwrap();
+        let resolved_lnk = resolve_app_file(&lnk_path, &[]).unwrap();
+        assert_eq!(resolved_lnk.kind, ResolvedAppTargetKind::Shortcut);
+        assert_eq!(resolved_lnk.path.as_deref(), Some(target_str));
+        assert!(resolved_lnk.protected, "protected kernel shortcut must stay marked protected");
+
+        // Parse an AppExecLink reparse buffer payload.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&3u32.to_le_bytes()); // version = 3
+        for s in [
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe",
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal\wt.exe",
+        ] {
+            for u in s.encode_utf16() {
+                payload.extend_from_slice(&u.to_le_bytes());
+            }
+            payload.extend_from_slice(&0u16.to_le_bytes());
+        }
+        let exec_link = parse_app_exec_link_payload(&payload).expect("AppExecLink parsed");
+        assert_eq!(
+            exec_link.package_family,
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe"
+        );
+        assert!(exec_link.target_exe.ends_with("wt.exe"));
     }
 }

@@ -35,6 +35,10 @@ mod override_library;
 mod packed;
 mod probe;
 mod profile;
+#[allow(unused_imports)]
+pub(crate) use profile::app_rules;
+#[allow(unused_imports)]
+pub(crate) use profile::inbounds;
 mod secret_store;
 mod shell;
 mod shutdown;
@@ -7025,6 +7029,7 @@ enum BackendAction {
     TestAll,
     RefreshAllProfiles,
     CopyProxyEnv,
+    CopyInboundUrl(String),
 }
 
 #[cfg(desktop)]
@@ -7047,6 +7052,7 @@ impl BackendAction {
             TrayCommand::TestAll => Self::TestAll,
             TrayCommand::RefreshAllProfiles => Self::RefreshAllProfiles,
             TrayCommand::CopyProxyEnv => Self::CopyProxyEnv,
+            TrayCommand::CopyInboundUrl(url) => Self::CopyInboundUrl(url),
             TrayCommand::Quit => Self::Quit,
         }
     }
@@ -7430,6 +7436,15 @@ fn run_tray_quick_action(app: &AppHandle, action: BackendAction) {
                 ),
             }
         }
+        BackendAction::CopyInboundUrl(url) => {
+            match write_system_clipboard(&url) {
+                Ok(()) => notify_tray(app, &format!("已复制入口地址：{url}")),
+                Err(reason) => notify_tray(
+                    app,
+                    &i18n::tr_args(i18n::Key::TrayCopyProxyEnvFailed, &[("reason", &reason)]),
+                ),
+            }
+        }
         _ => unreachable!(),
     }
 }
@@ -7458,7 +7473,8 @@ fn dispatch(app: &AppHandle, action: BackendAction, notify_failure: bool) {
         | BackendAction::TestGroup(_)
         | BackendAction::SelectFastest(_)
         | BackendAction::RefreshAllProfiles
-        | BackendAction::CopyProxyEnv) => {
+        | BackendAction::CopyProxyEnv
+        | BackendAction::CopyInboundUrl(_)) => {
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 run_tray_quick_action(&app, action);
@@ -7535,6 +7551,7 @@ fn apply_action(app: &AppHandle, action: BackendAction) -> Result<ProfileSnapsho
         | BackendAction::SelectFastest(_)
         | BackendAction::RefreshAllProfiles
         | BackendAction::CopyProxyEnv
+        | BackendAction::CopyInboundUrl(_)
         | BackendAction::Quit => unreachable!("handled synchronously"),
     }
 }

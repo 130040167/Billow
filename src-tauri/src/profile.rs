@@ -14,6 +14,11 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 
+#[path = "app_rules.rs"]
+pub mod app_rules;
+#[path = "inbounds.rs"]
+pub mod inbounds;
+
 use crate::age_key;
 use crate::custom_nodes::{
     self, CUSTOM_PROFILE_ID, CUSTOM_PROFILE_NAME, CustomNode, CustomNodeWarning, CustomNodesState,
@@ -600,9 +605,18 @@ pub struct KernelSettings {
     pub dns: DnsSettings,
     #[serde(default)]
     pub tun: TunSettings,
-    /// Desktop per-app / per-process split routing rules (R6, ADR-1).
+    /// Desktop per-app / per-process split routing rules (R6, ADR-1, legacy).
     #[serde(default)]
     pub desktop_app_split: DesktopAppSplit,
+    /// Per-application fine-grained routing, shared-runtime filters, split-lanes & LAN whitelist (R3).
+    #[serde(default, skip_serializing_if = "app_rules::AppRoutingConfig::is_default")]
+    pub app_routing: app_rules::AppRoutingConfig,
+    /// Up to 16 user-defined custom local proxy inbounds (R4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_inbounds: Vec<inbounds::CustomInbound>,
+    /// Dedicated Windows WSL 2 mixed proxy channel (R5, default OFF).
+    #[serde(default, skip_serializing_if = "inbounds::WslInboundConfig::is_default")]
+    pub wsl_proxy: inbounds::WslInboundConfig,
     /// Managed Tailnet split routing and MagicDNS injection (R3, ADR-5).
     #[serde(default)]
     pub tailscale_routing: TailscaleRoutingSettings,
@@ -658,6 +672,12 @@ pub struct KernelSettings {
     /// Device-local: private ranges stay reachable while the Kill Switch blocks.
     #[serde(default, skip_serializing_if = "is_false")]
     pub kill_switch_allow_lan: bool,
+    /// Windows persistent WFP Kill Switch opt-in (R8, default OFF).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub persistent_kill_switch: bool,
+    /// Windows persistent Kill Switch offline LAN/NAS whitelist opt-in (R8, default OFF).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub kill_switch_offline_lan_whitelist: bool,
     /// Optional external Clash/Mihomo controller API exposure (R12).
     /// Disabled by default: forces loopback-only isolation.
     #[serde(default, skip_serializing_if = "ExternalControllerSettings::is_default")]
@@ -1017,6 +1037,18 @@ pub struct DnsSettings {
     pub direct_nameserver: Vec<String>,
     pub nameserver_policy: BTreeMap<String, Vec<String>>,
     pub hosts: BTreeMap<String, Vec<String>>,
+    /// Sync Windows NRPT split-DNS rules into Billow Rust DNS (`Custom > NRPT > Built-in`, R2).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sync_nrpt: bool,
+    /// Strict DNS Fail-Closed mode on Billow Rust kernel (R2).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fail_closed: bool,
+    /// Three-layer IPv6 leak block preference (TUN data plane + AAAA suppression + WFP, R2).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub block_ipv6: bool,
+    /// Intercept UDP/TCP port 853 (DoT/DoQ bypass) in desktop TUN (R2).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub intercept_dot_doq_853: bool,
 }
 
 impl Default for DnsSettings {
@@ -1057,6 +1089,10 @@ impl Default for DnsSettings {
             direct_nameserver: Vec::new(),
             nameserver_policy: BTreeMap::new(),
             hosts: BTreeMap::new(),
+            sync_nrpt: false,
+            fail_closed: false,
+            block_ipv6: false,
+            intercept_dot_doq_853: false,
         }
     }
 }
@@ -1075,6 +1111,12 @@ pub struct TunSettings {
     pub route_address: Option<Vec<String>>,
     /// `tun.route-exclude-address`; `None` follows the profile. Desktop only.
     pub route_exclude_address: Option<Vec<String>>,
+    /// Auto-exclude active third-party VPN virtual adapters in desktop TUN route planning (R2).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_exclude_vpn: bool,
+    /// Custom VPN / corporate private CIDRs excluded from desktop TUN routing (R2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vpn_exclude_cidrs: Vec<String>,
 }
 
 impl Default for TunSettings {
@@ -1091,6 +1133,8 @@ impl Default for TunSettings {
             device: String::new(),
             route_address: None,
             route_exclude_address: None,
+            auto_exclude_vpn: false,
+            vpn_exclude_cidrs: Vec::new(),
         }
     }
 }
@@ -1336,14 +1380,21 @@ impl TunSettings {
         self.route_address = self.route_address.map(|items| normalize_cidrs(&items)).filter(|items| !items.is_empty());
         self.route_exclude_address =
             self.route_exclude_address.map(|items| normalize_cidrs(&items)).filter(|items| !items.is_empty());
+        self.vpn_exclude_cidrs = normalize_cidrs(&self.vpn_exclude_cidrs);
         self
     }
 
     fn validate(&self) -> Result<(), String> {
-        for (label, items) in [("只让这些地址走 TUN", &self.route_address), ("不走 TUN 的地址", &self.route_exclude_address)] {
+        for (label, items) in [
+            ("只让这些地址走 TUN", &self.route_address),
+            ("不走 TUN 的地址", &self.route_exclude_address),
+        ] {
             if let Some(bad) = items.as_deref().and_then(invalid_cidr) {
                 return Err(format!("{label}中的「{bad}」不是有效的 IP 或网段，例如 192.168.0.0/16"));
             }
+        }
+        if let Some(bad) = invalid_cidr(&self.vpn_exclude_cidrs) {
+            return Err(format!("VPN 排除网段中的「{bad}」不是有效的 IP 或网段，例如 10.8.0.0/16"));
         }
         Ok(())
     }
@@ -1991,6 +2042,15 @@ pub struct ProfileSnapshot {
     /// Live evaluation of managed Tailscale routing & coexistence conflicts (R3, ADR-5).
     #[serde(default)]
     pub tailscale_routing_state: TailscaleRoutingState,
+    /// Runtime-only LAN Exposure Guard narrowing status (R7). Never mutates saved `allow_lan`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lan_guard_narrowed: bool,
+    /// Summaries of configured custom local inbounds + WSL 2 channel for tray & UI (R4, R5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_inbound_summaries: Vec<inbounds::CustomInboundTraySummary>,
+    /// Explicit degradation warnings when running `app_routing` on Mihomo (R1, R3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_rule_degradations: Vec<app_rules::AppRuleDegradation>,
 }
 
 impl ProfileSnapshot {
@@ -5216,6 +5276,13 @@ pub struct ProfileBook {
     /// A TUN reload respawned the desktop kernel with the Kill Switch on: the
     /// Windows block must be re-armed for the adapter it recreated (R5).
     kill_switch_rearm_due: bool,
+    /// Pure runtime LAN Exposure Guard narrowing flag (R7). Never persisted or
+    /// allowed to mutate `settings.allow_lan` / `custom_inbounds[*].allow_lan`.
+    lan_guard_narrowed: bool,
+    /// Runtime-detected WSL 2 listen addresses (e.g. `["127.0.0.1", "172.24.16.1"]`, R5).
+    wsl_listen_addresses: Vec<String>,
+    /// Runtime-detected host IPv4 default gateways excluded from LAN direct bypasses (R3).
+    default_gateways: Vec<String>,
     /// Android status hero node and delay keyed by a fingerprint of their
     /// inputs, so the widget tick does not rebuild the node catalog (R8).
     #[cfg(any(target_os = "android", test))]
@@ -5356,6 +5423,9 @@ impl ProfileBook {
             packet_expect_up: false,
             packet_session_errors: Vec::new(),
             kill_switch_rearm_due: false,
+            lan_guard_narrowed: false,
+            wsl_listen_addresses: vec!["127.0.0.1".to_string()],
+            default_gateways: Vec::new(),
             #[cfg(any(target_os = "android", test))]
             hero_cache: Mutex::new(None),
             #[cfg(test)]
@@ -5523,7 +5593,41 @@ impl ProfileBook {
             kill_switch_blocking: self.kill_switch_block.is_some(),
             linux_system_proxy,
             tailscale_routing_state: self.tailscale_routing_state(),
+            lan_guard_narrowed: self.lan_guard_narrowed,
+            custom_inbound_summaries: self.custom_inbound_summaries(),
+            app_rule_degradations: self.app_rule_degradations(),
         }
+    }
+
+    pub fn lan_guard_narrowed(&self) -> bool {
+        self.lan_guard_narrowed
+    }
+
+    pub fn snapshots_store(&self) -> &SnapshotStore {
+        &self.snapshots
+    }
+
+    pub fn custom_inbound_summaries(&self) -> Vec<inbounds::CustomInboundTraySummary> {
+        inbounds::build_inbound_summaries(
+            &self.settings.custom_inbounds,
+            &self.settings.wsl_proxy,
+            &self.wsl_listen_addresses,
+            self.lan_guard_narrowed,
+        )
+    }
+
+    pub fn app_rule_degradations(&self) -> Vec<app_rules::AppRuleDegradation> {
+        if !self.settings.app_routing.enabled {
+            return Vec::new();
+        }
+        let opts = app_rules::AppRoutingCompileOptions {
+            ipv6_blocked: self.settings.dns.block_ipv6,
+            default_gateways: self.default_gateways.clone(),
+            ..Default::default()
+        };
+        app_rules::compile_app_routing_for_engine(&self.settings.app_routing, self.engine, &opts)
+            .map(|c| c.degradations)
+            .unwrap_or_default()
     }
 
     fn tailscale_routing_state(&self) -> TailscaleRoutingState {
@@ -6310,13 +6414,24 @@ impl ProfileBook {
         }
     }
 
+    fn runtime_compile_context(&self) -> RuntimeCompileContext {
+        RuntimeCompileContext {
+            engine: self.engine,
+            lan_narrowed: self.lan_guard_narrowed,
+            wsl_listen_addresses: self.wsl_listen_addresses.clone(),
+            default_gateways: self.default_gateways.clone(),
+        }
+    }
+
     fn apply_launch_settings(&self, yaml: &str) -> Result<(String, Option<i64>), String> {
-        apply_settings_for_platform(
+        let ctx = self.runtime_compile_context();
+        apply_settings_for_platform_with_context(
             yaml,
             &self.launch_settings(),
             self.platform == ClientPlatform::Desktop,
             self.is_apple_packet_tunnel(),
             self.active_probe_slot_count(),
+            &ctx,
         )
     }
 
@@ -8089,6 +8204,7 @@ impl ProfileBook {
             })
             .collect();
         self.settings = disk.settings;
+        self.settings.migrate_legacy_desktop_app_split_in_place();
         self.settings.external_controller.sanitize_for_load();
         self.engine = disk.engine;
         nodes::set_probe_config(
@@ -8528,6 +8644,7 @@ impl ProfileBook {
         let (node_probe, kill_switch, kill_switch_allow_lan) =
             (self.settings.node_probe, self.settings.kill_switch, self.settings.kill_switch_allow_lan);
         self.settings = KernelSettings { node_probe, kill_switch, kill_switch_allow_lan, ..state.settings.normalized() };
+        self.settings.migrate_legacy_desktop_app_split_in_place();
         self.settings.external_controller.sanitize_for_load();
         nodes::set_probe_config(
             &self.settings.test_url,
@@ -9889,6 +10006,9 @@ impl KernelSettings {
         self.dns = self.dns.normalized();
         self.tun = self.tun.normalized();
         self.desktop_app_split = self.desktop_app_split.normalized();
+        self.app_routing = self.app_routing.normalized();
+        self.custom_inbounds = inbounds::normalize_custom_inbounds(self.custom_inbounds);
+        self.wsl_proxy = self.wsl_proxy.normalized();
         self.tailscale_routing = self.tailscale_routing.normalized();
         self.external_controller = self.external_controller.normalized();
         self.geodata_loader = self
@@ -9945,6 +10065,7 @@ impl KernelSettings {
         self.tun.validate()?;
         self.dns.validate(self.dns_override)?;
         self.desktop_app_split.validate()?;
+        self.app_routing.validate()?;
         self.tailscale_routing.validate()?;
         self.external_controller.validate()?;
         for (label, items) in [
@@ -9981,7 +10102,25 @@ impl KernelSettings {
             }
             taken.push((label, port));
         }
+        let reserved_u16: Vec<(&str, u16)> = taken
+            .iter()
+            .filter_map(|(label, port)| u16::try_from(*port).ok().map(|p| (*label, p)))
+            .collect();
+        inbounds::validate_inbounds(&self.custom_inbounds, &self.wsl_proxy, &reserved_u16)?;
         Ok(())
+    }
+
+    /// Losslessly migrates legacy `desktop_app_split` into `app_routing` the first
+    /// time an upgraded installation or old backup is loaded (R3).
+    pub fn migrate_legacy_desktop_app_split_in_place(&mut self) {
+        if !self.app_routing.migrated_from_legacy
+            && !self.app_routing.enabled
+            && self.app_routing.rules.is_empty()
+            && self.desktop_app_split.enabled
+            && !self.desktop_app_split.processes.is_empty()
+        {
+            self.app_routing = app_rules::migrate_from_desktop_app_split(&self.desktop_app_split);
+        }
     }
 
     fn listener_ports(&self) -> [Option<u16>; 5] {
@@ -10194,6 +10333,100 @@ fn apply_external_controller_policy(
     }
 }
 
+/// Pure runtime compilation context passed into [`apply_settings_for_platform_with_context`].
+/// Carries engine identity, LAN Exposure Guard runtime narrowing override, detected
+/// WSL 2 listen addresses, and active default gateways without mutating persisted settings.
+#[derive(Debug, Clone)]
+pub struct RuntimeCompileContext {
+    pub engine: Engine,
+    pub lan_narrowed: bool,
+    pub wsl_listen_addresses: Vec<String>,
+    pub default_gateways: Vec<String>,
+}
+
+impl Default for RuntimeCompileContext {
+    fn default() -> Self {
+        Self {
+            engine: Engine::Mihomo,
+            lan_narrowed: false,
+            wsl_listen_addresses: vec!["127.0.0.1".to_string()],
+            default_gateways: Vec::new(),
+        }
+    }
+}
+
+fn collect_available_targets(map: &serde_yaml::Mapping) -> BTreeSet<String> {
+    let mut targets = BTreeSet::new();
+    for section in ["proxies", "proxy-groups"] {
+        if let Some(seq) = map
+            .get(Value::String(section.to_string()))
+            .and_then(Value::as_sequence)
+        {
+            for item in seq {
+                if let Some(name) = item
+                    .as_mapping()
+                    .and_then(|m| m.get(Value::String("name".to_string())))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    targets.insert(name.to_string());
+                }
+            }
+        }
+    }
+    targets
+}
+
+fn inject_compiled_inbounds(
+    map: &mut serde_yaml::Mapping,
+    compiled: inbounds::CompiledInbounds,
+) {
+    let key = |name: &str| Value::String(name.to_string());
+    if !compiled.listeners.is_empty() {
+        let managed_names: BTreeSet<String> = compiled
+            .listeners
+            .iter()
+            .filter_map(|v| {
+                v.as_mapping()
+                    .and_then(|m| m.get(key("name")))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+        let mut listeners = map
+            .get(key("listeners"))
+            .and_then(Value::as_sequence)
+            .cloned()
+            .unwrap_or_default();
+        listeners.retain(|item| {
+            let name = item
+                .as_mapping()
+                .and_then(|m| m.get(key("name")))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            !managed_names.contains(name)
+        });
+        listeners.extend(compiled.listeners);
+        map.insert(key("listeners"), Value::Sequence(listeners));
+    }
+
+    if !compiled.sub_rules.is_empty() {
+        let mut sub_rules = map
+            .get(key("sub-rules"))
+            .and_then(Value::as_mapping)
+            .cloned()
+            .unwrap_or_default();
+        for (name, rules) in compiled.sub_rules {
+            sub_rules.insert(
+                Value::String(name),
+                Value::Sequence(rules.into_iter().map(Value::String).collect()),
+            );
+        }
+        map.insert(key("sub-rules"), Value::Mapping(sub_rules));
+    }
+}
+
 fn apply_settings(
     yaml: &str,
     settings: &KernelSettings,
@@ -10209,6 +10442,24 @@ fn apply_settings_for_platform(
     desktop: bool,
     packet_tunnel: bool,
     probe_slots: usize,
+) -> Result<(String, Option<i64>), String> {
+    apply_settings_for_platform_with_context(
+        yaml,
+        settings,
+        desktop,
+        packet_tunnel,
+        probe_slots,
+        &RuntimeCompileContext::default(),
+    )
+}
+
+pub fn apply_settings_for_platform_with_context(
+    yaml: &str,
+    settings: &KernelSettings,
+    desktop: bool,
+    packet_tunnel: bool,
+    probe_slots: usize,
+    ctx: &RuntimeCompileContext,
 ) -> Result<(String, Option<i64>), String> {
     let mut value: Value = serde_yaml::from_str(yaml).map_err(|_| content_error())?;
     let Some(map) = value.as_mapping_mut() else {
@@ -10327,7 +10578,12 @@ fn apply_settings_for_platform(
         }
         map.insert(key("tun"), Value::Mapping(tun));
     }
-    if let Some(flag) = settings.allow_lan {
+    if ctx.lan_narrowed {
+        // LAN Exposure Guard pure runtime override (R7): force main listener
+        // back to 127.0.0.1 without ever mutating saved `settings.allow_lan`.
+        map.insert(key("allow-lan"), Value::Bool(false));
+        map.insert(key("bind-address"), Value::String("127.0.0.1".into()));
+    } else if let Some(flag) = settings.allow_lan {
         map.insert(key("allow-lan"), Value::Bool(flag));
         let bind = map.get("bind-address").and_then(Value::as_str);
         if !flag {
@@ -10340,7 +10596,10 @@ fn apply_settings_for_platform(
             map.insert(key("bind-address"), Value::String("*".into()));
         }
     }
-    if let Some(flag) = settings.ipv6 {
+    if settings.dns.block_ipv6 {
+        // Three-layer IPv6 leak block (R2): suppress IPv6 at config + DNS level.
+        map.insert(key("ipv6"), Value::Bool(false));
+    } else if let Some(flag) = settings.ipv6 {
         map.insert(key("ipv6"), Value::Bool(flag));
     }
     if let Some(level) = &settings.log_level {
@@ -10356,7 +10615,21 @@ fn apply_settings_for_platform(
         map.insert(key("find-process-mode"), Value::String(mode.clone()));
     }
     if settings.dns_override {
-        map.insert(key("dns"), settings.dns.to_value());
+        let mut dns_val = settings.dns.to_value();
+        if let Some(dns_map) = dns_val.as_mapping_mut() {
+            if settings.dns.block_ipv6 {
+                dns_map.insert(key("ipv6"), Value::Bool(false));
+            }
+            if ctx.engine == Engine::Rust {
+                if settings.dns.sync_nrpt {
+                    dns_map.insert(key("sync-nrpt"), Value::Bool(true));
+                }
+                if settings.dns.fail_closed {
+                    dns_map.insert(key("fail-closed"), Value::Bool(true));
+                }
+            }
+        }
+        map.insert(key("dns"), dns_val);
         if settings.dns.use_hosts && !settings.dns.hosts.is_empty() {
             let mut hosts = map
                 .get(key("hosts"))
@@ -10372,6 +10645,23 @@ fn apply_settings_for_platform(
                 hosts.insert(Value::String(domain.clone()), entry);
             }
             map.insert(key("hosts"), Value::Mapping(hosts));
+        }
+    } else if settings.dns.block_ipv6
+        || (ctx.engine == Engine::Rust && (settings.dns.sync_nrpt || settings.dns.fail_closed))
+    {
+        // Even when full dns_override is off, honor explicit R2 leak-protection toggles on existing dns block.
+        if let Some(dns_map) = map.get_mut(key("dns")).and_then(Value::as_mapping_mut) {
+            if settings.dns.block_ipv6 {
+                dns_map.insert(key("ipv6"), Value::Bool(false));
+            }
+            if ctx.engine == Engine::Rust {
+                if settings.dns.sync_nrpt {
+                    dns_map.insert(key("sync-nrpt"), Value::Bool(true));
+                }
+                if settings.dns.fail_closed {
+                    dns_map.insert(key("fail-closed"), Value::Bool(true));
+                }
+            }
         }
     }
     if let Some(flag) = settings.geodata_mode {
@@ -10477,9 +10767,17 @@ fn apply_settings_for_platform(
         tun.insert(key("auto-route"), Value::Bool(tun_settings.auto_route));
         tun.insert(key("auto-detect-interface"), Value::Bool(tun_settings.auto_detect_interface));
         tun.insert(key("strict-route"), Value::Bool(tun_settings.strict_route));
+        let mut dns_hijack = tun_settings.dns_hijack.clone();
+        if settings.dns.intercept_dot_doq_853 && ctx.engine == Engine::Rust {
+            for entry in ["any:853", "tcp://any:853"] {
+                if !dns_hijack.iter().any(|h| h.eq_ignore_ascii_case(entry)) {
+                    dns_hijack.push(entry.to_string());
+                }
+            }
+        }
         tun.insert(
             key("dns-hijack"),
-            Value::Sequence(tun_settings.dns_hijack.iter().map(|item| Value::String(item.clone())).collect()),
+            Value::Sequence(dns_hijack.into_iter().map(Value::String).collect()),
         );
         if tun_settings.mtu > 0 {
             tun.insert(key("mtu"), Value::Number(u64::from(tun_settings.mtu).into()));
@@ -10496,8 +10794,13 @@ fn apply_settings_for_platform(
                 tun.insert(key(field), strings(items));
             }
         }
-        let routes = settings.system_proxy.tailscale_routes();
-        if !routes.is_empty() {
+        let mut extra_excludes = settings.system_proxy.tailscale_routes();
+        for cidr in &tun_settings.vpn_exclude_cidrs {
+            if !extra_excludes.contains(cidr) {
+                extra_excludes.push(cidr.clone());
+            }
+        }
+        if !extra_excludes.is_empty() {
             // Rebuild from the active profile on each reload, including legacy per-family lists.
             let mut merged = Vec::new();
             for name in ["route-exclude-address", "inet4-route-exclude-address", "inet6-route-exclude-address"] {
@@ -10507,7 +10810,7 @@ fn apply_settings_for_platform(
                     Some(item) => merged.push(item),
                 }
             }
-            for item in routes.into_iter().map(Value::String) {
+            for item in extra_excludes.into_iter().map(Value::String) {
                 if !merged.contains(&item) {
                     merged.push(item);
                 }
@@ -10515,7 +10818,104 @@ fn apply_settings_for_platform(
             tun.insert(key("route-exclude-address"), Value::Sequence(merged));
         }
         map.insert(key("tun"), Value::Mapping(tun));
-        inject_desktop_app_split(map, &settings.desktop_app_split);
+
+        // Compile per-app routing (R3): Rust emits full `x-billow-app-rules`;
+        // Mihomo emits compatible Clash rules subset. Falls back to legacy `desktop_app_split`
+        // when `app_routing` is disabled.
+        let available_targets = collect_available_targets(map);
+        if settings.app_routing.enabled {
+            let app_opts = app_rules::AppRoutingCompileOptions {
+                ipv6_blocked: settings.dns.block_ipv6,
+                default_gateways: ctx.default_gateways.clone(),
+                extra_protected_processes: Vec::new(),
+                available_targets: available_targets.clone(),
+            };
+            if let Ok(compiled_app) =
+                app_rules::compile_app_routing_for_engine(&settings.app_routing, ctx.engine, &app_opts)
+            {
+                if compiled_app.requires_find_process {
+                    map.insert(key("find-process-mode"), Value::String("always".to_string()));
+                }
+                if let Some(rust_block) = compiled_app.rust_block {
+                    map.insert(key("x-billow-app-rules"), rust_block);
+                } else {
+                    map.remove(key("x-billow-app-rules"));
+                }
+                if !compiled_app.mihomo_extra_proxies.is_empty() {
+                    let proxies_entry = map
+                        .entry(key("proxies"))
+                        .or_insert_with(|| Value::Sequence(Vec::new()));
+                    if !proxies_entry.is_sequence() {
+                        *proxies_entry = Value::Sequence(Vec::new());
+                    }
+                    if let Some(seq) = proxies_entry.as_sequence_mut() {
+                        for sp in compiled_app.mihomo_extra_proxies {
+                            let sp_name = sp
+                                .as_mapping()
+                                .and_then(|m| m.get(key("name")))
+                                .and_then(Value::as_str);
+                            let exists = sp_name.is_some_and(|n| {
+                                seq.iter().any(|p| {
+                                    p.as_mapping()
+                                        .and_then(|m| m.get(key("name")))
+                                        .and_then(Value::as_str)
+                                        == Some(n)
+                                })
+                            });
+                            if !exists {
+                                seq.push(sp);
+                            }
+                        }
+                    }
+                }
+                if !compiled_app.mihomo_prepend_rules.is_empty() {
+                    let entry = map
+                        .entry(key("rules"))
+                        .or_insert_with(|| Value::Sequence(Vec::new()));
+                    if !entry.is_sequence() {
+                        *entry = Value::Sequence(Vec::new());
+                    }
+                    if let Some(seq) = entry.as_sequence_mut() {
+                        let prepended: Vec<Value> = compiled_app
+                            .mihomo_prepend_rules
+                            .into_iter()
+                            .map(Value::String)
+                            .collect();
+                        seq.splice(0..0, prepended);
+                    }
+                }
+            }
+        } else {
+            map.remove(key("x-billow-app-rules"));
+            inject_desktop_app_split(map, &settings.desktop_app_split);
+        }
+
+        // Compile custom local proxy inbounds (up to 16) + WSL 2 channel (R4, R5, R7).
+        if !settings.custom_inbounds.is_empty() || settings.wsl_proxy.enabled {
+            let compiled_inbounds = inbounds::compile_inbounds_to_yaml(
+                &settings.custom_inbounds,
+                &settings.wsl_proxy,
+                &ctx.wsl_listen_addresses,
+                ctx.lan_narrowed,
+                settings.dns.block_ipv6,
+                ctx.engine,
+                &available_targets,
+            );
+            inject_compiled_inbounds(map, compiled_inbounds);
+        }
+    } else if !settings.custom_inbounds.is_empty() {
+        // Non-desktop (e.g. billow-server) also supports custom local inbounds (R4).
+        let available_targets = collect_available_targets(map);
+        let compiled_inbounds = inbounds::compile_inbounds_to_yaml(
+            &settings.custom_inbounds,
+            &inbounds::WslInboundConfig::default(),
+            &[],
+            ctx.lan_narrowed,
+            settings.dns.block_ipv6,
+            ctx.engine,
+            &available_targets,
+        );
+        inject_compiled_inbounds(map, compiled_inbounds);
     }
     // Probe ports that cannot be reserved never block connecting: listeners
     // are skipped and per-node checks report "unavailable" (R1, R8, R9).
@@ -11571,6 +11971,151 @@ impl ProfileBook {
             return Err(err);
         }
         Ok(snap)
+    }
+
+    /// Updates per-application fine-grained routing configuration (R3).
+    pub fn set_app_routing(
+        &mut self,
+        config: app_rules::AppRoutingConfig,
+        kernel: &mut dyn KernelLaunch,
+        proxy: &mut dyn SystemProxy,
+        tun: &mut dyn TunGrant,
+        vpn: &mut dyn VpnGrant,
+    ) -> Result<ProfileSnapshot, String> {
+        if config.enabled {
+            match self.platform {
+                ClientPlatform::MacPacketTunnel => {
+                    return Err(crate::i18n::tr_args(
+                        crate::i18n::Key::DesktopAppSplitUnsupported,
+                        &[("reason", "macOS Packet Tunnel App Sandbox")],
+                    ));
+                }
+                ClientPlatform::Android | ClientPlatform::Ios => {
+                    return Err(crate::i18n::tr_args(
+                        crate::i18n::Key::DesktopAppSplitUnsupported,
+                        &[("reason", self.platform.as_str())],
+                    ));
+                }
+                ClientPlatform::Desktop => {}
+            }
+        }
+        let mut normalized = config.normalized();
+        normalized.migrated_from_legacy = true;
+        normalized.validate()?;
+        let mut next = self.settings.clone();
+        next.app_routing = normalized;
+        let snap = self.save_device_settings(next, kernel, proxy, tun, vpn);
+        if let Some(err) = snap.input_error.clone() {
+            return Err(err);
+        }
+        Ok(snap)
+    }
+
+    /// Validates and saves up to 16 custom local proxy inbounds (R4).
+    /// Validation runs strictly before mutating live config so invalid port/auth
+    /// edits never interrupt running inbounds.
+    pub fn set_custom_inbounds(
+        &mut self,
+        custom_inbounds: Vec<inbounds::CustomInbound>,
+        kernel: &mut dyn KernelLaunch,
+        proxy: &mut dyn SystemProxy,
+        tun: &mut dyn TunGrant,
+        vpn: &mut dyn VpnGrant,
+    ) -> Result<ProfileSnapshot, String> {
+        let normalized = inbounds::normalize_custom_inbounds(custom_inbounds);
+        let mut candidate = self.settings.clone();
+        candidate.custom_inbounds = normalized;
+        let mixed = candidate
+            .mixed_port
+            .map(i64::from)
+            .or(self.mixed_port)
+            .or(Some(FALLBACK_MIXED_PORT));
+        candidate.validate(mixed)?;
+        let snap = self.save_device_settings(candidate, kernel, proxy, tun, vpn);
+        if let Some(err) = snap.input_error.clone() {
+            return Err(err);
+        }
+        Ok(snap)
+    }
+
+    /// Validates and saves the Windows WSL 2 dedicated proxy channel (R5).
+    pub fn set_wsl_proxy(
+        &mut self,
+        wsl_proxy: inbounds::WslInboundConfig,
+        listen_addresses: Option<Vec<String>>,
+        kernel: &mut dyn KernelLaunch,
+        proxy: &mut dyn SystemProxy,
+        tun: &mut dyn TunGrant,
+        vpn: &mut dyn VpnGrant,
+    ) -> Result<ProfileSnapshot, String> {
+        let mut candidate = self.settings.clone();
+        candidate.wsl_proxy = wsl_proxy.normalized();
+        let mixed = candidate
+            .mixed_port
+            .map(i64::from)
+            .or(self.mixed_port)
+            .or(Some(FALLBACK_MIXED_PORT));
+        candidate.validate(mixed)?;
+        if let Some(addrs) = listen_addresses {
+            let cleaned: Vec<String> = addrs
+                .into_iter()
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect();
+            self.wsl_listen_addresses = if cleaned.is_empty() {
+                vec!["127.0.0.1".to_string()]
+            } else {
+                cleaned
+            };
+        }
+        let snap = self.save_device_settings(candidate, kernel, proxy, tun, vpn);
+        if let Some(err) = snap.input_error.clone() {
+            return Err(err);
+        }
+        Ok(snap)
+    }
+
+    /// Applies the pure runtime LAN Exposure Guard narrowing override (R7).
+    /// NEVER mutates persisted `settings.allow_lan` or `custom_inbounds[*].allow_lan`.
+    /// When connected and the narrowed state flips, reloads the kernel so main &
+    /// custom listeners immediately narrow to `127.0.0.1` or restore user settings.
+    pub fn set_lan_guard_narrowed(
+        &mut self,
+        narrowed: bool,
+        kernel: &mut dyn KernelLaunch,
+        _proxy: &mut dyn SystemProxy,
+        _tun: &mut dyn TunGrant,
+        _vpn: &mut dyn VpnGrant,
+    ) -> ProfileSnapshot {
+        if self.lan_guard_narrowed == narrowed {
+            return self.snapshot();
+        }
+        self.lan_guard_narrowed = narrowed;
+        if self.connected && self.active_id.is_some() {
+            let _ = self.reload(kernel, self.takeover.tun, None);
+        }
+        self.publish(kernel)
+    }
+
+    /// Updates runtime-only host network hints (detected IPv4 default gateways
+    /// and WSL 2 listen addresses) consumed when compiling `x-billow-app-rules`
+    /// and WSL listeners.
+    pub fn set_runtime_network_context(
+        &mut self,
+        default_gateways: Vec<String>,
+        wsl_listen_addresses: Option<Vec<String>>,
+    ) {
+        self.default_gateways = default_gateways;
+        if let Some(addrs) = wsl_listen_addresses {
+            let cleaned: Vec<String> = addrs
+                .into_iter()
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect();
+            if !cleaned.is_empty() {
+                self.wsl_listen_addresses = cleaned;
+            }
+        }
     }
 
     /// Creates or updates a local multi-subscription composite profile (R8).
@@ -33073,5 +33618,195 @@ rules:
         let node = group.nodes.iter().find(|n| n.name == "LocalTCP").unwrap();
         assert!(node.delay_ms.is_some());
         assert_eq!(node.delay_kind, Some(nodes::DelayKind::Tcping));
+    }
+
+    #[test]
+    fn t4_app_routing_migration_custom_inbounds_wsl_and_lan_guard_runtime_compile() {
+        let dir = temp_dir("t4-e2e");
+        let base_yaml = "\
+mixed-port: 7890
+allow-lan: true
+proxies:
+  - name: JP-1
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: pass
+proxy-groups:
+  - name: JP-Group
+    type: select
+    proxies:
+      - JP-1
+rules:
+  - MATCH,JP-Group
+";
+        // 1) Legacy desktop_app_split migrates losslessly into app_routing on load.
+        let legacy_json = serde_json::json!({
+            "next_id": 2,
+            "active_id": "p1",
+            "profiles": [{
+                "id": "p1",
+                "name": "Demo",
+                "kind": "local",
+                "source": "",
+                "content": base_yaml
+            }],
+            "settings": {
+                "allow_lan": true,
+                "desktop_app_split": {
+                    "enabled": true,
+                    "mode": "exclude",
+                    "processes": ["Steam.exe", "C:\\Tools\\git.exe"]
+                }
+            }
+        });
+        fs::write(dir.0.join("profiles.json"), serde_json::to_string(&legacy_json).unwrap()).unwrap();
+
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        assert!(book.settings.app_routing.enabled);
+        assert!(book.settings.app_routing.migrated_from_legacy);
+        assert_eq!(book.settings.app_routing.rules.len(), 2);
+        assert_eq!(book.settings.app_routing.rules[0].process_names, vec!["Steam.exe"]);
+        assert_eq!(book.settings.app_routing.rules[1].process_paths, vec![r"C:\Tools\git.exe"]);
+
+        // 2) Configure custom inbound + WSL + R2 DNS/TUN options and compile for Rust vs Mihomo.
+        let mut settings = book.settings.clone();
+        settings.allow_lan = Some(true);
+        settings.dns_override = true;
+        settings.dns.sync_nrpt = true;
+        settings.dns.fail_closed = true;
+        settings.dns.block_ipv6 = true;
+        settings.dns.intercept_dot_doq_853 = true;
+        settings.tun.vpn_exclude_cidrs = vec!["10.8.0.0/16".into()];
+        settings.app_routing.rules.push(app_rules::AppRule {
+            id: "node-ai".into(),
+            name: "Node AI".into(),
+            action: app_rules::AppRuleAction::Proxy,
+            target_type: app_rules::AppRuleTargetType::Group,
+            target: Some("JP-Group".into()),
+            process_names: vec!["node.exe".into()],
+            cwd_prefixes: vec![r"C:\Work\ai".into()],
+            ..Default::default()
+        });
+        settings.custom_inbounds = vec![inbounds::CustomInbound {
+            id: "jp".into(),
+            name: "日本入口".into(),
+            enabled: true,
+            protocol: inbounds::CustomInboundProtocol::Mixed,
+            port: 7891,
+            allow_lan: true,
+            bypass_lan: true,
+            target_type: inbounds::CustomInboundTargetType::Group,
+            target: Some("JP-Group".into()),
+            fail_closed: true,
+            ..Default::default()
+        }];
+        settings.wsl_proxy = inbounds::WslInboundConfig {
+            enabled: true,
+            port: 7898,
+            target_type: "group".into(),
+            target: Some("JP-Group".into()),
+            bypass_lan: true,
+            udp: true,
+            fail_closed: true,
+        };
+
+        // Rust compilation with LAN Exposure Guard narrowed = true:
+        let rust_ctx = RuntimeCompileContext {
+            engine: Engine::Rust,
+            lan_narrowed: true,
+            wsl_listen_addresses: vec!["127.0.0.1".into(), "172.24.16.1".into()],
+            default_gateways: vec!["192.168.1.1".into()],
+        };
+        let (rust_yaml, _) =
+            apply_settings_for_platform_with_context(base_yaml, &settings, true, false, 0, &rust_ctx)
+                .unwrap();
+        let rust_doc: Value = serde_yaml::from_str(&rust_yaml).unwrap();
+        // Pure runtime narrowing: compiled allow-lan is false & custom listener is 127.0.0.1,
+        // while saved settings.allow_lan & custom_inbounds[0].allow_lan remain true!
+        assert_eq!(rust_doc["allow-lan"].as_bool(), Some(false));
+        assert_eq!(rust_doc["bind-address"].as_str(), Some("127.0.0.1"));
+        assert_eq!(settings.allow_lan, Some(true));
+        assert!(settings.custom_inbounds[0].allow_lan);
+        assert_eq!(rust_doc["ipv6"].as_bool(), Some(false));
+        assert_eq!(rust_doc["dns"]["ipv6"].as_bool(), Some(false));
+        assert_eq!(rust_doc["dns"]["sync-nrpt"].as_bool(), Some(true));
+        assert_eq!(rust_doc["dns"]["fail-closed"].as_bool(), Some(true));
+        let hijack: Vec<&str> = rust_doc["tun"]["dns-hijack"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(hijack.contains(&"any:853"));
+        assert!(hijack.contains(&"tcp://any:853"));
+        let excludes: Vec<&str> = rust_doc["tun"]["route-exclude-address"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(excludes.contains(&"10.8.0.0/16"));
+        assert!(rust_doc.get("x-billow-app-rules").is_some());
+        let listeners = rust_doc["listeners"].as_sequence().unwrap();
+        assert_eq!(listeners.len(), 3); // 1 custom + 2 WSL listen addrs
+        assert_eq!(listeners[0]["listen"].as_str(), Some("127.0.0.1"));
+        assert_eq!(listeners[1]["name"].as_str(), Some(inbounds::WSL_INBOUND_NAME));
+        assert_eq!(listeners[1]["listen"].as_str(), Some("172.24.16.1"));
+
+        // Mihomo compilation omits x-billow-app-rules & Rust-only dns/listener keys while keeping compatible rules & sub-rules.
+        let mihomo_ctx = RuntimeCompileContext {
+            engine: Engine::Mihomo,
+            lan_narrowed: false,
+            wsl_listen_addresses: vec!["127.0.0.1".into()],
+            default_gateways: vec!["192.168.1.1".into()],
+        };
+        let (mihomo_yaml, _) = apply_settings_for_platform_with_context(
+            base_yaml,
+            &settings,
+            true,
+            false,
+            0,
+            &mihomo_ctx,
+        )
+        .unwrap();
+        let mihomo_doc: Value = serde_yaml::from_str(&mihomo_yaml).unwrap();
+        assert!(mihomo_doc.get("x-billow-app-rules").is_none());
+        assert!(mihomo_doc["dns"].get("sync-nrpt").is_none());
+        assert_eq!(mihomo_doc["allow-lan"].as_bool(), Some(true));
+        let m_listeners = mihomo_doc["listeners"].as_sequence().unwrap();
+        assert_eq!(m_listeners[0]["listen"].as_str(), Some("0.0.0.0"));
+        assert!(m_listeners[0].get("fail-closed").is_none());
+
+        // 3) Invalid custom inbound port collision is rejected without mutating live settings!
+        book.settings = settings.clone();
+        let mut kernel = ProcessRuntime::new(&dir.0);
+        let mut proxy = takeover::MemoryProxy::default();
+        let mut tun = takeover::MemoryTun::default();
+        let mut vpn = takeover::MemoryVpn::default();
+        let bad_inbounds = vec![inbounds::CustomInbound {
+            id: "conflict".into(),
+            name: "冲突入口".into(),
+            enabled: true,
+            port: 7890, // collides with mixed-port!
+            ..Default::default()
+        }];
+        assert!(
+            book.set_custom_inbounds(bad_inbounds, &mut kernel, &mut proxy, &mut tun, &mut vpn)
+                .is_err()
+        );
+        assert_eq!(book.settings.custom_inbounds.len(), 1);
+        assert_eq!(book.settings.custom_inbounds[0].port, 7891);
+
+        // 4) Runtime LAN guard toggle on ProfileBook flips snapshot flag without altering saved allow_lan.
+        let snap = book.set_lan_guard_narrowed(true, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(snap.lan_guard_narrowed);
+        assert_eq!(snap.settings.allow_lan, Some(true));
+        assert!(snap.settings.custom_inbounds[0].allow_lan);
+        assert!(snap.custom_inbound_summaries[0].lan_narrowed);
+        assert_eq!(snap.custom_inbound_summaries[0].effective_listen, "127.0.0.1");
+        assert!(!snap.app_rule_degradations.is_empty(), "Mihomo engine must surface Rust-only degradations");
     }
 }

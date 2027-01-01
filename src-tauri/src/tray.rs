@@ -386,6 +386,7 @@ pub enum TrayCommand {
     TestAll,
     RefreshAllProfiles,
     CopyProxyEnv,
+    CopyInboundUrl(String),
     Quit,
 }
 
@@ -603,6 +604,16 @@ fn quick_action_label(id: &str, locale: Locale) -> &'static str {
         ("refresh-profiles", Locale::En) => "Update all subscriptions",
         ("copy-proxy-env", Locale::ZhCn) => "复制终端代理命令",
         ("copy-proxy-env", Locale::En) => "Copy proxy env command",
+        ("local-inbounds", Locale::ZhCn) => "本地入口",
+        ("local-inbounds", Locale::En) => "Local inbounds",
+        ("main-inbound", Locale::ZhCn) => "主混合入口",
+        ("main-inbound", Locale::En) => "Main mixed inbound",
+        ("manage-inbounds", Locale::ZhCn) => "管理本地入口…",
+        ("manage-inbounds", Locale::En) => "Manage local inbounds…",
+        ("inbound-narrowed", Locale::ZhCn) => "已收窄至本机",
+        ("inbound-narrowed", Locale::En) => "narrowed",
+        ("inbound-disabled", Locale::ZhCn) => "已停用",
+        ("inbound-disabled", Locale::En) => "disabled",
         ("quick-pages", Locale::ZhCn) => "快捷页面",
         ("quick-pages", Locale::En) => "Quick pages",
         ("nav-connections", Locale::ZhCn) => "连接",
@@ -615,6 +626,74 @@ fn quick_action_label(id: &str, locale: Locale) -> &'static str {
         ("nav-troubleshooting", Locale::En) => "Troubleshooting",
         _ => "",
     }
+}
+
+fn local_inbounds_menu(snapshot: &ProfileSnapshot, locale: Locale) -> Option<TrayEntry> {
+    let main_port = snapshot
+        .mixed_port
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0);
+    if main_port.is_none() && snapshot.custom_inbound_summaries.is_empty() {
+        return None;
+    }
+
+    let mut items = Vec::new();
+    if let Some(port) = main_port {
+        let listen_host = if snapshot.lan_guard_narrowed || !snapshot.settings.allow_lan.unwrap_or(false) {
+            "127.0.0.1"
+        } else {
+            "0.0.0.0"
+        };
+        let bullet = if snapshot.connected { "●" } else { "○" };
+        let mut label = format!(
+            "{bullet} {}  ·  {listen_host}:{port}",
+            quick_action_label("main-inbound", locale)
+        );
+        if snapshot.lan_guard_narrowed && snapshot.settings.allow_lan.unwrap_or(false) {
+            label.push_str(&format!(" ({})", quick_action_label("inbound-narrowed", locale)));
+        }
+        items.push(action(
+            format!("copy-inbound{SEP}http://127.0.0.1:{port}"),
+            label,
+            snapshot.connected,
+        ));
+    }
+
+    if main_port.is_some() && !snapshot.custom_inbound_summaries.is_empty() {
+        items.push(TrayEntry::Separator);
+    }
+
+    for inbound in &snapshot.custom_inbound_summaries {
+        let active = snapshot.connected && inbound.enabled;
+        let bullet = if active { "●" } else { "○" };
+        let mut label = format!(
+            "{bullet} {} ({})  ·  {}:{}",
+            inbound.name, inbound.protocol, inbound.effective_listen, inbound.port
+        );
+        if !inbound.enabled {
+            label.push_str(&format!(" ({})", quick_action_label("inbound-disabled", locale)));
+        } else if inbound.lan_narrowed {
+            label.push_str(&format!(" ({})", quick_action_label("inbound-narrowed", locale)));
+        }
+        items.push(action(
+            format!("copy-inbound{SEP}{}", inbound.proxy_url),
+            label,
+            active,
+        ));
+    }
+
+    items.push(TrayEntry::Separator);
+    items.push(action(
+        format!("nav{SEP}settings"),
+        quick_action_label("manage-inbounds", locale),
+        true,
+    ));
+
+    Some(TrayEntry::Submenu {
+        text: quick_action_label("local-inbounds", locale).to_string(),
+        enabled: true,
+        items,
+    })
 }
 
 fn quick_pages_menu(locale: Locale) -> TrayEntry {
@@ -730,6 +809,9 @@ pub fn model_with_options(
             quick_action_label("copy-proxy-env", locale),
             snapshot.connected,
         ));
+        if let Some(inbounds) = local_inbounds_menu(snapshot, locale) {
+            entries.push(inbounds);
+        }
     }
     if !snapshot.packet_tunnel && has_usable_profile(snapshot) {
         entries.push(TrayEntry::Separator);
@@ -776,6 +858,7 @@ pub fn parse(id: &str) -> Option<TrayCommand> {
         "unfix" => Some(TrayCommand::UnfixGroup(first)),
         "test-group" if !first.is_empty() => Some(TrayCommand::TestGroup(first)),
         "select-fastest" if !first.is_empty() => Some(TrayCommand::SelectFastest(first)),
+        "copy-inbound" if !first.is_empty() => Some(TrayCommand::CopyInboundUrl(first)),
         _ => None,
     }
 }
@@ -1396,5 +1479,94 @@ mod tests {
             Some(TrayEntry::Check { id, checked: false, enabled: true, .. })
                 if parse(id) == Some(TrayCommand::FloatingWindow)
         ));
+    }
+
+    #[test]
+    fn local_inbounds_submenu_lists_custom_and_wsl_endpoints_with_copy_actions() {
+        let mut snapshot = connected();
+        snapshot.mixed_port = Some(7890);
+        snapshot.lan_guard_narrowed = true;
+        snapshot.settings.allow_lan = Some(true);
+        snapshot.custom_inbound_summaries = vec![
+            crate::profile::inbounds::CustomInboundTraySummary {
+                id: "jp".into(),
+                name: "日本入口".into(),
+                protocol: "Mixed".into(),
+                effective_listen: "127.0.0.1".into(),
+                port: 7891,
+                enabled: true,
+                allow_lan: true,
+                lan_narrowed: true,
+                is_wsl: false,
+                has_auth: true,
+                target_label: "JP".into(),
+                proxy_url: "http://127.0.0.1:7891".into(),
+            },
+            crate::profile::inbounds::CustomInboundTraySummary {
+                id: "off".into(),
+                name: "备用入口".into(),
+                protocol: "SOCKS5".into(),
+                effective_listen: "127.0.0.1".into(),
+                port: 7892,
+                enabled: false,
+                allow_lan: false,
+                lan_narrowed: false,
+                is_wsl: false,
+                has_auth: false,
+                target_label: "US".into(),
+                proxy_url: "socks5://127.0.0.1:7892".into(),
+            },
+            crate::profile::inbounds::CustomInboundTraySummary {
+                id: "wsl".into(),
+                name: "WSL 代理".into(),
+                protocol: "Mixed".into(),
+                effective_listen: "172.24.16.1".into(),
+                port: 7898,
+                enabled: true,
+                allow_lan: true,
+                lan_narrowed: false,
+                is_wsl: true,
+                has_auth: false,
+                target_label: "默认分流".into(),
+                proxy_url: "http://172.24.16.1:7898".into(),
+            },
+        ];
+
+        let zh = model(&snapshot, Locale::ZhCn);
+        let Some(TrayEntry::Submenu { items, .. }) = find(&zh, "本地入口") else {
+            panic!("local inbounds submenu missing");
+        };
+        // Main + Sep + 3 inbounds + Sep + Manage = 7 items
+        assert_eq!(items.len(), 7);
+        assert!(matches!(
+            &items[0],
+            TrayEntry::Action { id, text, enabled: true }
+                if text.contains("已收窄至本机")
+                && parse(id) == Some(TrayCommand::CopyInboundUrl("http://127.0.0.1:7890".into()))
+        ));
+        assert!(matches!(
+            &items[2],
+            TrayEntry::Action { id, text, enabled: true }
+                if text.contains("日本入口") && text.contains("已收窄至本机")
+                && parse(id) == Some(TrayCommand::CopyInboundUrl("http://127.0.0.1:7891".into()))
+        ));
+        assert!(matches!(
+            &items[3],
+            TrayEntry::Action { enabled: false, text, .. } if text.contains("已停用")
+        ));
+        assert!(matches!(
+            &items[4],
+            TrayEntry::Action { id, text, enabled: true }
+                if text.contains("WSL 代理")
+                && parse(id) == Some(TrayCommand::CopyInboundUrl("http://172.24.16.1:7898".into()))
+        ));
+
+        let en = model(&snapshot, Locale::En);
+        let Some(TrayEntry::Submenu { text, items: en_items, .. }) = find(&en, "Local inbounds") else {
+            panic!("en local inbounds missing");
+        };
+        assert_eq!(text, "Local inbounds");
+        assert!(matches!(&en_items[0], TrayEntry::Action { text, .. } if text.contains("narrowed")));
+        assert!(matches!(&en_items[3], TrayEntry::Action { text, .. } if text.contains("disabled")));
     }
 }

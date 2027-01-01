@@ -52,6 +52,15 @@ pub struct BackupFile {
     pub created_ms: u64,
     pub profiles: ProfileBackup,
     pub shell: ShellBackup,
+    /// Optional R6 CLI shim definitions (omitted when empty for v1/v2 backward compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_shims: Option<serde_json::Value>,
+    /// Optional R9 AI & Exit Guard policies (default OFF).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_guard: Option<serde_json::Value>,
+    /// Optional R11 MCP non-sensitive preferences (Bearer tokens are NEVER exported in plaintext).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_preferences: Option<serde_json::Value>,
 }
 
 /// Version 2 encrypted backup envelope. Non-sensitive metadata stays readable
@@ -87,6 +96,33 @@ pub fn compose(
     device: &str,
     now_ms: u64,
 ) -> BackupFile {
+    compose_with_extensions(
+        profiles,
+        shell,
+        app_version,
+        platform,
+        device,
+        now_ms,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Build the document including optional R6/R9/R11 extensions (CLI shims, Exit Guard,
+/// and non-sensitive MCP preferences; traffic history is strictly excluded, R12).
+#[allow(clippy::too_many_arguments)]
+pub fn compose_with_extensions(
+    profiles: ProfileBackup,
+    shell: &ShellState,
+    app_version: &str,
+    platform: &str,
+    device: &str,
+    now_ms: u64,
+    cli_shims: Option<serde_json::Value>,
+    exit_guard: Option<serde_json::Value>,
+    mcp_preferences: Option<serde_json::Value>,
+) -> BackupFile {
     BackupFile {
         format: FORMAT.to_string(),
         version: VERSION,
@@ -96,11 +132,181 @@ pub fn compose(
         created_ms: now_ms,
         profiles,
         shell: ShellBackup::of(shell),
+        cli_shims,
+        exit_guard,
+        mcp_preferences: mcp_preferences.map(strip_sensitive_json_fields),
     }
 }
 
 pub fn to_text(file: &BackupFile) -> Result<String, String> {
     serde_json::to_string_pretty(file).map_err(|_| i18n::tr(Key::BackupExportFailed).to_string())
+}
+
+/// Produces a sanitized copy of `file` suitable for plaintext export (R12):
+/// strips proxy/inbound credentials, external controller secrets, age keys,
+/// subscription URL tokens/userinfo, YAML passwords/UUIDs/private-keys, and
+/// any MCP/extension tokens while keeping structural configuration intact.
+pub fn sanitize_for_plaintext_export(file: &BackupFile) -> BackupFile {
+    let mut out = file.clone();
+
+    // 1) Strip LAN auth, external controller secret, and custom inbound credentials.
+    out.profiles.settings.lan_auth.clear();
+    out.profiles.settings.external_controller.secret.clear();
+    for inbound in &mut out.profiles.settings.custom_inbounds {
+        *inbound = inbound.sanitized();
+    }
+
+    // 2) Sanitize static cross-subscription proxy YAML in app_routing.
+    for sp in &mut out.profiles.settings.app_routing.static_proxies {
+        sp.raw_yaml = sanitize_yaml_credentials(&sp.raw_yaml);
+    }
+
+    // 3) Sanitize custom nodes YAML.
+    for node in &mut out.profiles.custom_nodes.nodes {
+        node.raw_yaml = sanitize_yaml_credentials(&node.raw_yaml);
+    }
+
+    // 4) Sanitize profile age keys, subscription URLs (userinfo + query tokens), and YAML secrets.
+    for profile in &mut out.profiles.profiles {
+        profile.age_key.clear();
+        profile.source = sanitize_subscription_url(&profile.source);
+        profile.content = sanitize_yaml_credentials(&profile.content);
+        profile.override_text = sanitize_yaml_credentials(&profile.override_text);
+        profile.applied_override = sanitize_yaml_credentials(&profile.applied_override);
+    }
+
+    // 5) Recursively strip any sensitive keys from R6/R9/R11 extensions.
+    out.cli_shims = out.cli_shims.map(strip_sensitive_json_fields);
+    out.exit_guard = out.exit_guard.map(strip_sensitive_json_fields);
+    out.mcp_preferences = out.mcp_preferences.map(strip_sensitive_json_fields);
+
+    out
+}
+
+/// Serializes a sanitized plaintext backup with all credentials stripped (R12).
+pub fn to_sanitized_plaintext(file: &BackupFile) -> Result<String, String> {
+    to_text(&sanitize_for_plaintext_export(file))
+}
+
+fn is_sensitive_key_name(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    const SENSITIVE_SUBSTRINGS: &[&str] = &[
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "bearer",
+        "private-key",
+        "private_key",
+        "preshared-key",
+        "preshared_key",
+        "auth-key",
+        "auth_key",
+        "auth-str",
+        "auth_str",
+        "api-key",
+        "api_key",
+        "apikey",
+        "credential",
+        "obfs-password",
+        "authentication",
+        "uuid",
+        "age_key",
+        "age-key",
+    ];
+    SENSITIVE_SUBSTRINGS
+        .iter()
+        .any(|needle| lower.contains(needle))
+        || matches!(lower.as_str(), "username" | "user" | "auth")
+}
+
+fn strip_sensitive_json_fields(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut clean = serde_json::Map::new();
+            for (k, v) in map {
+                if is_sensitive_key_name(&k) {
+                    continue;
+                }
+                clean.insert(k, strip_sensitive_json_fields(v));
+            }
+            serde_json::Value::Object(clean)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(strip_sensitive_json_fields).collect())
+        }
+        other => other,
+    }
+}
+
+fn sanitize_yaml_value(value: &mut serde_yaml::Value) {
+    match value {
+        serde_yaml::Value::Mapping(map) => {
+            let keys_to_redact: Vec<serde_yaml::Value> = map
+                .keys()
+                .filter(|k| k.as_str().is_some_and(is_sensitive_key_name))
+                .cloned()
+                .collect();
+            for k in keys_to_redact {
+                map.remove(&k);
+            }
+            for (_, v) in map.iter_mut() {
+                sanitize_yaml_value(v);
+            }
+        }
+        serde_yaml::Value::Sequence(seq) => {
+            for item in seq.iter_mut() {
+                sanitize_yaml_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_yaml_credentials(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    if let Ok(mut val) = serde_yaml::from_str::<serde_yaml::Value>(raw) {
+        sanitize_yaml_value(&mut val);
+        if let Ok(text) = serde_yaml::to_string(&val) {
+            return text;
+        }
+    }
+    // Line-based fallback for non-YAML / script overrides.
+    raw.lines()
+        .map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if is_sensitive_key_name(line.split(':').next().unwrap_or(""))
+                || lower.contains("bearer ")
+                || lower.contains("password=")
+                || lower.contains("token=")
+            {
+                "# [redacted]".to_string()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn sanitize_subscription_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return trimmed.to_string();
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.into()
 }
 
 /// Encrypt a backup into a version 2 JSON envelope using `age` scrypt with
@@ -538,6 +744,12 @@ pub fn merge_platform(
     backup.profiles.settings.tun = local_profiles.settings.tun.clone();
     backup.profiles.settings.system_proxy = local_profiles.settings.system_proxy.clone();
     backup.profiles.settings.desktop_app_split = local_profiles.settings.desktop_app_split.clone();
+    backup.profiles.settings.app_routing = local_profiles.settings.app_routing.clone();
+    backup.profiles.settings.wsl_proxy = local_profiles.settings.wsl_proxy.clone();
+    backup.profiles.settings.persistent_kill_switch = local_profiles.settings.persistent_kill_switch;
+    backup.profiles.settings.kill_switch_offline_lan_whitelist =
+        local_profiles.settings.kill_switch_offline_lan_whitelist;
+    backup.profiles.settings.dns.sync_nrpt = local_profiles.settings.dns.sync_nrpt;
     backup.profiles.tun_wanted = local_profiles.tun_wanted;
     backup.profiles.excluded_packages = local_profiles.excluded_packages.clone();
     backup.profiles.included_packages = local_profiles.included_packages.clone();
@@ -1196,8 +1408,23 @@ fn diff_app_settings_category(local: &BackupFile, incoming: &BackupFile) -> Cate
         || lp.included_packages != rp.included_packages
         || lp.app_mode != rp.app_mode
         || lp.settings.desktop_app_split != rp.settings.desktop_app_split
+        || lp.settings.app_routing != rp.settings.app_routing
     {
         modified.push("app_routing".to_string());
+    }
+    if lp.settings.app_routing.lan_bypass_whitelist != rp.settings.app_routing.lan_bypass_whitelist {
+        modified.push("lan_bypass_whitelist".to_string());
+    }
+    if lp.settings.custom_inbounds != rp.settings.custom_inbounds {
+        modified.push("custom_inbounds".to_string());
+    }
+    if lp.settings.wsl_proxy != rp.settings.wsl_proxy {
+        modified.push("wsl_proxy".to_string());
+    }
+    if lp.settings.persistent_kill_switch != rp.settings.persistent_kill_switch
+        || lp.settings.kill_switch_offline_lan_whitelist != rp.settings.kill_switch_offline_lan_whitelist
+    {
+        modified.push("kill_switch".to_string());
     }
     if lp.chosen_mode != rp.chosen_mode {
         modified.push("outbound_mode".to_string());
@@ -1205,7 +1432,17 @@ fn diff_app_settings_category(local: &BackupFile, incoming: &BackupFile) -> Cate
     // Check remaining kernel settings by comparing serialized values after ignoring already-checked sub-objects.
     let mut lk = serde_json::to_value(&lp.settings).unwrap_or(serde_json::Value::Null);
     let mut rk = serde_json::to_value(&rp.settings).unwrap_or(serde_json::Value::Null);
-    for key in ["dns", "tun", "system_proxy", "desktop_app_split"] {
+    for key in [
+        "dns",
+        "tun",
+        "system_proxy",
+        "desktop_app_split",
+        "app_routing",
+        "custom_inbounds",
+        "wsl_proxy",
+        "persistent_kill_switch",
+        "kill_switch_offline_lan_whitelist",
+    ] {
         if let Some(map) = lk.as_object_mut() {
             map.remove(key);
         }
@@ -1240,6 +1477,18 @@ fn diff_app_settings_category(local: &BackupFile, incoming: &BackupFile) -> Cate
     }
     if ls.wifi_scene != rs.wifi_scene {
         modified.push("wifi_scene".to_string());
+    }
+    if ls.lan_guard != rs.lan_guard {
+        modified.push("lan_guard".to_string());
+    }
+    if local.cli_shims != incoming.cli_shims {
+        modified.push("cli_shims".to_string());
+    }
+    if local.exit_guard != incoming.exit_guard {
+        modified.push("exit_guard".to_string());
+    }
+    if local.mcp_preferences != incoming.mcp_preferences {
+        modified.push("mcp_preferences".to_string());
     }
     if ls.auto_exit_ip != rs.auto_exit_ip
         || ls.traffic_history != rs.traffic_history
@@ -1289,6 +1538,12 @@ fn align_platform_with_backup(incoming: &mut BackupFile, local: &BackupFile) -> 
     incoming.profiles.settings.tun = local.profiles.settings.tun.clone();
     incoming.profiles.settings.system_proxy = local.profiles.settings.system_proxy.clone();
     incoming.profiles.settings.desktop_app_split = local.profiles.settings.desktop_app_split.clone();
+    incoming.profiles.settings.app_routing = local.profiles.settings.app_routing.clone();
+    incoming.profiles.settings.wsl_proxy = local.profiles.settings.wsl_proxy.clone();
+    incoming.profiles.settings.persistent_kill_switch = local.profiles.settings.persistent_kill_switch;
+    incoming.profiles.settings.kill_switch_offline_lan_whitelist =
+        local.profiles.settings.kill_switch_offline_lan_whitelist;
+    incoming.profiles.settings.dns.sync_nrpt = local.profiles.settings.dns.sync_nrpt;
     incoming.profiles.tun_wanted = local.profiles.tun_wanted;
     incoming.profiles.excluded_packages = local.profiles.excluded_packages.clone();
     incoming.profiles.included_packages = local.profiles.included_packages.clone();
@@ -1480,6 +1735,9 @@ pub fn apply_selected_categories(
         merged.profiles.app_mode = aligned_incoming.profiles.app_mode.clone();
         merged.profiles.chosen_mode = aligned_incoming.profiles.chosen_mode.clone();
         merged.shell = aligned_incoming.shell.clone();
+        merged.cli_shims = aligned_incoming.cli_shims.clone();
+        merged.exit_guard = aligned_incoming.exit_guard.clone();
+        merged.mcp_preferences = aligned_incoming.mcp_preferences.clone();
     }
 
     // Ensure active_id stays valid unless it references the virtual custom-nodes profile.
@@ -1506,6 +1764,193 @@ pub fn merge_conflict_backups(
         .filter(|cat| choices.get(cat).copied() == Some(CategorySource::Remote))
         .collect();
     apply_selected_categories(local, remote, &remote_categories, profile_conflict)
+}
+
+/// Result of a 3-phase atomic backup restore or startup crash recovery (R12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreePhaseRestoreReport {
+    pub restore_id: String,
+    pub protection_snapshot_id: String,
+    pub phase: crate::snapshots::RestorePhase,
+    pub rolled_back: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Executes a persistent 3-phase atomic backup restore (`SnapshotTaken -> StagedWrite ->
+/// VerifiedCommit`) backed by `restore-journal.json` and a SHA-256 verified pre-restore
+/// protection snapshot (R12).
+///
+/// Any failure during Phase 2 (`apply_and_persist`) or Phase 3 (`verify_and_reload`)
+/// automatically loads and integrity-checks the protection snapshot and invokes
+/// `rollback(original_profiles, original_shell)`, updating the journal to `RolledBack`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_three_phase_restore<FApply, FVerify, FRollback>(
+    store: &crate::snapshots::SnapshotStore,
+    backup_label: &str,
+    current_profiles: &ProfileBackup,
+    current_shell: &ShellState,
+    now_ms: u64,
+    mut apply_and_persist: FApply,
+    mut verify_and_reload: FVerify,
+    mut rollback: FRollback,
+) -> Result<ThreePhaseRestoreReport, (String, ThreePhaseRestoreReport)>
+where
+    FApply: FnMut() -> Result<(), String>,
+    FVerify: FnMut() -> Result<(), String>,
+    FRollback: FnMut(ProfileBackup, Option<ShellBackup>) -> Result<(), String>,
+{
+    use crate::snapshots::{
+        RestoreJournal, RestorePhase, SnapshotPayload, SnapshotScope, SnapshotTrigger,
+    };
+
+    let restore_id = format!("restore-{now_ms}");
+    let pre_shell = ShellBackup::of(current_shell);
+
+    // Phase 1: Capture pre-restore protection snapshot & persist SnapshotTaken journal.
+    let payload = SnapshotPayload::WorkspaceBackup {
+        backup: current_profiles.clone(),
+    };
+    let meta = store
+        .capture(
+            SnapshotTrigger::PreRestoreProtection,
+            SnapshotScope::Workspace,
+            &payload,
+            current_profiles.profiles.len(),
+            current_profiles.visual_rules.rules.len(),
+            format!("恢复前保护快照 ({backup_label})"),
+        )
+        .map_err(|err| {
+            let report = ThreePhaseRestoreReport {
+                restore_id: restore_id.clone(),
+                protection_snapshot_id: String::new(),
+                phase: RestorePhase::RolledBack,
+                rolled_back: false,
+                error: Some(err.clone()),
+            };
+            (err, report)
+        })?
+        .ok_or_else(|| {
+            let err = "未能生成恢复前保护快照".to_string();
+            let report = ThreePhaseRestoreReport {
+                restore_id: restore_id.clone(),
+                protection_snapshot_id: String::new(),
+                phase: RestorePhase::RolledBack,
+                rolled_back: false,
+                error: Some(err.clone()),
+            };
+            (err, report)
+        })?;
+
+    let mut journal = RestoreJournal {
+        restore_id: restore_id.clone(),
+        started_ms: now_ms,
+        updated_ms: now_ms,
+        phase: RestorePhase::SnapshotTaken,
+        backup_label: backup_label.to_string(),
+        protection_snapshot_id: meta.id.clone(),
+        pre_restore_shell: Some(pre_shell.clone()),
+        error: None,
+    };
+    if let Err(err) = store.write_restore_journal(&journal) {
+        let report = ThreePhaseRestoreReport {
+            restore_id,
+            protection_snapshot_id: meta.id,
+            phase: RestorePhase::RolledBack,
+            rolled_back: false,
+            error: Some(err.clone()),
+        };
+        return Err((err, report));
+    }
+
+    let do_rollback = |journal: &mut RestoreJournal,
+                       reason: String,
+                       rollback: &mut FRollback|
+     -> (String, ThreePhaseRestoreReport) {
+        let loaded = store.load_payload(&journal.protection_snapshot_id);
+        let rollback_ok = match loaded {
+            Ok((_, SnapshotPayload::WorkspaceBackup { backup })) => {
+                rollback(backup, journal.pre_restore_shell.clone()).is_ok()
+            }
+            _ => rollback(current_profiles.clone(), Some(pre_shell.clone())).is_ok(),
+        };
+        journal.phase = RestorePhase::RolledBack;
+        journal.updated_ms = now_ms.saturating_add(2);
+        journal.error = Some(reason.clone());
+        let _ = store.write_restore_journal(journal);
+        let report = ThreePhaseRestoreReport {
+            restore_id: journal.restore_id.clone(),
+            protection_snapshot_id: journal.protection_snapshot_id.clone(),
+            phase: RestorePhase::RolledBack,
+            rolled_back: rollback_ok,
+            error: Some(reason.clone()),
+        };
+        (reason, report)
+    };
+
+    // Phase 2: Transition journal to StagedWrite and persist incoming configuration.
+    journal.phase = RestorePhase::StagedWrite;
+    journal.updated_ms = now_ms.saturating_add(1);
+    if let Err(err) = store.write_restore_journal(&journal) {
+        return Err(do_rollback(&mut journal, err, &mut rollback));
+    }
+    if let Err(err) = apply_and_persist() {
+        return Err(do_rollback(&mut journal, err, &mut rollback));
+    }
+
+    // Phase 3: Verify persisted state & reload runtime; commit journal only after success.
+    if let Err(err) = verify_and_reload() {
+        return Err(do_rollback(&mut journal, err, &mut rollback));
+    }
+
+    journal.phase = RestorePhase::VerifiedCommit;
+    journal.updated_ms = now_ms.saturating_add(2);
+    journal.error = None;
+    let _ = store.write_restore_journal(&journal);
+
+    Ok(ThreePhaseRestoreReport {
+        restore_id: journal.restore_id,
+        protection_snapshot_id: journal.protection_snapshot_id,
+        phase: RestorePhase::VerifiedCommit,
+        rolled_back: false,
+        error: None,
+    })
+}
+
+/// Checks `restore-journal.json` on startup and automatically rolls back any
+/// interrupted restore (`SnapshotTaken` or `StagedWrite`) using its SHA-256
+/// verified pre-restore protection snapshot (R12).
+pub fn recover_interrupted_restore<FRollback>(
+    store: &crate::snapshots::SnapshotStore,
+    now_ms: u64,
+    mut rollback: FRollback,
+) -> Result<Option<ThreePhaseRestoreReport>, String>
+where
+    FRollback: FnMut(ProfileBackup, Option<ShellBackup>) -> Result<(), String>,
+{
+    use crate::snapshots::{RestorePhase, SnapshotPayload};
+
+    let Some(mut journal) = store.has_incomplete_restore() else {
+        return Ok(None);
+    };
+    let (_, payload) = store.load_payload(&journal.protection_snapshot_id)?;
+    let SnapshotPayload::WorkspaceBackup { backup } = payload else {
+        return Err("恢复前保护快照类型不匹配，无法自动回滚".to_string());
+    };
+    rollback(backup, journal.pre_restore_shell.clone())?;
+
+    journal.phase = RestorePhase::RolledBack;
+    journal.updated_ms = now_ms;
+    journal.error = Some("检测到上次恢复中途中断，已自动回滚至恢复前保护快照".to_string());
+    store.write_restore_journal(&journal)?;
+
+    Ok(Some(ThreePhaseRestoreReport {
+        restore_id: journal.restore_id,
+        protection_snapshot_id: journal.protection_snapshot_id,
+        phase: RestorePhase::RolledBack,
+        rolled_back: true,
+        error: journal.error,
+    }))
 }
 
 /// What a backup holds, read without restoring anything.
@@ -3495,5 +3940,243 @@ mod tests {
         assert_eq!(parsed.shell.home_layout, None);
         assert_eq!(parsed.shell.website_check_targets, None);
         assert!(!parsed.shell.floating_window);
+    }
+
+    #[test]
+    fn r2_to_r11_encrypted_backup_round_trips_and_sanitized_plaintext_strips_secrets() {
+        use crate::profile::{app_rules, inbounds};
+        use crate::shell::{LanGuardPolicy, LanGuardSettings};
+
+        let mut profiles = sample_profile_backup();
+        profiles.profiles[0].source =
+            "https://alice:subpass@sub.example.com/clash?token=super-secret-token".into();
+        profiles.profiles[0].age_key = "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ".into();
+        profiles.profiles[0].content =
+            "mixed-port: 7890\nproxies:\n  - name: JP\n    type: ss\n    server: 1.2.3.4\n    port: 443\n    cipher: aes-128-gcm\n    password: proxy-secret-pw\nrules:\n  - MATCH,DIRECT\n"
+                .into();
+        profiles.settings.lan_auth = vec!["lanuser:lanpass".into()];
+        profiles.settings.external_controller.secret = "ctrl-secret-123".into();
+        profiles.settings.dns.sync_nrpt = true;
+        profiles.settings.dns.fail_closed = true;
+        profiles.settings.dns.block_ipv6 = true;
+        profiles.settings.dns.intercept_dot_doq_853 = true;
+        profiles.settings.tun.auto_exclude_vpn = true;
+        profiles.settings.tun.vpn_exclude_cidrs = vec!["10.8.0.0/16".into()];
+        profiles.settings.persistent_kill_switch = true;
+        profiles.settings.app_routing = app_rules::AppRoutingConfig {
+            enabled: true,
+            default_policy: app_rules::DefaultAppPolicy::Direct,
+            lan_bypass_whitelist: vec![app_rules::LanBypassWhitelistEntry {
+                cidr: "192.168.10.0/24".into(),
+                ports: vec![443],
+                note: "NAS".into(),
+            }],
+            rules: vec![app_rules::AppRule {
+                id: "cursor".into(),
+                name: "Cursor".into(),
+                action: app_rules::AppRuleAction::Proxy,
+                target_type: app_rules::AppRuleTargetType::Group,
+                target: Some("AI".into()),
+                process_names: vec!["Cursor.exe".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        profiles.settings.custom_inbounds = vec![inbounds::CustomInbound {
+            id: "jp".into(),
+            name: "日本入口".into(),
+            enabled: true,
+            protocol: inbounds::CustomInboundProtocol::Mixed,
+            port: 7891,
+            allow_lan: true,
+            username: Some("inb-user".into()),
+            password: Some("inb-secret-pass".into()),
+            ..Default::default()
+        }];
+        profiles.settings.wsl_proxy = inbounds::WslInboundConfig {
+            enabled: true,
+            port: 7898,
+            ..Default::default()
+        };
+
+        let mut shell = sample_shell();
+        shell.lan_guard = LanGuardSettings {
+            enabled: true,
+            policy: LanGuardPolicy::TrustedOnly,
+            trusted_ssids: vec!["HomeWiFi".into()],
+            ..Default::default()
+        };
+
+        let doc = compose_with_extensions(
+            profiles,
+            &shell,
+            "0.2.0",
+            "desktop",
+            "dev-box",
+            1_700_000_000_000,
+            Some(serde_json::json!([{ "name": "claude", "target": "AI" }])),
+            Some(serde_json::json!({ "enabled": false, "rules": [] })),
+            Some(serde_json::json!({ "permission_level": "readonly", "bearer_token": "mcp-secret-tok" })),
+        );
+
+        // compose_with_extensions strips MCP bearer token even before plaintext export!
+        assert!(
+            doc.mcp_preferences
+                .as_ref()
+                .unwrap()
+                .get("bearer_token")
+                .is_none()
+        );
+
+        // Encrypted v2 round-trip preserves inbound credentials & all R2-R11 fields.
+        let encrypted = to_encrypted_text(&doc, "pass-phrase-123").unwrap();
+        assert!(!encrypted.contains("inb-secret-pass"));
+        assert!(!encrypted.contains("proxy-secret-pw"));
+        let decrypted = parse_with_passphrase(&encrypted, Some("pass-phrase-123")).unwrap();
+        assert_eq!(decrypted, doc);
+        assert_eq!(
+            decrypted.profiles.settings.custom_inbounds[0].password.as_deref(),
+            Some("inb-secret-pass")
+        );
+
+        // Sanitized plaintext export MUST strip all passwords, tokens, keys, and URL secrets.
+        let plain = to_sanitized_plaintext(&doc).unwrap();
+        for secret in [
+            "subpass",
+            "super-secret-token",
+            "AGE-SECRET-KEY",
+            "proxy-secret-pw",
+            "lanpass",
+            "ctrl-secret-123",
+            "inb-secret-pass",
+            "mcp-secret-tok",
+        ] {
+            assert!(
+                !plain.contains(secret),
+                "sanitized plaintext export leaked secret '{secret}'"
+            );
+        }
+        // Structural fields stay intact in sanitized plaintext.
+        let reparsed = parse(&plain).unwrap();
+        assert_eq!(reparsed.profiles.settings.custom_inbounds[0].port, 7891);
+        assert_eq!(reparsed.profiles.settings.custom_inbounds[0].password, None);
+        assert!(reparsed.profiles.settings.app_routing.enabled);
+        assert!(reparsed.profiles.settings.wsl_proxy.enabled);
+        assert!(reparsed.shell.lan_guard.enabled);
+
+        // Diff preview surfaces dedicated R2-R11 change keys.
+        let baseline = sample_file();
+        let diff = diff_backups(&baseline, &doc);
+        let app_diff = diff
+            .categories
+            .iter()
+            .find(|c| c.category == BackupCategory::AppSettings)
+            .unwrap();
+        for expected in [
+            "app_routing",
+            "lan_bypass_whitelist",
+            "custom_inbounds",
+            "wsl_proxy",
+            "lan_guard",
+            "kill_switch",
+            "cli_shims",
+            "exit_guard",
+            "mcp_preferences",
+        ] {
+            assert!(
+                app_diff.modified.contains(&expected.to_string()),
+                "missing diff key {expected} in {:?}",
+                app_diff.modified
+            );
+        }
+    }
+
+    #[test]
+    fn three_phase_restore_commits_and_rolls_back_on_phase2_phase3_or_crash() {
+        use std::cell::RefCell;
+        use crate::snapshots::{RestorePhase, SnapshotStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::new(dir.path().join("snapshots"));
+
+        let original_profiles = sample_profile_backup();
+        let original_shell = sample_shell();
+
+        // 1) Happy path: SnapshotTaken -> StagedWrite -> VerifiedCommit.
+        let live_profiles = RefCell::new(original_profiles.clone());
+        let mut next_profiles = original_profiles.clone();
+        next_profiles.chosen_mode = Some("global".into());
+
+        let ok = execute_three_phase_restore(
+            &store,
+            "good-backup.json",
+            &original_profiles,
+            &original_shell,
+            10_000,
+            || {
+                *live_profiles.borrow_mut() = next_profiles.clone();
+                Ok(())
+            },
+            || Ok(()),
+            |rb_profiles, _| {
+                *live_profiles.borrow_mut() = rb_profiles;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(ok.phase, RestorePhase::VerifiedCommit);
+        assert!(!ok.rolled_back);
+        assert_eq!(live_profiles.borrow().chosen_mode.as_deref(), Some("global"));
+        assert!(store.has_incomplete_restore().is_none());
+
+        // 2) Phase 3 failure (e.g. kernel reload/verification fails): rolls back cleanly to original.
+        *live_profiles.borrow_mut() = original_profiles.clone();
+        let live_shell = RefCell::new(original_shell.clone());
+        let (err, report) = execute_three_phase_restore(
+            &store,
+            "bad-verify.json",
+            &original_profiles,
+            &original_shell,
+            20_000,
+            || {
+                live_profiles.borrow_mut().chosen_mode = Some("direct".into());
+                live_shell.borrow_mut().theme = "dark".into();
+                Ok(())
+            },
+            || Err("kernel reload verification failed".into()),
+            |rb_profiles, rb_shell| {
+                *live_profiles.borrow_mut() = rb_profiles;
+                if let Some(sh) = rb_shell {
+                    let prev = live_shell.borrow().clone();
+                    *live_shell.borrow_mut() = sh.apply(&prev);
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("kernel reload verification failed"));
+        assert_eq!(report.phase, RestorePhase::RolledBack);
+        assert!(report.rolled_back);
+        assert_eq!(*live_profiles.borrow(), original_profiles);
+        assert_eq!(live_shell.borrow().theme, original_shell.theme);
+
+        // 3) Simulated crash mid-Phase 2 (`restore-journal.json` left in StagedWrite):
+        // startup crash recovery loads protection snapshot & rolls back automatically!
+        let mut crashed_journal = store.read_restore_journal().unwrap();
+        crashed_journal.phase = RestorePhase::StagedWrite;
+        store.write_restore_journal(&crashed_journal).unwrap();
+        assert!(store.has_incomplete_restore().is_some());
+
+        live_profiles.borrow_mut().chosen_mode = Some("corrupted".into());
+        let recovered = recover_interrupted_restore(&store, 30_000, |rb_profiles, _| {
+            *live_profiles.borrow_mut() = rb_profiles;
+            Ok(())
+        })
+        .unwrap()
+        .expect("interrupted restore must be recovered");
+        assert_eq!(recovered.phase, RestorePhase::RolledBack);
+        assert!(recovered.rolled_back);
+        assert_eq!(*live_profiles.borrow(), original_profiles);
+        assert!(store.has_incomplete_restore().is_none());
     }
 }

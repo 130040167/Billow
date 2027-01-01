@@ -25,6 +25,7 @@ pub const MAX_WORKSPACE_SNAPSHOTS: usize = 10;
 pub const MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 
 const INDEX_FILE: &str = "index.json";
+pub const RESTORE_JOURNAL_FILE: &str = "restore-journal.json";
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,12 +39,40 @@ pub enum SnapshotTrigger {
     AutoSyncPull,
     ManualRollback,
     ManualCheckpoint,
+    /// Pre-restore protection snapshot captured automatically during 3-phase atomic restore (R12).
+    PreRestoreProtection,
 }
 
 impl SnapshotTrigger {
     pub fn is_manual_checkpoint(self) -> bool {
-        matches!(self, Self::ManualCheckpoint)
+        matches!(self, Self::ManualCheckpoint | Self::PreRestoreProtection)
     }
+}
+
+/// Persistent phase of the 3-phase atomic backup restore state machine (R12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestorePhase {
+    SnapshotTaken,
+    StagedWrite,
+    VerifiedCommit,
+    RolledBack,
+}
+
+/// On-disk journal (`<snapshots_dir>/restore-journal.json`) guarding 3-phase
+/// backup restoration against mid-flight failure or process crash (R12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreJournal {
+    pub restore_id: String,
+    pub started_ms: u64,
+    pub updated_ms: u64,
+    pub phase: RestorePhase,
+    pub backup_label: String,
+    pub protection_snapshot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_restore_shell: Option<crate::shell::ShellBackup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +200,43 @@ impl SnapshotStore {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub fn journal_path(&self) -> PathBuf {
+        self.dir.join(RESTORE_JOURNAL_FILE)
+    }
+
+    /// Reads the persisted 3-phase restore journal if present and valid.
+    pub fn read_restore_journal(&self) -> Option<RestoreJournal> {
+        let text = fs::read_to_string(self.journal_path()).ok()?;
+        serde_json::from_str::<RestoreJournal>(&text).ok()
+    }
+
+    /// Atomically persists the 3-phase restore journal (`restore-journal.json`).
+    pub fn write_restore_journal(&self, journal: &RestoreJournal) -> Result<(), String> {
+        fs::create_dir_all(&self.dir).map_err(|err| err.to_string())?;
+        let bytes = serde_json::to_vec_pretty(journal).map_err(|err| err.to_string())?;
+        atomic_write(&self.journal_path(), &bytes)
+    }
+
+    /// Removes the persisted restore journal file if present.
+    pub fn clear_restore_journal(&self) -> Result<(), String> {
+        let path = self.journal_path();
+        if path.exists() {
+            fs::remove_file(&path).map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Returns `Some(journal)` if a prior restore crashed or was interrupted
+    /// before reaching `VerifiedCommit` or `RolledBack`.
+    pub fn has_incomplete_restore(&self) -> Option<RestoreJournal> {
+        let journal = self.read_restore_journal()?;
+        matches!(
+            journal.phase,
+            RestorePhase::SnapshotTaken | RestorePhase::StagedWrite
+        )
+        .then_some(journal)
     }
 
     pub fn list(&self, filter: Option<&str>) -> Vec<SnapshotMeta> {
@@ -554,6 +620,36 @@ pub fn render_workspace_backup_diff_text(backup: &ProfileBackup) -> String {
         &backup.visual_providers,
         &BTreeMap::new(),
     ));
+    if backup.settings.app_routing.enabled || !backup.settings.app_routing.rules.is_empty() {
+        out.push_str("\n# --- app-routing ---\n");
+        out.push_str(&format!(
+            "enabled: {}, default_policy: {}, rules: {}, lan_whitelist: {}\n",
+            backup.settings.app_routing.enabled,
+            backup.settings.app_routing.default_policy.as_str(),
+            backup.settings.app_routing.rules.len(),
+            backup.settings.app_routing.lan_bypass_whitelist.len(),
+        ));
+    }
+    if !backup.settings.custom_inbounds.is_empty() || backup.settings.wsl_proxy.enabled {
+        out.push_str("\n# --- local-inbounds ---\n");
+        for inbound in &backup.settings.custom_inbounds {
+            out.push_str(&format!(
+                "[{}] {} ({}) :{} allow_lan={}\n",
+                if inbound.enabled { "on" } else { "off" },
+                inbound.name,
+                inbound.protocol.label(),
+                inbound.port,
+                inbound.allow_lan
+            ));
+        }
+        if backup.settings.wsl_proxy.enabled {
+            out.push_str(&format!(
+                "[on] WSL 代理 (Mixed) :{} target={}\n",
+                backup.settings.wsl_proxy.port,
+                backup.settings.wsl_proxy.target.as_deref().unwrap_or("default")
+            ));
+        }
+    }
     out
 }
 
@@ -872,5 +968,49 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn restore_journal_persists_phases_and_detects_incomplete_restore() {
+        let dir = temp_snapshots_dir("restore-journal");
+        let store = SnapshotStore::new(&dir);
+        assert!(store.has_incomplete_restore().is_none());
+
+        let mut journal = RestoreJournal {
+            restore_id: "rst-1".into(),
+            started_ms: 1000,
+            updated_ms: 1000,
+            phase: RestorePhase::SnapshotTaken,
+            backup_label: "test.json".into(),
+            protection_snapshot_id: "snap-1".into(),
+            pre_restore_shell: Some(crate::shell::ShellBackup::default()),
+            error: None,
+        };
+        store.write_restore_journal(&journal).unwrap();
+        assert_eq!(
+            store.has_incomplete_restore().map(|j| j.phase),
+            Some(RestorePhase::SnapshotTaken)
+        );
+
+        journal.phase = RestorePhase::StagedWrite;
+        journal.updated_ms = 2000;
+        store.write_restore_journal(&journal).unwrap();
+        assert_eq!(
+            store.has_incomplete_restore().map(|j| j.phase),
+            Some(RestorePhase::StagedWrite)
+        );
+
+        journal.phase = RestorePhase::VerifiedCommit;
+        journal.updated_ms = 3000;
+        store.write_restore_journal(&journal).unwrap();
+        assert!(store.has_incomplete_restore().is_none());
+        assert_eq!(
+            store.read_restore_journal().map(|j| j.phase),
+            Some(RestorePhase::VerifiedCommit)
+        );
+
+        store.clear_restore_journal().unwrap();
+        assert!(store.read_restore_journal().is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

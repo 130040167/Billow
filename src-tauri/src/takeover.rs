@@ -2698,6 +2698,235 @@ pub fn host_tun() -> HostTun {
     HostTun::host()
 }
 
+/// Windows bridge consuming T2's `win_service`, `win_firewall`, `lan_guard`, and
+/// `wsl` modules from desktop `KernelSettings` and runtime state (R4, R5, R7, R8).
+#[cfg(target_os = "windows")]
+pub mod windows_runtime {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    use crate::engine::Engine;
+    use crate::lan_guard;
+    use crate::profile::{KernelSettings, app_rules, inbounds};
+    use crate::win_firewall::{self, DesiredFirewallRule, FirewallDriftReport, FirewallSyncInput, FirewallSyncResult};
+    use crate::win_service::{
+        self, LanWhitelistEntry, PersistentAppAction, PersistentAppLockRule, PersistentAppTarget,
+        PersistentKillSwitchConfig, PersistentKillSwitchStatus,
+    };
+    use crate::wsl::{self, WslDetection, WslProxyConfig};
+
+    /// Converts [`inbounds::WslInboundConfig`] to [`wsl::WslProxyConfig`].
+    pub fn to_wsl_proxy_config(cfg: &inbounds::WslInboundConfig) -> WslProxyConfig {
+        WslProxyConfig {
+            enabled: cfg.enabled,
+            port: cfg.port,
+            target_type: cfg.target_type.clone(),
+            target: cfg.target.clone(),
+            bypass_lan: cfg.bypass_lan,
+            udp: cfg.udp,
+            fail_closed: cfg.fail_closed,
+        }
+        .normalized()
+    }
+
+    /// Plans all Windows inbound firewall rules for the current runtime state:
+    /// - Main mixed port LAN rule (suppressed when `lan_narrowed` is active);
+    /// - Custom local inbounds with `allow_lan == true` (suppressed when `lan_narrowed` is active);
+    /// - WSL 2 NAT subnet-scoped rules (independent of LAN sharing, empty in Mirrored mode or when disabled).
+    pub fn plan_all_inbound_firewall_rules(
+        edition: Engine,
+        settings: &KernelSettings,
+        effective_mixed_port: u16,
+        lan_narrowed: bool,
+        wsl_detection: &WslDetection,
+        program: Option<PathBuf>,
+    ) -> Vec<DesiredFirewallRule> {
+        let mut rules = Vec::new();
+        let clear_lan = lan_guard::should_clear_lan_firewall(lan_narrowed);
+        let saved_main_lan = settings.allow_lan.unwrap_or(false);
+        let effective_main_lan = lan_guard::effective_main_allow_lan(saved_main_lan, lan_narrowed);
+
+        if !clear_lan && effective_main_lan && effective_mixed_port > 0 {
+            rules.extend(win_firewall::plan_main_lan_inbound_rules(
+                edition,
+                effective_mixed_port,
+                true,
+                true,
+                &settings.lan_allowed_ips,
+                program.clone(),
+            ));
+        }
+
+        if !clear_lan {
+            for inbound in &settings.custom_inbounds {
+                if !inbound.enabled || inbound.port == 0 {
+                    continue;
+                }
+                let eff_listen =
+                    lan_guard::effective_inbound_listen(inbound.allow_lan, &inbound.listen, lan_narrowed);
+                let exposes_lan = inbound.allow_lan && eff_listen != "127.0.0.1" && eff_listen != "::1";
+                if exposes_lan {
+                    rules.extend(win_firewall::plan_custom_inbound_rules(
+                        edition,
+                        &inbound.id,
+                        inbound.port,
+                        true,
+                        inbound.udp,
+                        &settings.lan_allowed_ips,
+                        program.clone(),
+                    ));
+                }
+            }
+        }
+
+        let wsl_cfg = to_wsl_proxy_config(&settings.wsl_proxy);
+        rules.extend(wsl::plan_wsl_firewall_rules(
+            edition,
+            &wsl_cfg,
+            wsl_detection,
+            program,
+        ));
+
+        rules
+    }
+
+    /// Synchronizes Windows inbound firewall rules (preferring privileged service IPC,
+    /// falling back to direct `win_firewall::sync_rules`).
+    pub fn sync_inbound_firewall(
+        edition: Engine,
+        settings: &KernelSettings,
+        effective_mixed_port: u16,
+        lan_narrowed: bool,
+        wsl_detection: &WslDetection,
+        program: Option<PathBuf>,
+    ) -> Result<FirewallSyncResult, String> {
+        let rules = plan_all_inbound_firewall_rules(
+            edition,
+            settings,
+            effective_mixed_port,
+            lan_narrowed,
+            wsl_detection,
+            program.clone(),
+        );
+        let input = FirewallSyncInput::for_edition(edition, program, rules);
+        win_service::sync_firewall_rules(&input).or_else(|_| win_firewall::sync_rules(&input))
+    }
+
+    /// Detects drift between desired inbound firewall rules and Windows Firewall.
+    pub fn detect_inbound_firewall_drift(
+        edition: Engine,
+        settings: &KernelSettings,
+        effective_mixed_port: u16,
+        lan_narrowed: bool,
+        wsl_detection: &WslDetection,
+        program: Option<PathBuf>,
+    ) -> Result<FirewallDriftReport, String> {
+        let rules = plan_all_inbound_firewall_rules(
+            edition,
+            settings,
+            effective_mixed_port,
+            lan_narrowed,
+            wsl_detection,
+            program,
+        );
+        win_firewall::detect_drift(edition, &rules)
+    }
+
+    /// Builds the 6-tier persistent WFP Kill Switch input from `KernelSettings` and runtime state (R8).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_persistent_wfp_config(
+        settings: &KernelSettings,
+        available_targets: &BTreeSet<String>,
+        online_kernel_running: bool,
+        kernel_exe: Option<PathBuf>,
+        service_exe: Option<PathBuf>,
+        tun_interface: Option<String>,
+        default_gateway_v4: Option<String>,
+    ) -> PersistentKillSwitchConfig {
+        let app_specs = app_rules::to_persistent_wfp_app_rules(&settings.app_routing, available_targets);
+        let app_rules = app_specs
+            .into_iter()
+            .map(|spec| {
+                let target = if let Some(path) = spec.image_path {
+                    Some(PersistentAppTarget::ImagePath(path))
+                } else {
+                    spec.msix_package_family
+                        .map(PersistentAppTarget::MsixPackageFamily)
+                };
+                PersistentAppLockRule {
+                    id: spec.id,
+                    target,
+                    action: if spec.is_block {
+                        PersistentAppAction::Block
+                    } else {
+                        PersistentAppAction::KillSwitch
+                    },
+                    has_cmdline_or_cwd_filter: spec.has_cmdline_or_cwd_filter,
+                    targets_direct: spec.targets_direct,
+                    target_available: spec.target_available,
+                    allow_lan_whitelist: spec.allow_lan_whitelist,
+                }
+            })
+            .collect();
+
+        let mut lan_whitelist = Vec::new();
+        for entry in &settings.app_routing.lan_bypass_whitelist {
+            if entry.ports.is_empty() {
+                lan_whitelist.push(LanWhitelistEntry {
+                    cidr: entry.cidr.clone(),
+                    port: None,
+                });
+            } else {
+                for &port in &entry.ports {
+                    lan_whitelist.push(LanWhitelistEntry {
+                        cidr: entry.cidr.clone(),
+                        port: Some(port),
+                    });
+                }
+            }
+        }
+
+        PersistentKillSwitchConfig {
+            global_enabled: settings.persistent_kill_switch,
+            block_ipv6: settings.dns.block_ipv6,
+            block_dns_bypass: true,
+            allow_offline_lan_whitelist: settings.kill_switch_offline_lan_whitelist,
+            lan_whitelist,
+            default_gateway_v4,
+            app_rules,
+            online_kernel_running,
+            kernel_exe,
+            service_exe,
+            tun_interface,
+            tun_luid: None,
+            online_allow_lan: settings.kill_switch_allow_lan,
+        }
+    }
+
+    /// Synchronizes the 6-tier persistent WFP Kill Switch via the Windows service (R8).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_persistent_kill_switch(
+        settings: &KernelSettings,
+        available_targets: &BTreeSet<String>,
+        online_kernel_running: bool,
+        kernel_exe: Option<PathBuf>,
+        service_exe: Option<PathBuf>,
+        tun_interface: Option<String>,
+        default_gateway_v4: Option<String>,
+    ) -> Result<PersistentKillSwitchStatus, String> {
+        let cfg = build_persistent_wfp_config(
+            settings,
+            available_targets,
+            online_kernel_running,
+            kernel_exe,
+            service_exe,
+            tun_interface,
+            default_gateway_v4,
+        );
+        win_service::persistent_kill_switch_sync(&cfg)
+    }
+}
+
 pub fn host_vpn() -> HostVpn {
     HostVpn::host()
 }
@@ -8016,5 +8245,117 @@ mod tests {
         let idle = AndroidStatus::of(&idle, false, crate::i18n::Locale::En);
         assert!(idle.node.is_none() && idle.delay_ms.is_none());
         assert_eq!(idle.mode.as_deref(), Some("rule"), "the mode buttons still show the mode");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_runtime_bridge_plans_firewall_with_lan_guard_and_persistent_wfp_rules() {
+        use std::collections::BTreeSet;
+        use crate::engine::Engine;
+        use crate::profile::{KernelSettings, app_rules, inbounds};
+        use crate::wsl::{WslAdapterInfo, WslNetworkMode, resolve_detection};
+
+        let mut settings = KernelSettings::default();
+        settings.allow_lan = Some(true);
+        settings.custom_inbounds = vec![inbounds::CustomInbound {
+            id: "jp".into(),
+            name: "Japan".into(),
+            enabled: true,
+            protocol: inbounds::CustomInboundProtocol::Mixed,
+            port: 7891,
+            allow_lan: true,
+            udp: true,
+            ..Default::default()
+        }];
+        settings.wsl_proxy = inbounds::WslInboundConfig {
+            enabled: true,
+            port: 7898,
+            udp: true,
+            ..Default::default()
+        };
+        let wsl_det = resolve_detection(
+            true,
+            true,
+            Some(WslNetworkMode::Nat),
+            None,
+            Some(WslAdapterInfo {
+                name: "vEthernet (WSL)".into(),
+                ipv4: "172.24.16.1".into(),
+                prefix_len: 20,
+                subnet_cidr: "172.24.16.0/20".into(),
+            }),
+        );
+
+        // When NOT narrowed: main (TCP+UDP) + custom jp (TCP+UDP) + WSL (TCP+UDP) = 6 rules.
+        let unnarrowed = windows_runtime::plan_all_inbound_firewall_rules(
+            Engine::Rust,
+            &settings,
+            7890,
+            false,
+            &wsl_det,
+            None,
+        );
+        assert_eq!(unnarrowed.len(), 6);
+
+        // When narrowed by LAN Exposure Guard: main & custom LAN rules are cleared; only scoped WSL subnet rules remain!
+        let narrowed = windows_runtime::plan_all_inbound_firewall_rules(
+            Engine::Rust,
+            &settings,
+            7890,
+            true,
+            &wsl_det,
+            None,
+        );
+        assert_eq!(narrowed.len(), 2);
+        assert!(narrowed.iter().all(|r| r.inbound_id == "wsl"));
+
+        // Persistent WFP bridge translates app_routing & passes T2's planner cleanly.
+        settings.persistent_kill_switch = true;
+        settings.dns.block_ipv6 = true;
+        settings.app_routing = app_rules::AppRoutingConfig {
+            enabled: true,
+            rules: vec![
+                app_rules::AppRule {
+                    id: "cursor".into(),
+                    name: "Cursor".into(),
+                    action: app_rules::AppRuleAction::Proxy,
+                    target_type: app_rules::AppRuleTargetType::Group,
+                    target: Some("AI".into()),
+                    process_paths: vec![r"C:\Apps\Cursor\Cursor.exe".into()],
+                    kill_switch: true,
+                    ..Default::default()
+                },
+                app_rules::AppRule {
+                    id: "node-filtered".into(),
+                    name: "Node".into(),
+                    action: app_rules::AppRuleAction::Proxy,
+                    process_paths: vec![r"C:\Program Files\nodejs\node.exe".into()],
+                    cwd_prefixes: vec![r"C:\Work".into()],
+                    kill_switch: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut avail = BTreeSet::new();
+        avail.insert("AI".to_string());
+        let wfp_cfg = windows_runtime::build_persistent_wfp_config(
+            &settings,
+            &avail,
+            true,
+            Some(PathBuf::from(r"C:\Billow\billow-kernel.exe")),
+            Some(PathBuf::from(r"C:\Billow\billow-service.exe")),
+            Some("Billow".into()),
+            Some("192.168.1.1".into()),
+        );
+        let plan = crate::win_service::plan_persistent_kill_switch_filters(&wfp_cfg).unwrap();
+        assert!(!plan.persistent_filters.is_empty());
+        // Shared-runtime rule with CWD filter must be skipped by WFP planner!
+        assert!(
+            plan.skipped_rules
+                .iter()
+                .any(|s| s.rule_id == "node-filtered"),
+            "shared runtime cmdline/CWD rule must never get image-level WFP lock"
+        );
     }
 }
