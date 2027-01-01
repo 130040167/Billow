@@ -25,7 +25,7 @@ class TlsWanTests(unittest.TestCase):
             sock = create.return_value.__enter__.return_value
             sock.getsockname.side_effect = [(wan.PEER_ADDRESS, p) for p in (1234, 2345, 3456)]
             sock.bind.side_effect = [None, None, PermissionError(wan.errno.EACCES, "excluded"), None, None]
-            self.assertEqual(wan.shadowsocks_port({1234}), 3456)
+            self.assertEqual(wan.tcp_udp_port(wan.PEER_ADDRESS, {1234}), 3456)
             self.assertEqual([call.args[0] for call in sock.bind.call_args_list],
                              [(wan.PEER_ADDRESS, p) for p in (0, 0, 2345, 0, 3456)])
 
@@ -37,9 +37,22 @@ class TlsWanTests(unittest.TestCase):
             sock.getsockname.side_effect = [(wan.PEER_ADDRESS, p) for p in ports[1:]]
             sock.bind.side_effect = [PermissionError(wan.errno.EACCES, "excluded"), None,
                                      OSError(wan.errno.EADDRINUSE, "busy"), None, None]
-            self.assertEqual(wan.shadowsocks_port(set()), 50000)
+            self.assertEqual(wan.tcp_udp_port(wan.PEER_ADDRESS, set()), 50000)
             self.assertEqual([call.args[0][1] for call in sock.bind.call_args_list],
                              [52000, 60800, 60800, 50000, 50000])
+
+    def test_mixed_ports_skip_udp_exclusions_and_each_other(self):
+        address = "127.0.0.1"
+        with patch.object(sys, "platform", "win32"), \
+                patch.object(wan.random, "sample", return_value=[51000, 52000, 53000]), \
+                patch.object(wan.socket, "socket") as create:
+            sock = create.return_value.__enter__.return_value
+            sock.getsockname.side_effect = [(address, p) for p in (52000, 52000, 53000)]
+            denied = PermissionError(wan.errno.EACCES, "excluded")
+            sock.bind.side_effect = [denied, None, None, denied, None, None, None]
+            self.assertEqual(wan.mixed_ports({54000}), (52000, 53000))
+            self.assertEqual([call.args[0] for call in sock.bind.call_args_list],
+                             [(address, p) for p in (51000, 52000, 52000, 51000, 52000, 53000, 53000)])
 
     def test_steady_order_balances_position_and_precedence(self):
         engines = list(tls_stats.NAMES)

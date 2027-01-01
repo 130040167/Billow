@@ -66,25 +66,31 @@ def port():
         return listener.getsockname()[1]
 
 
-def shadowsocks_port(reserved):
-    # Mihomo binds both transports on the peer address, even for TCP tests.
+def tcp_udp_port(address, reserved):
+    # Mihomo binds both transports on mixed and SS ports, even for TCP tests.
     # Windows may issue consecutive UDP ports inside a whole range
     # excluded from TCP. Try distinct dynamic ports across that range.
     candidates = random.sample(range(49152, 65536), 32) if sys.platform == "win32" else [0] * 32
     for candidate in candidates:
         with socket.socket(type=socket.SOCK_DGRAM) as udp, socket.socket() as tcp:
             try:
-                udp.bind((PEER_ADDRESS, candidate))
+                udp.bind((address, candidate))
                 number = udp.getsockname()[1]
                 if number in reserved:
                     continue
-                tcp.bind((PEER_ADDRESS, number))
+                tcp.bind((address, number))
             except OSError as error:
                 if error.errno not in (errno.EADDRINUSE, errno.EACCES):
                     raise
                 continue
             return number
-    raise RuntimeError("unable to select a TCP and UDP port for the Shadowsocks peer")
+    raise RuntimeError(f"unable to select a TCP and UDP port on {address}")
+
+
+def mixed_ports(reserved):
+    peer = tcp_udp_port("127.0.0.1", reserved)
+    client = tcp_udp_port("127.0.0.1", reserved | {peer})
+    return peer, client
 
 
 def netem(band, condition):
@@ -635,9 +641,11 @@ def measure_all(args, work, cert, key, origin, context, engines, digest, rows, u
              if name != "shadowsocks"}
     domains = [f"benchmark-{i}.invalid" for i in range(args.rules)]
     client_rules = [f"DOMAIN,{domain},REJECT" for domain in domains] + ["MATCH,node"]
-    cover, peer_mixed, mixed = port(), port(), port()
+    cover = port()
+    reserved = {*ports.values(), cover, origin.server_port}
+    peer_mixed, mixed = mixed_ports(reserved)
     if "shadowsocks" in args.protocols:
-        ports["shadowsocks"] = shadowsocks_port({*ports.values(), cover, peer_mixed, mixed, origin.server_port})
+        ports["shadowsocks"] = tcp_udp_port(PEER_ADDRESS, reserved | {peer_mixed, mixed})
     endpoints, nodes = endpoint_configs(ports, cover, cert, key)
     peer_home = work / "peer"
     peer_home.mkdir()
