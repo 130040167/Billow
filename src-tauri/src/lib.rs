@@ -2285,6 +2285,7 @@ fn preview_profile_override(app: AppHandle, id: String, text: String) -> Result<
 #[tauri::command(async)]
 fn save_profile_override(app: AppHandle, id: String, text: String) -> ProfileSnapshot {
     let snapshot = with_profile(&app, |session| session.book.save_override(&id, &text));
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     notify_sync_local_change(&app);
     snapshot
 }
@@ -2321,6 +2322,7 @@ fn save_override_item(
         let ProfileSession { book, runtime, .. } = session;
         book.save_override_item(input, runtime)
     })?;
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     refresh_tray(&app, &snapshot);
     publish_android(&app);
     notify_sync_local_change(&app);
@@ -2333,6 +2335,7 @@ fn delete_override_item(app: AppHandle, id: String) -> Result<ProfileSnapshot, S
         let ProfileSession { book, runtime, .. } = session;
         book.delete_override_item(&id, runtime)
     })?;
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     refresh_tray(&app, &snapshot);
     publish_android(&app);
     notify_sync_local_change(&app);
@@ -2349,6 +2352,7 @@ fn set_override_item_enabled(
         let ProfileSession { book, runtime, .. } = session;
         book.set_override_item_enabled(&id, enabled, runtime)
     })?;
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     refresh_tray(&app, &snapshot);
     publish_android(&app);
     notify_sync_local_change(&app);
@@ -2361,6 +2365,7 @@ fn reorder_override_items(app: AppHandle, ids: Vec<String>) -> Result<ProfileSna
         let ProfileSession { book, runtime, .. } = session;
         book.reorder_override_items(&ids, runtime)
     })?;
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     refresh_tray(&app, &snapshot);
     publish_android(&app);
     notify_sync_local_change(&app);
@@ -2377,6 +2382,7 @@ fn set_profile_overrides(
         let ProfileSession { book, runtime, .. } = session;
         book.set_profile_overrides(&profile_id, override_ids, runtime)
     })?;
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     refresh_tray(&app, &snapshot);
     publish_android(&app);
     notify_sync_local_change(&app);
@@ -2393,6 +2399,7 @@ fn confirm_override_script(
         let ProfileSession { book, runtime, .. } = session;
         book.confirm_override_script(&id, &sha256, runtime)
     })?;
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     refresh_tray(&app, &snapshot);
     publish_android(&app);
     notify_sync_local_change(&app);
@@ -2446,6 +2453,9 @@ fn refresh_one_override(
             .and_then(|item| item.failure.clone());
         (snapshot, item_err)
     });
+    if let Some(ui) = app.ui() {
+        let _ = sync_windows_persistent_kill_switch_best_effort(&ui);
+    }
     if let Some(err) = fetch_err.or(item_err) {
         return Err((err, Some(snapshot)));
     }
@@ -2681,6 +2691,7 @@ fn import_custom_nodes(
         let ProfileSession { book, runtime, .. } = session;
         book.import_custom_nodes(&raw, dialer, runtime)
     })?;
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     publish_android(&app);
     notify_sync_local_change(&app);
     Ok(result)
@@ -2695,6 +2706,7 @@ fn save_custom_node(
         let ProfileSession { book, runtime, .. } = session;
         book.save_custom_node(input, runtime)
     })?;
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     publish_android(&app);
     notify_sync_local_change(&app);
     Ok(snapshot)
@@ -2706,6 +2718,7 @@ fn delete_custom_node(app: AppHandle, id: String) -> Result<ProfileSnapshot, Str
         let ProfileSession { book, runtime, .. } = session;
         book.delete_custom_node(&id, runtime)
     })?;
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     publish_android(&app);
     notify_sync_local_change(&app);
     Ok(snapshot)
@@ -2721,6 +2734,7 @@ fn set_custom_node_enabled(
         let ProfileSession { book, runtime, .. } = session;
         book.set_custom_node_enabled(&id, enabled, runtime)
     })?;
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     publish_android(&app);
     notify_sync_local_change(&app);
     Ok(snapshot)
@@ -2732,6 +2746,7 @@ fn set_custom_nodes_overlay(app: AppHandle, enabled: bool) -> Result<ProfileSnap
         let ProfileSession { book, runtime, .. } = session;
         book.set_custom_nodes_overlay(enabled, runtime)
     })?;
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     publish_android(&app);
     notify_sync_local_change(&app);
     Ok(snapshot)
@@ -2747,6 +2762,7 @@ fn save_landing_rules(
         let ProfileSession { book, runtime, .. } = session;
         book.save_landing_rules(rules_enabled, rules, runtime)
     })?;
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     publish_android(&app);
     notify_sync_local_change(&app);
     Ok(snapshot)
@@ -3072,6 +3088,7 @@ fn delete_profile(app: AppHandle, id: String) -> ProfileSnapshot {
         app.state::<ProfileStore>()
             .change_node_test_target(&mut session.book, |book| book.delete_profile(&id))
     });
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     sync_ios_shortcuts_index(&snapshot);
     notify_sync_local_change(&app);
     snapshot
@@ -3229,6 +3246,7 @@ fn composite_profile_save(
         let ProfileSession { book, runtime, .. } = session;
         book.save_composite_profile(input, runtime)
     })?;
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     refresh_tray(&app, &snapshot);
     sync_ios_shortcuts_index(&snapshot);
     notify_sync_local_change(&app);
@@ -3241,6 +3259,7 @@ fn resync_composite_profile(app: AppHandle, id: String) -> Result<ProfileSnapsho
         let ProfileSession { book, runtime, .. } = session;
         book.resync_composite_profile(&id, runtime)
     })?;
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     refresh_tray(&app, &snapshot);
     sync_ios_shortcuts_index(&snapshot);
     notify_sync_local_change(&app);
@@ -3725,6 +3744,7 @@ fn save_profile_content(app: AppHandle, id: String, content: String) -> ProfileS
         book.reconcile_system_proxy(proxy);
         book.snapshot()
     });
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     notify_sync_local_change(&app);
     snapshot
 }
@@ -3741,6 +3761,7 @@ fn refresh_one(app: &impl SessionHost, client: &HttpSubscriptionClient, id: &str
         }
     });
     if let Some(ui) = app.ui() {
+        let _ = sync_windows_persistent_kill_switch_best_effort(&ui);
         auto_test_after_refresh(&ui, id);
     }
 }
@@ -11455,6 +11476,30 @@ fn sync_windows_inbound_firewall_best_effort(
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn resolve_persistent_ks_available_targets<'a>(
+    has_active_profile: bool,
+    running: bool,
+    available_targets: &'a std::collections::BTreeSet<String>,
+) -> Option<&'a std::collections::BTreeSet<String>> {
+    (has_active_profile || running || !available_targets.is_empty()).then_some(available_targets)
+}
+
+fn reset_memory_settings_for_unlock_all(settings: &mut KernelSettings) {
+    settings.persistent_kill_switch = false;
+    settings.kill_switch = false;
+    settings.kill_switch_offline_lan_whitelist = false;
+    for rule in &mut settings.app_routing.rules {
+        if rule.action == app_rules::AppRuleAction::Block {
+            rule.enabled = false;
+        }
+        rule.kill_switch = false;
+    }
+    if settings.app_routing.default_policy == app_rules::DefaultAppPolicy::Block {
+        settings.app_routing.default_policy = app_rules::DefaultAppPolicy::Direct;
+    }
+}
+
 fn sync_windows_persistent_kill_switch_best_effort(
     app: &AppHandle,
 ) -> Result<win_service::PersistentKillSwitchStatus, String> {
@@ -11497,8 +11542,8 @@ fn sync_windows_persistent_kill_switch_best_effort(
         } else {
             None
         };
-        let targets_opt = (has_active_profile || running || !available_targets.is_empty())
-            .then_some(&available_targets);
+        let targets_opt =
+            resolve_persistent_ks_available_targets(has_active_profile, running, &available_targets);
         takeover::windows_runtime::sync_persistent_kill_switch(
             &settings,
             targets_opt,
@@ -11802,18 +11847,7 @@ fn emergency_unlock_all(app: AppHandle) -> Result<win_service::UnlockAllReport, 
             vpn,
         } = session;
         let mut settings = book.snapshot().settings;
-        settings.persistent_kill_switch = false;
-        settings.kill_switch = false;
-        settings.kill_switch_offline_lan_whitelist = false;
-        for rule in &mut settings.app_routing.rules {
-            if rule.action == app_rules::AppRuleAction::Block {
-                rule.enabled = false;
-            }
-            rule.kill_switch = false;
-        }
-        if settings.app_routing.default_policy == app_rules::DefaultAppPolicy::Block {
-            settings.app_routing.default_policy = app_rules::DefaultAppPolicy::Direct;
-        }
+        reset_memory_settings_for_unlock_all(&mut settings);
         let _ = book.restore_network(runtime, proxy, tun, vpn);
         book.save_settings(settings, runtime, proxy, tun, vpn)
     });
@@ -16436,6 +16470,36 @@ rules:
                 "{fn_sig} must synchronize Windows persistent WFP Kill Switch"
             );
         }
+        // Verify live profile/override/custom-node/refresh mutation entry points also resync WFP KS.
+        for fn_sig in [
+            "fn refresh_one(",
+            "fn save_profile_content(",
+            "fn save_profile_override(",
+            "fn composite_profile_save(",
+            "fn resync_composite_profile(",
+            "fn delete_profile(",
+            "fn save_override_item(",
+            "fn delete_override_item(",
+            "fn set_override_item_enabled(",
+            "fn reorder_override_items(",
+            "fn set_profile_overrides(",
+            "fn confirm_override_script(",
+            "fn refresh_one_override(",
+            "fn import_custom_nodes(",
+            "fn save_custom_node(",
+            "fn delete_custom_node(",
+            "fn set_custom_node_enabled(",
+            "fn set_custom_nodes_overlay(",
+            "fn save_landing_rules(",
+        ] {
+            let idx = source.find(fn_sig).unwrap_or_else(|| panic!("missing {fn_sig}"));
+            let window_end = (idx + 2_500).min(source.len());
+            let snippet = &source[idx..window_end];
+            assert!(
+                snippet.contains("sync_windows_persistent_kill_switch_best_effort("),
+                "{fn_sig} must synchronize Windows persistent WFP Kill Switch"
+            );
+        }
         for fn_sig in ["fn save_kernel_settings(", "fn apply_backup_file_internal("] {
             let idx = source.find(fn_sig).unwrap_or_else(|| panic!("missing {fn_sig}"));
             let window_end = (idx + 12_000).min(source.len());
@@ -16446,23 +16510,93 @@ rules:
             );
         }
 
-        // Verify empty catalog with active profile/running kernel stays Fail-Closed (passes Some(&available_targets))
-        // and emergency_unlock_all resets kill_switch_offline_lan_whitelist in memory.
-        let sync_idx = source
-            .find("fn sync_windows_persistent_kill_switch_best_effort(")
-            .expect("sync_windows_persistent_kill_switch_best_effort present");
-        let sync_snippet = &source[sync_idx..(sync_idx + 2_500).min(source.len())];
-        assert!(
-            sync_snippet.contains("has_active_profile || running || !available_targets.is_empty()"),
-            "active profile with empty catalog must pass Some(&available_targets) to preserve Fail-Closed"
+        // Behavioral verification 1: active profile with empty node catalog stays Fail-Closed
+        // (resolve_persistent_ks_available_targets returns Some(&empty) -> target_available=false
+        // -> weight 13 billow-dks-app-target-unavailable block and ZERO billow-dks-tun permit).
+        let empty_targets = std::collections::BTreeSet::new();
+        assert!(resolve_persistent_ks_available_targets(false, false, &empty_targets).is_none());
+        let resolved_empty = resolve_persistent_ks_available_targets(true, true, &empty_targets);
+        assert!(resolved_empty.is_some());
+
+        let mut settings = KernelSettings::default();
+        settings.app_routing.enabled = true;
+        settings.app_routing.rules.push(app_rules::AppRule {
+            id: "ks-cursor".into(),
+            enabled: true,
+            name: "Cursor".into(),
+            process_paths: vec![r"C:\Program Files\Cursor\Cursor.exe".into()],
+            action: app_rules::AppRuleAction::Proxy,
+            target_type: app_rules::AppRuleTargetType::Group,
+            target: Some("US-Auto".into()),
+            kill_switch: true,
+            ..Default::default()
+        });
+        let wfp_cfg_missing = takeover::windows_runtime::build_persistent_wfp_config(
+            &settings,
+            resolved_empty,
+            true,
+            Some(std::path::PathBuf::from(r"C:\ProgramData\Billow-Rust\service\runtime\billow-kernel.exe")),
+            Some(std::path::PathBuf::from(r"C:\ProgramData\Billow-Rust\service\billow-service.exe")),
+            Some("Billow".into()),
+            None,
         );
-        let unlock_idx = source
-            .find("fn emergency_unlock_all(")
-            .expect("emergency_unlock_all present");
-        let unlock_snippet = &source[unlock_idx..(unlock_idx + 3_000).min(source.len())];
+        let plan_missing = win_service::plan_persistent_kill_switch_filters(&wfp_cfg_missing).unwrap();
         assert!(
-            unlock_snippet.contains("settings.kill_switch_offline_lan_whitelist = false;"),
-            "emergency_unlock_all must also reset kill_switch_offline_lan_whitelist in memory"
+            plan_missing
+                .dynamic_filters
+                .iter()
+                .any(|f| f.name == "billow-dks-app-target-unavailable" && !f.permit),
+            "empty active-profile catalog must emit weight-13 target-unavailable block"
         );
+        assert!(
+            !plan_missing.dynamic_filters.iter().any(|f| f.name == "billow-dks-tun"),
+            "empty active-profile catalog must NOT emit billow-dks-tun permit for missing-target KS app"
+        );
+
+        // Once the target returns in node_catalog, WFP restores billow-dks-tun and drops the block.
+        let mut restored_targets = std::collections::BTreeSet::new();
+        restored_targets.insert("US-Auto".into());
+        let wfp_cfg_restored = takeover::windows_runtime::build_persistent_wfp_config(
+            &settings,
+            resolve_persistent_ks_available_targets(true, true, &restored_targets),
+            true,
+            Some(std::path::PathBuf::from(r"C:\ProgramData\Billow-Rust\service\runtime\billow-kernel.exe")),
+            Some(std::path::PathBuf::from(r"C:\ProgramData\Billow-Rust\service\billow-service.exe")),
+            Some("Billow".into()),
+            None,
+        );
+        let plan_restored = win_service::plan_persistent_kill_switch_filters(&wfp_cfg_restored).unwrap();
+        assert!(
+            !plan_restored
+                .dynamic_filters
+                .iter()
+                .any(|f| f.name == "billow-dks-app-target-unavailable"),
+            "restored target must clear target-unavailable block"
+        );
+        assert!(plan_restored.dynamic_filters.iter().any(|f| f.name == "billow-dks-tun" && f.permit));
+
+        // Behavioral verification 2: emergency_unlock_all in-memory settings reset clears
+        // persistent_kill_switch, kill_switch, kill_switch_offline_lan_whitelist, Block rules,
+        // per-app kill_switch flags, and DefaultAppPolicy::Block -> Direct.
+        let mut unlock_settings = KernelSettings::default();
+        unlock_settings.persistent_kill_switch = true;
+        unlock_settings.kill_switch = true;
+        unlock_settings.kill_switch_offline_lan_whitelist = true;
+        unlock_settings.app_routing.default_policy = app_rules::DefaultAppPolicy::Block;
+        unlock_settings.app_routing.rules.push(app_rules::AppRule {
+            id: "blk".into(),
+            enabled: true,
+            name: "Telemetry".into(),
+            action: app_rules::AppRuleAction::Block,
+            kill_switch: true,
+            ..Default::default()
+        });
+        reset_memory_settings_for_unlock_all(&mut unlock_settings);
+        assert!(!unlock_settings.persistent_kill_switch);
+        assert!(!unlock_settings.kill_switch);
+        assert!(!unlock_settings.kill_switch_offline_lan_whitelist);
+        assert_eq!(unlock_settings.app_routing.default_policy, app_rules::DefaultAppPolicy::Direct);
+        assert!(!unlock_settings.app_routing.rules[0].enabled);
+        assert!(!unlock_settings.app_routing.rules[0].kill_switch);
     }
 }
