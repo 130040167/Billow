@@ -841,6 +841,38 @@ impl WifiSceneMachine {
             .any(|rule| rule.enabled && rule.condition == SceneConditionKind::Cellular)
     }
 
+    fn has_enabled_wifi_ssid_rule(&self) -> bool {
+        self.settings
+            .rules
+            .iter()
+            .any(|rule| rule.enabled && !rule.actions.is_empty() && rule_uses_wifi_ssid(rule))
+    }
+
+    fn ssid_is_obscured(&self) -> bool {
+        self.permission != PermissionState::Granted && self.stable_context.ssid.is_none()
+    }
+
+    fn engaged_rule_uses_wifi_ssid(&self) -> bool {
+        let Some(engaged) = self.engaged.as_ref() else {
+            return false;
+        };
+        engaged.ssid.is_some()
+            || self
+                .settings
+                .rules
+                .iter()
+                .find(|r| r.id == engaged.rule_id)
+                .is_some_and(rule_uses_wifi_ssid)
+    }
+
+    fn engaged_rule_index(&self) -> Option<usize> {
+        let engaged = self.engaged.as_ref()?;
+        self.settings
+            .rules
+            .iter()
+            .position(|r| r.id == engaged.rule_id)
+    }
+
     fn commit_pending(&mut self, state: &SceneCurrentState) -> WifiSceneEffect {
         if let Some(next_sample) = self.pending_sample.take() {
             self.pending_since = None;
@@ -848,13 +880,15 @@ impl WifiSceneMachine {
             self.stable_network_kind = next_sample.context.network_kind;
             self.stable_context = next_sample.context;
 
-            let matched = self.match_rule();
-            let current_key = matched.as_ref().map(|(_, key)| key.as_str());
-            if self.manually_overridden_key.as_deref() != current_key {
+            let matched = self.match_rule_indexed();
+            let current_key = matched.as_ref().map(|(_, _, key)| key.as_str());
+            let preserve_engaged_wifi =
+                self.ssid_is_obscured() && self.engaged_rule_uses_wifi_ssid();
+            if !preserve_engaged_wifi && self.manually_overridden_key.as_deref() != current_key {
                 self.manually_overridden_key = None;
             }
             if self.pending_tile_override.take().is_some() {
-                if let Some((rule, key)) = matched {
+                if let Some((_, rule, key)) = matched {
                     self.engaged = Some(EngagedScene {
                         rule_id: rule.id.clone(),
                         rule_name: rule.name.clone(),
@@ -872,14 +906,26 @@ impl WifiSceneMachine {
     }
 
     /// Evaluates enabled scene rules in list order and returns the first match
-    /// together with its session identity key (for manual-override scoping).
-    fn match_rule(&self) -> Option<(SceneRule, String)> {
-        for rule in &self.settings.rules {
+    /// together with its priority index and session identity key.
+    fn match_rule_indexed(&self) -> Option<(usize, SceneRule, String)> {
+        let ssid_obscured = self.ssid_is_obscured();
+        let wifi_ssid_uncertain = ssid_obscured
+            && (self.has_enabled_wifi_ssid_rule()
+                || matches!(
+                    self.stable_context.network_kind,
+                    SceneNetworkKind::Wifi | SceneNetworkKind::Unknown
+                ));
+        for (idx, rule) in self.settings.rules.iter().enumerate() {
             if !rule.enabled || rule.actions.is_empty() {
                 continue;
             }
+            // When SSID reading is denied/restricted and SSID could be redacted,
+            // never fall through to DefaultFallback over potentially obscured WifiSsid rules.
+            if wifi_ssid_uncertain && rule_uses_default_fallback(rule) {
+                continue;
+            }
             if let Some(key) = rule_matches_context(rule, &self.stable_context, self.permission) {
-                return Some((rule.clone(), key));
+                return Some((idx, rule.clone(), key));
             }
         }
         None
@@ -924,8 +970,18 @@ impl WifiSceneMachine {
             return WifiSceneEffect::None;
         }
 
-        match self.match_rule() {
-            Some((rule, network_key)) => {
+        let preserve_engaged_wifi =
+            self.ssid_is_obscured() && self.engaged_rule_uses_wifi_ssid();
+
+        match self.match_rule_indexed() {
+            Some((idx, rule, network_key)) => {
+                if preserve_engaged_wifi
+                    && self
+                        .engaged_rule_index()
+                        .is_some_and(|engaged_idx| idx > engaged_idx)
+                {
+                    return WifiSceneEffect::None;
+                }
                 if self.manually_overridden_key.as_deref() == Some(network_key.as_str()) {
                     return WifiSceneEffect::None;
                 }
@@ -1050,6 +1106,9 @@ impl WifiSceneMachine {
                 }
             }
             None => {
+                if preserve_engaged_wifi {
+                    return WifiSceneEffect::None;
+                }
                 self.manually_overridden_key = None;
                 let Some(_prev) = self.engaged.take() else {
                     return WifiSceneEffect::None;
@@ -1298,7 +1357,11 @@ fn match_atomic_condition(
             None
         }
         SceneConditionKind::DefaultFallback => {
-            if permission == PermissionState::Granted || ctx.has_any_signal() {
+            if permission == PermissionState::Granted
+                || (ctx.network_kind != SceneNetworkKind::Wifi
+                    && ctx.network_kind != SceneNetworkKind::Unknown
+                    && ctx.has_any_signal())
+            {
                 let key = match ssid {
                     Some(s) => format!("fallback:wifi:{s}"),
                     None => format!("fallback:{net_kind:?}"),
@@ -1310,6 +1373,22 @@ fn match_atomic_condition(
         }
         SceneConditionKind::Composite => None,
     }
+}
+
+fn rule_uses_wifi_ssid(rule: &SceneRule) -> bool {
+    rule.condition == SceneConditionKind::WifiSsid
+        || rule
+            .conditions
+            .iter()
+            .any(|c| c.kind == SceneConditionKind::WifiSsid)
+}
+
+fn rule_uses_default_fallback(rule: &SceneRule) -> bool {
+    rule.condition == SceneConditionKind::DefaultFallback
+        || rule
+            .conditions
+            .iter()
+            .any(|c| c.kind == SceneConditionKind::DefaultFallback)
 }
 
 /// Evaluates whether `rule` matches `ctx`, returning a stable session identity key
@@ -1492,6 +1571,215 @@ pub fn parse_resolv_conf_suffixes(content: &str) -> Vec<String> {
     crate::shell::clean_dns_suffix_list(raw)
 }
 
+/// Parses macOS `/sbin/route -n get default` output for IPv4 gateway and interface name.
+pub fn parse_macos_route_default_output(stdout: &str) -> (Vec<String>, Vec<String>) {
+    let mut gateways = Vec::new();
+    let mut ifaces = Vec::new();
+    for line in stdout.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let val = value.trim();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "gateway" => {
+                if val.parse::<std::net::Ipv4Addr>().is_ok() {
+                    gateways.push(val.to_string());
+                }
+            }
+            "interface" => {
+                if !val.is_empty() && !val.starts_with("lo") {
+                    ifaces.push(val.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    (
+        crate::shell::clean_ipv4_gateway_list(gateways),
+        crate::shell::clean_interface_name_list(ifaces),
+    )
+}
+
+/// Parses macOS `/usr/sbin/netstat -rn -f inet` output for IPv4 default gateway and interface.
+pub fn parse_macos_netstat_default_output(stdout: &str) -> (Vec<String>, Vec<String>) {
+    let mut gateways = Vec::new();
+    let mut ifaces = Vec::new();
+    for line in stdout.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 4 || tokens[0] != "default" {
+            continue;
+        }
+        if tokens[1].parse::<std::net::Ipv4Addr>().is_ok() {
+            gateways.push(tokens[1].to_string());
+        }
+        let dev = tokens[3];
+        if !dev.is_empty() && !dev.starts_with("lo") {
+            ifaces.push(dev.to_string());
+        }
+    }
+    (
+        crate::shell::clean_ipv4_gateway_list(gateways),
+        crate::shell::clean_interface_name_list(ifaces),
+    )
+}
+
+fn parse_bsd_netmask_prefix(raw: &str) -> Option<u8> {
+    let trimmed = raw.trim();
+    let mask_u32 = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).ok()?
+    } else if let Ok(v4) = trimmed.parse::<std::net::Ipv4Addr>() {
+        u32::from(v4)
+    } else {
+        return None;
+    };
+    let ones = mask_u32.leading_ones();
+    if ones + mask_u32.trailing_zeros() == 32 {
+        Some(ones as u8)
+    } else {
+        None
+    }
+}
+
+/// Parses macOS BSD `/sbin/ifconfig -a` output for active non-loopback interface names,
+/// local IPv4 addresses, and canonical IPv4 CIDRs.
+pub fn parse_macos_ifconfig_output(stdout: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut ifaces = Vec::new();
+    let mut ips = Vec::new();
+    let mut cidrs = Vec::new();
+
+    struct PendingIface {
+        name: String,
+        up: bool,
+        running: bool,
+        loopback: bool,
+        status_inactive: bool,
+        ips: Vec<String>,
+        cidrs: Vec<String>,
+    }
+
+    let flush = |cur: &mut Option<PendingIface>,
+                 ifaces: &mut Vec<String>,
+                 ips: &mut Vec<String>,
+                 cidrs: &mut Vec<String>| {
+        if let Some(iface) = cur.take() {
+            if !iface.up || iface.loopback || iface.status_inactive {
+                return;
+            }
+            if !iface.ips.is_empty() || iface.running {
+                if !iface.ips.is_empty() {
+                    ifaces.push(iface.name);
+                    ips.extend(iface.ips);
+                    cidrs.extend(iface.cidrs);
+                } else if iface.name.starts_with("utun")
+                    || iface.name.starts_with("wg")
+                    || iface.name.starts_with("ppp")
+                    || iface.name.starts_with("ipsec")
+                {
+                    ifaces.push(iface.name);
+                }
+            }
+        }
+    };
+
+    let mut current: Option<PendingIface> = None;
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let is_indented = line.starts_with(' ') || line.starts_with('\t');
+        if !is_indented {
+            flush(&mut current, &mut ifaces, &mut ips, &mut cidrs);
+            if let Some((name_part, rest)) = line.split_once(':') {
+                let name = name_part.trim().to_string();
+                let flags_body = rest
+                    .split_once('<')
+                    .and_then(|(_, after)| after.split_once('>'))
+                    .map(|(inside, _)| inside)
+                    .unwrap_or_default();
+                let mut up = false;
+                let mut running = false;
+                let mut loopback = name.starts_with("lo");
+                for flag in flags_body.split(',') {
+                    match flag.trim() {
+                        "UP" => up = true,
+                        "RUNNING" => running = true,
+                        "LOOPBACK" => loopback = true,
+                        _ => {}
+                    }
+                }
+                current = Some(PendingIface {
+                    name,
+                    up,
+                    running,
+                    loopback,
+                    status_inactive: false,
+                    ips: Vec::new(),
+                    cidrs: Vec::new(),
+                });
+            }
+            continue;
+        }
+
+        let Some(iface) = current.as_mut() else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if let Some(status) = trimmed.strip_prefix("status:") {
+            let s = status.trim().to_ascii_lowercase();
+            if s.contains("inactive") || s.contains("no carrier") {
+                iface.status_inactive = true;
+            }
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.first().copied() == Some("inet") && tokens.len() >= 2 {
+            if let Ok(ip) = tokens[1].parse::<std::net::Ipv4Addr>() {
+                if !ip.is_loopback() {
+                    iface.ips.push(ip.to_string());
+                    if let Some(pos) = tokens.iter().position(|&t| t == "netmask") {
+                        if let Some(mask_str) = tokens.get(pos + 1) {
+                            if let Some(prefix) = parse_bsd_netmask_prefix(mask_str) {
+                                let cidr_raw = format!("{ip}/{prefix}");
+                                if let Some(canon) = crate::shell::parse_cidr_canonical(&cidr_raw) {
+                                    iface.cidrs.push(canon);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    flush(&mut current, &mut ifaces, &mut ips, &mut cidrs);
+
+    (
+        crate::shell::clean_interface_name_list(ifaces),
+        ips,
+        crate::shell::clean_cidr_list(cidrs),
+    )
+}
+
+/// Parses macOS `scutil --dns` output for configured DNS search domains.
+pub fn parse_macos_scutil_dns_suffixes(stdout: &str) -> Vec<String> {
+    let mut raw = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some((key, val)) = trimmed.split_once(':') {
+            let key_lower = key.trim().to_ascii_lowercase();
+            if key_lower.starts_with("search domain[") || key_lower == "domain" {
+                let suffix = val.trim();
+                if !suffix.is_empty() {
+                    raw.push(suffix.to_string());
+                }
+            }
+        }
+    }
+    crate::shell::clean_dns_suffix_list(raw)
+}
+
 // ─────────────────────────── Platform Probing ───────────────────────────
 
 pub fn probe_wifi() -> WifiProbe {
@@ -1528,7 +1816,10 @@ pub use platform::{
 
 #[cfg(target_os = "macos")]
 mod platform {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
     use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
 
     use objc2::msg_send;
     use objc2::runtime::{AnyClass, AnyObject};
@@ -1536,13 +1827,75 @@ mod platform {
 
     use super::{
         NetworkContext, PermissionState, SceneNetworkKind, WifiProbe, non_wifi_network_kind,
+        parse_macos_ifconfig_output, parse_macos_netstat_default_output,
+        parse_macos_route_default_output, parse_macos_scutil_dns_suffixes,
         parse_resolv_conf_suffixes, sanitize_ssid,
     };
 
+    fn run_command_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return None;
+                    }
+                    let mut out = String::new();
+                    if let Some(mut stdout) = child.stdout.take() {
+                        let _ = stdout.take(64 * 1024).read_to_string(&mut out);
+                    }
+                    return Some(out);
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
     fn enrich_macos_context(ssid: Option<String>, network_kind: SceneNetworkKind) -> NetworkContext {
+        let timeout = Duration::from_millis(1500);
         let mut ctx = NetworkContext::from_basic(ssid, network_kind);
+
+        if let Some(out) = run_command_bounded("/sbin/route", &["-n", "get", "default"], timeout) {
+            let (gws, devs) = parse_macos_route_default_output(&out);
+            ctx.ipv4_gateways.extend(gws);
+            ctx.interface_names.extend(devs);
+        }
+        if ctx.ipv4_gateways.is_empty() {
+            if let Some(out) =
+                run_command_bounded("/usr/sbin/netstat", &["-rn", "-f", "inet"], timeout)
+            {
+                let (gws, devs) = parse_macos_netstat_default_output(&out);
+                ctx.ipv4_gateways.extend(gws);
+                ctx.interface_names.extend(devs);
+            }
+        }
+        if let Some(out) = run_command_bounded("/sbin/ifconfig", &["-a"], timeout) {
+            let (ifaces, ips, cidrs) = parse_macos_ifconfig_output(&out);
+            ctx.interface_names.extend(ifaces);
+            ctx.local_ips.extend(ips);
+            ctx.local_cidrs.extend(cidrs);
+        }
         if let Ok(resolv) = std::fs::read_to_string("/etc/resolv.conf") {
-            ctx.dns_suffixes = parse_resolv_conf_suffixes(&resolv);
+            ctx.dns_suffixes.extend(parse_resolv_conf_suffixes(&resolv));
+        }
+        if let Some(out) = run_command_bounded("/usr/sbin/scutil", &["--dns"], timeout) {
+            ctx.dns_suffixes
+                .extend(parse_macos_scutil_dns_suffixes(&out));
         }
         ctx.normalized()
     }
@@ -3542,6 +3895,207 @@ mod tests {
             "# Generated by NetworkManager\nsearch corp.example.com home.lan\ndomain lab.local\n",
         );
         assert_eq!(suffixes, vec!["corp.example.com", "home.lan", "lab.local"]);
+    }
+
+    #[test]
+    fn macos_network_context_parsers_extract_gateways_cidrs_interfaces_and_dns_suffixes() {
+        let route_out = "\
+   route to: default
+destination: default
+       mask: default
+    gateway: 192.168.10.1
+  interface: en0
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
+";
+        let (gws, devs) = parse_macos_route_default_output(route_out);
+        assert_eq!(gws, vec!["192.168.10.1"]);
+        assert_eq!(devs, vec!["en0"]);
+
+        let netstat_out = "\
+Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            10.20.0.1          UGScg                 en0
+127                127.0.0.1          UCS                   lo0
+";
+        let (ns_gws, ns_devs) = parse_macos_netstat_default_output(netstat_out);
+        assert_eq!(ns_gws, vec!["10.20.0.1"]);
+        assert_eq!(ns_devs, vec!["en0"]);
+
+        let ifconfig_out = "\
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+\tinet 127.0.0.1 netmask 0xff000000
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.10.42 netmask 0xffffff00 broadcast 192.168.10.255
+\tstatus: active
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 172.16.0.5 netmask 0xffff0000
+\tstatus: inactive
+utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
+\tinet 100.64.0.12 --> 100.64.0.12 netmask 0xffc00000
+";
+        let (ifaces, ips, cidrs) = parse_macos_ifconfig_output(ifconfig_out);
+        assert_eq!(ifaces, vec!["en0", "utun4"]);
+        assert_eq!(ips, vec!["192.168.10.42", "100.64.0.12"]);
+        assert_eq!(cidrs, vec!["192.168.10.0/24", "100.64.0.0/10"]);
+
+        let scutil_out = "\
+resolver #1
+  search domain[0] : corp.example.com
+  search domain[1] : tailnet.ts.net
+  nameserver[0] : 192.168.10.1
+";
+        let sc_suffixes = parse_macos_scutil_dns_suffixes(scutil_out);
+        assert_eq!(sc_suffixes, vec!["corp.example.com", "tailnet.ts.net"]);
+    }
+
+    #[test]
+    fn ssid_permission_denied_with_non_ssid_signals_blocks_false_departure_and_default_fallback() {
+        let t0 = Instant::now();
+        let state = SceneCurrentState::simple(true, "rule");
+        let settings = WifiSceneSettings {
+            enabled: true,
+            trusted_ssids: vec![],
+            action: WifiSceneAction::Direct,
+            rules_explicit: true,
+            rules: vec![
+                SceneRule {
+                    id: "home-wifi".into(),
+                    name: "Home Wi-Fi".into(),
+                    enabled: true,
+                    condition: SceneConditionKind::WifiSsid,
+                    ssids: vec!["HomeWiFi".into()],
+                    actions: SceneRuleActions {
+                        mode: Some("direct".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                SceneRule {
+                    id: "fallback-disconnect".into(),
+                    name: "Untrusted Fallback".into(),
+                    enabled: true,
+                    condition: SceneConditionKind::DefaultFallback,
+                    actions: SceneRuleActions {
+                        disconnect: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ],
+        };
+
+        // Case 1: Fresh start on macOS 14+ with Location Services Denied while associated to Wi-Fi,
+        // carrying non-SSID signals (dns_suffixes + ipv4_gateways). Must NOT fire DefaultFallback!
+        let mut fresh = WifiSceneMachine::with_debounce(settings.clone(), Duration::ZERO);
+        let denied_wifi_ctx = NetworkContext {
+            network_kind: SceneNetworkKind::Wifi,
+            ssid: None,
+            ipv4_gateways: vec!["192.168.1.1".into()],
+            dns_suffixes: vec!["home.lan".into()],
+            interface_names: vec!["en0".into()],
+            ..Default::default()
+        };
+        let eff_fresh = fresh.observe_context(
+            denied_wifi_ctx.clone(),
+            PermissionState::Denied,
+            t0,
+            &state,
+        );
+        assert_eq!(eff_fresh, WifiSceneEffect::None);
+        assert!(!fresh.status().active);
+
+        // Case 2: Windows Restricted WLAN (network_kind reports Wired) with enabled WifiSsid rule
+        // and non-SSID signals must also NOT fire DefaultFallback.
+        let restricted_win_ctx = NetworkContext {
+            network_kind: SceneNetworkKind::Wired,
+            ssid: None,
+            ipv4_gateways: vec!["192.168.1.1".into()],
+            interface_names: vec!["Wi-Fi".into()],
+            ..Default::default()
+        };
+        let eff_restricted = fresh.observe_context(
+            restricted_win_ctx,
+            PermissionState::Restricted,
+            t0 + Duration::from_secs(1),
+            &state,
+        );
+        assert_eq!(eff_restricted, WifiSceneEffect::None);
+
+        // Case 3: Already engaged on HomeWiFi (permission Granted), then permission is revoked to
+        // Denied while dns_suffixes/ipv4_gateways remain present -> must NOT depart or trigger fallback!
+        let mut active = WifiSceneMachine::with_debounce(settings, Duration::ZERO);
+        let granted_home = NetworkContext {
+            network_kind: SceneNetworkKind::Wifi,
+            ssid: Some("HomeWiFi".into()),
+            ipv4_gateways: vec!["192.168.1.1".into()],
+            dns_suffixes: vec!["home.lan".into()],
+            ..Default::default()
+        };
+        let eff_enter = active.observe_context(granted_home, PermissionState::Granted, t0, &state);
+        assert!(matches!(eff_enter, WifiSceneEffect::SwitchMode { ref mode, .. } if mode == "direct"));
+        assert_eq!(active.status().active_rule_id.as_deref(), Some("home-wifi"));
+
+        let after_direct = SceneCurrentState::simple(true, "direct");
+        let eff_denied = active.observe_context(
+            denied_wifi_ctx,
+            PermissionState::Denied,
+            t0 + Duration::from_secs(2),
+            &after_direct,
+        );
+        assert_eq!(eff_denied, WifiSceneEffect::None);
+        assert_eq!(active.status().active_rule_id.as_deref(), Some("home-wifi"));
+
+        // Case 4: Explicit pure non-SSID rule CAN still engage when no higher-priority WifiSsid rule is engaged.
+        let mut with_explicit_gw = WifiSceneMachine::with_debounce(
+            WifiSceneSettings {
+                enabled: true,
+                trusted_ssids: vec![],
+                action: WifiSceneAction::Direct,
+                rules_explicit: true,
+                rules: vec![
+                    SceneRule {
+                        id: "home-wifi".into(),
+                        name: "Home Wi-Fi".into(),
+                        enabled: true,
+                        condition: SceneConditionKind::WifiSsid,
+                        ssids: vec!["HomeWiFi".into()],
+                        actions: SceneRuleActions {
+                            mode: Some("direct".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    SceneRule {
+                        id: "office-gw".into(),
+                        name: "Office Gateway".into(),
+                        enabled: true,
+                        condition: SceneConditionKind::Ipv4Gateway,
+                        values: vec!["10.88.0.1".into()],
+                        actions: SceneRuleActions {
+                            mode: Some("global".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ],
+            },
+            Duration::ZERO,
+        );
+        let eff_gw = with_explicit_gw.observe_context(
+            NetworkContext {
+                network_kind: SceneNetworkKind::Wifi,
+                ssid: None,
+                ipv4_gateways: vec!["10.88.0.1".into()],
+                ..Default::default()
+            },
+            PermissionState::Denied,
+            t0,
+            &state,
+        );
+        assert!(matches!(eff_gw, WifiSceneEffect::SwitchMode { ref mode, .. } if mode == "global"));
+        assert_eq!(with_explicit_gw.status().active_rule_id.as_deref(), Some("office-gw"));
     }
 
     #[cfg(target_os = "windows")]

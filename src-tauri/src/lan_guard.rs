@@ -193,7 +193,7 @@ pub fn evaluate_lan_guard(
                     detail: "当前处于公用网络，已临时收窄局域网监听至 127.0.0.1 并清理局域网防火墙规则".to_string(),
                 };
             }
-            if is_windows && ctx.windows_network_category.is_none() && !ctx.has_any_signal() {
+            if is_windows && ctx.windows_network_category.is_none() {
                 return LanGuardStatus {
                     enabled: true,
                     policy: settings.policy,
@@ -497,5 +497,74 @@ mod tests {
             false,
         );
         assert!(!t4.now_narrowed);
+    }
+
+    #[test]
+    fn windows_public_only_stays_narrowed_when_nla_category_missing_despite_adapter_signals() {
+        let mut machine = LanGuardMachine::with_platform(
+            LanGuardSettings {
+                enabled: true,
+                policy: LanGuardPolicy::PublicOnly,
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(machine.is_narrowed());
+
+        // Adapter IP/gateway arrived before NLA reported a Windows network category.
+        // Must remain Fail-Closed (narrowed to 127.0.0.1) until category is confirmed.
+        let t_missing_nla = machine.observe(
+            NetworkContext {
+                network_kind: SceneNetworkKind::Wired,
+                interface_names: vec!["Ethernet".into()],
+                local_ips: vec!["192.168.1.42".into()],
+                ipv4_gateways: vec!["192.168.1.1".into()],
+                windows_network_category: None,
+                windows_network_categories: Vec::new(),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(t_missing_nla.now_narrowed);
+        assert_eq!(t_missing_nla.status.trust_state, LanGuardTrustState::Unconfirmed);
+        assert_eq!(t_missing_nla.status.reason, LanGuardReason::StartupUnconfirmed);
+
+        // Once NLA reports Private, LAN sharing restores cleanly.
+        let t_private = machine.observe(
+            NetworkContext {
+                network_kind: SceneNetworkKind::Wired,
+                interface_names: vec!["Ethernet".into()],
+                local_ips: vec!["192.168.1.42".into()],
+                ipv4_gateways: vec!["192.168.1.1".into()],
+                windows_network_category: Some(WindowsNetworkCategory::Private),
+                windows_network_categories: vec![WindowsNetworkCategory::Private],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(t_private.changed);
+        assert!(!t_private.now_narrowed);
+        assert_eq!(t_private.status.reason, LanGuardReason::TrustedNetwork);
+
+        // Non-Windows platforms do not have Windows NLA categories; adapter signals confirm.
+        let mut non_win = LanGuardMachine::with_platform(
+            LanGuardSettings {
+                enabled: true,
+                policy: LanGuardPolicy::PublicOnly,
+                ..Default::default()
+            },
+            false,
+        );
+        let t_macos = non_win.observe(
+            NetworkContext {
+                network_kind: SceneNetworkKind::Wifi,
+                interface_names: vec!["en0".into()],
+                ipv4_gateways: vec!["192.168.1.1".into()],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(!t_macos.now_narrowed);
+        assert_eq!(t_macos.status.reason, LanGuardReason::TrustedNetwork);
     }
 }

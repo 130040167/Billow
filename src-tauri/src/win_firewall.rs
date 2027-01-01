@@ -125,6 +125,21 @@ impl FirewallSyncInput {
     pub fn parsed_edition(&self) -> Result<Engine, String> {
         Engine::parse(&self.edition)
     }
+
+    /// Resolves effective desired rules by propagating the top-level `program`
+    /// default onto rules that do not specify an explicit per-rule program path.
+    pub fn effective_rules(&self) -> Vec<DesiredFirewallRule> {
+        self.rules
+            .iter()
+            .cloned()
+            .map(|mut rule| {
+                if rule.program.is_none() {
+                    rule.program = self.program.clone();
+                }
+                rule
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,11 +251,12 @@ pub fn normalize_remote_address(raw: &str) -> Option<String> {
                 _ => return None,
             }
         }
-        // Windows COM / netsh sometimes returns `ip/255.255.240.0` dotted netmask format.
+        // Windows COM / netsh sometimes returns `ip/255.255.240.0` or
+        // `ip/255.255.255.255` dotted netmask format.
         if let (IpAddr::V4(v4), Ok(mask_v4)) = (ip, mask_str.parse::<std::net::Ipv4Addr>()) {
             let mask_u32 = u32::from(mask_v4);
             let ones = mask_u32.leading_ones();
-            if ones <= 32 && (ones == 0 || (mask_u32 << ones) == 0) {
+            if ones + mask_u32.trailing_zeros() == 32 {
                 if ones == 32 {
                     return Some(v4.to_string());
                 }
@@ -623,12 +639,13 @@ pub fn parse_netsh_rules_output(stdout: &str, edition_prefix: &str) -> Vec<Obser
 
 pub fn sync_rules(input: &FirewallSyncInput) -> Result<FirewallSyncResult, String> {
     let edition = input.parsed_edition()?;
-    for rule in &input.rules {
+    let rules = input.effective_rules();
+    for rule in &rules {
         validate_desired_rule(edition, rule)?;
     }
     #[cfg(target_os = "windows")]
     {
-        platform::sync_rules(edition, &input.rules)
+        platform::sync_rules(edition, &rules)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1465,6 +1482,55 @@ Action:                               Allow
             normalize_remote_address("172.24.16.1/255.255.240.0").as_deref(),
             Some("172.24.16.0/20")
         );
+        // Single-IP COM netmask format (`255.255.255.255`) must not overflow or drop.
+        assert_eq!(
+            normalize_remote_address("10.0.0.5/255.255.255.255").as_deref(),
+            Some("10.0.0.5")
+        );
+        assert_eq!(
+            normalize_remote_address("10.0.0.5/0.0.0.0").as_deref(),
+            Some("0.0.0.0/0")
+        );
+        // Non-contiguous dotted netmasks must be rejected.
+        assert!(normalize_remote_address("10.0.0.5/0.0.0.1").is_none());
+        assert!(normalize_remote_address("10.0.0.5/255.0.255.0").is_none());
+        assert!(normalize_remote_address("10.0.0.5/128.0.0.1").is_none());
+
+        // Drift detection treats desired `10.0.0.5` and COM-returned `10.0.0.5/255.255.255.255` as in sync.
+        let desired = plan_custom_inbound_rules(
+            Engine::Rust,
+            "singleip",
+            10805,
+            true,
+            false,
+            &["10.0.0.5".into()],
+            None,
+        );
+        let observed = vec![ObservedFirewallRule {
+            name: desired[0].name.clone(),
+            enabled: true,
+            direction_in: true,
+            action_allow: true,
+            protocol: FirewallProtocol::Tcp,
+            local_port: 10805,
+            remote_addresses: normalize_remote_address_list(&[
+                "10.0.0.5/255.255.255.255".to_string(),
+            ]),
+        }];
+        let drift = compute_drift(Engine::Rust, &desired, &observed);
+        assert!(drift.in_sync, "single IP COM mask must match desired rule: {drift:?}");
+    }
+
+    #[test]
+    fn firewall_sync_input_propagates_default_program_to_rules_without_override() {
+        let default_prog = PathBuf::from(r"C:\ProgramData\Billow-Rust\service\runtime\billow-kernel.exe");
+        let explicit_prog = PathBuf::from(r"C:\Custom\proxy.exe");
+        let mut rules = plan_main_lan_inbound_rules(Engine::Rust, 7890, true, true, &[], None);
+        rules[1].program = Some(explicit_prog.clone());
+        let input = FirewallSyncInput::for_edition(Engine::Rust, Some(default_prog.clone()), rules);
+        let effective = input.effective_rules();
+        assert_eq!(effective[0].program.as_ref(), Some(&default_prog));
+        assert_eq!(effective[1].program.as_ref(), Some(&explicit_prog));
     }
 
     #[cfg(target_os = "windows")]

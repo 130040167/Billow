@@ -39,16 +39,32 @@ pub const FLAG_RESTART: &str = "--billow-service-restart";
 pub const FLAG_UNLOCK_ALL: &str = "--billow-service-unlock-all";
 pub const SUBCMD_UNLOCK_ALL: &str = "unlock-all";
 pub const FLAG_POLICY_SOURCE: &str = "--policy-source";
+pub const FLAG_REPORT_OUT: &str = "--report-out";
 
 pub const MAX_IPC_LINE_BYTES: usize = 128 * 1024;
 pub const MAX_OFFLINE_LAN_WHITELIST: usize = 32;
 
-/// 6-tier atomic WFP weight hierarchy (`FWP_UINT8`, 0..=15) within Billow's
-/// edition-isolated SubLayer (R8).
+/// Atomic WFP weight hierarchy (`FWP_UINT8`, 0..=15) within Billow's
+/// edition-isolated SubLayer (R8):
+/// - 15 (dynamic, permit):  loopback, kernel & service self-exemption
+/// - 14 (persistent, block): absolute IPv6 leak block (when enabled)
+/// - 13 (persistent/dynamic, block): explicit `Block` apps & online unavailable-target Fail-Closed
+/// - 12 (dynamic, permit):  Wintun adapter permit for authorized ready targets
+/// - 11 (persistent, block): direct DNS 53/853 bypass block (outranks online & offline LAN)
+/// - 10 (dynamic, permit):  online DHCP & optional online LAN permit
+/// -  9 (persistent, block): default-gateway exclusion (only when covered by offline LAN whitelist)
+/// -  8 (persistent, permit): optional offline LAN/NAS whitelist (default OFF)
+/// -  5 (persistent, block): per-app Fail-Closed Kill Switch catch-all block
+/// -  1 (persistent, block): global Fail-Closed Kill Switch catch-all block
 pub const WFP_WEIGHT_DYNAMIC_PERMIT: u8 = 15;
-pub const WFP_WEIGHT_PERSISTENT_SECURITY_BLOCK: u8 = 13;
-pub const WFP_WEIGHT_PERSISTENT_APP_BLOCK: u8 = 11;
-pub const WFP_WEIGHT_PERSISTENT_OFFLINE_LAN: u8 = 9;
+pub const WFP_WEIGHT_PERSISTENT_IPV6_BLOCK: u8 = 14;
+pub const WFP_WEIGHT_PERSISTENT_APP_BLOCK: u8 = 13;
+pub const WFP_WEIGHT_DYNAMIC_APP_UNAVAILABLE_BLOCK: u8 = 13;
+pub const WFP_WEIGHT_DYNAMIC_TUN_PERMIT: u8 = 12;
+pub const WFP_WEIGHT_PERSISTENT_SECURITY_BLOCK: u8 = 11;
+pub const WFP_WEIGHT_DYNAMIC_LAN_PERMIT: u8 = 10;
+pub const WFP_WEIGHT_PERSISTENT_GW_EXCLUDE: u8 = 9;
+pub const WFP_WEIGHT_PERSISTENT_OFFLINE_LAN: u8 = 8;
 pub const WFP_WEIGHT_PERSISTENT_APP_LOCK: u8 = 5;
 pub const WFP_WEIGHT_PERSISTENT_GLOBAL_LOCK: u8 = 1;
 
@@ -1179,13 +1195,23 @@ fn app_target_condition(target: &PersistentAppTarget) -> Option<WfpCondition> {
     }
 }
 
-/// Plans the 6-tier atomic WFP filter set for Persistent Kill Switch (R8):
-/// - Tier 6 (weight 15, dynamic): loopback, kernel/service self-exemption, Wintun, DHCP, online LAN;
-/// - Tier 5 (weight 13, persistent): DNS 53/853 bypass block + IPv6 block (when enabled);
-/// - Tier 4 (weight 11, persistent): explicit `Block` app rules;
-/// - Tier 3 (weight  9, persistent): optional offline LAN/NAS whitelist permit (default OFF);
-/// - Tier 2 (weight  5, persistent): per-app Fail-Closed Kill Switch catch-all block;
-/// - Tier 1 (weight  1, persistent): global Fail-Closed Kill Switch catch-all block.
+/// Plans the atomic WFP filter set for Persistent Kill Switch (R8):
+/// - Weight 15 (dynamic, permit):  loopback, kernel & service self-exemption;
+/// - Weight 14 (persistent, block): absolute IPv6 leak block (when enabled);
+/// - Weight 13 (persistent/dynamic, block): explicit `Block` app rules + online
+///   unavailable-target (`!target_available`) Fail-Closed blocks;
+/// - Weight 12 (dynamic, permit):  Wintun adapter permit for authorized ready targets
+///   (above direct DNS block so TUN transparent DNS 53 reaches the kernel, while
+///   below `Block` and `!target_available` Fail-Closed);
+/// - Weight 11 (persistent, block): direct DNS 53/853 bypass block (global when
+///   `global_enabled`, strictly per-app when per-app only; outranks online & offline LAN);
+/// - Weight 10 (dynamic, permit):  online DHCP & optional online LAN permit;
+/// - Weight  9 (persistent, block): exact default-gateway exclusion (deduplicated,
+///   emitted only when covered by an active offline LAN whitelist entry, and strictly
+///   per-app when `global_enabled == false`);
+/// - Weight  8 (persistent, permit): optional offline LAN/NAS whitelist (default OFF);
+/// - Weight  5 (persistent, block): per-app Fail-Closed Kill Switch catch-all block;
+/// - Weight  1 (persistent, block): global Fail-Closed Kill Switch catch-all block.
 ///
 /// Rejects (`Err`) any Kill Switch app rule bound to `DIRECT`, and skips (recording
 /// in `skipped_rules`) shared-runtime rules carrying cmdline or CWD filters.
@@ -1235,47 +1261,65 @@ pub fn plan_persistent_kill_switch_filters(
         }
     }
 
+    let push_unique_cond = |list: &mut Vec<WfpCondition>, cond: &WfpCondition| {
+        if !list.contains(cond) {
+            list.push(cond.clone());
+        }
+    };
+
+    let mut unique_block_conds: Vec<WfpCondition> = Vec::new();
+    for (_, cond) in &eligible_block_apps {
+        push_unique_cond(&mut unique_block_conds, cond);
+    }
+
+    let mut unique_ks_conds: Vec<WfpCondition> = Vec::new();
+    let mut unique_ready_ks_conds: Vec<WfpCondition> = Vec::new();
+    let mut unique_unavailable_ks_conds: Vec<WfpCondition> = Vec::new();
+    let mut unique_lan_whitelist_ks_conds: Vec<WfpCondition> = Vec::new();
+    for (_, cond, allow_lan, target_available) in &eligible_ks_apps {
+        push_unique_cond(&mut unique_ks_conds, cond);
+        if *target_available {
+            push_unique_cond(&mut unique_ready_ks_conds, cond);
+        } else {
+            push_unique_cond(&mut unique_unavailable_ks_conds, cond);
+        }
+        if *allow_lan {
+            push_unique_cond(&mut unique_lan_whitelist_ks_conds, cond);
+        }
+    }
+    // If a single app condition appears in multiple rules where any one is unavailable,
+    // Fail-Closed takes precedence: remove it from ready permits.
+    unique_ready_ks_conds.retain(|c| !unique_unavailable_ks_conds.contains(c));
+
+    let mut unique_controlled_conds: Vec<WfpCondition> = Vec::new();
+    for cond in &unique_ks_conds {
+        push_unique_cond(&mut unique_controlled_conds, cond);
+    }
+    for cond in &unique_block_conds {
+        push_unique_cond(&mut unique_controlled_conds, cond);
+    }
+
     let has_any_persistent_lock =
-        cfg.global_enabled || !eligible_ks_apps.is_empty() || !eligible_block_apps.is_empty();
+        cfg.global_enabled || !unique_ks_conds.is_empty() || !unique_block_conds.is_empty();
 
     let mut persistent_filters = Vec::new();
     let mut dynamic_filters = Vec::new();
 
-    // Tier 5 (weight 13, persistent): absolute IPv6 block & DNS 53/853 bypass block.
+    // Weight 14 (persistent, block): absolute IPv6 leak block (outranks Wintun, online LAN, offline LAN).
     if cfg.block_ipv6 {
         for layer in [WfpLayer::ConnectV6, WfpLayer::RecvAcceptV6] {
             persistent_filters.push(WfpFilterPlan {
                 name: "billow-pks-ipv6-block",
                 layer,
                 permit: false,
-                weight: WFP_WEIGHT_PERSISTENT_SECURITY_BLOCK,
+                weight: WFP_WEIGHT_PERSISTENT_IPV6_BLOCK,
                 conditions: Vec::new(),
             });
         }
     }
-    if has_any_persistent_lock && cfg.block_dns_bypass {
-        for layer in [WfpLayer::ConnectV4, WfpLayer::ConnectV6] {
-            for port in [53u16, 853u16] {
-                persistent_filters.push(WfpFilterPlan {
-                    name: "billow-pks-dns-udp-block",
-                    layer,
-                    permit: false,
-                    weight: WFP_WEIGHT_PERSISTENT_SECURITY_BLOCK,
-                    conditions: vec![WfpCondition::UdpRemotePort(port)],
-                });
-                persistent_filters.push(WfpFilterPlan {
-                    name: "billow-pks-dns-tcp-block",
-                    layer,
-                    permit: false,
-                    weight: WFP_WEIGHT_PERSISTENT_SECURITY_BLOCK,
-                    conditions: vec![WfpCondition::TcpRemotePort(port)],
-                });
-            }
-        }
-    }
 
-    // Tier 4 (weight 11, persistent): explicit Block app rules (outrank offline LAN whitelist).
-    for (_, app_cond) in &eligible_block_apps {
+    // Weight 13 (persistent, block): explicit `Block` app rules (outrank Wintun, online LAN, offline LAN).
+    for app_cond in &unique_block_conds {
         for layer in WfpLayer::ALL {
             persistent_filters.push(WfpFilterPlan {
                 name: "billow-pks-app-block",
@@ -1287,43 +1331,99 @@ pub fn plan_persistent_kill_switch_filters(
         }
     }
 
-    // Tier 3 (weight 9, persistent): optional offline LAN/NAS whitelist permit (default OFF).
+    // Weight 11 (persistent, block): direct DNS 53/853 bypass block.
+    // - Below Wintun permit (12) so authorized TUN DNS 53 reaches the kernel transparently;
+    // - Above online LAN permit (10) and offline LAN whitelist (8) so direct 53/853 is NEVER bypassed;
+    // - Scoped per controlled/blocked app when `global_enabled == false` so unrelated apps &
+    //   system DNS client are never blocked offline or after reboot.
+    if has_any_persistent_lock && cfg.block_dns_bypass {
+        let push_dns_block = |filters: &mut Vec<WfpFilterPlan>, app_cond: Option<&WfpCondition>| {
+            for layer in [WfpLayer::ConnectV4, WfpLayer::ConnectV6] {
+                for port in [53u16, 853u16] {
+                    let mut udp_conds = Vec::new();
+                    let mut tcp_conds = Vec::new();
+                    if let Some(app) = app_cond {
+                        udp_conds.push(app.clone());
+                        tcp_conds.push(app.clone());
+                    }
+                    udp_conds.push(WfpCondition::UdpRemotePort(port));
+                    tcp_conds.push(WfpCondition::TcpRemotePort(port));
+                    filters.push(WfpFilterPlan {
+                        name: "billow-pks-dns-udp-block",
+                        layer,
+                        permit: false,
+                        weight: WFP_WEIGHT_PERSISTENT_SECURITY_BLOCK,
+                        conditions: udp_conds,
+                    });
+                    filters.push(WfpFilterPlan {
+                        name: "billow-pks-dns-tcp-block",
+                        layer,
+                        permit: false,
+                        weight: WFP_WEIGHT_PERSISTENT_SECURITY_BLOCK,
+                        conditions: tcp_conds,
+                    });
+                }
+            }
+        };
+        if cfg.global_enabled {
+            push_dns_block(&mut persistent_filters, None);
+        } else {
+            for app_cond in &unique_controlled_conds {
+                push_dns_block(&mut persistent_filters, Some(app_cond));
+            }
+        }
+    }
+
+    // Weight 8 (persistent, permit) & Weight 9 (persistent, block): optional offline LAN/NAS whitelist
+    // (default OFF) and exact default-gateway exclusion.
     let default_gw_v4 = cfg
         .default_gateway_v4
         .as_deref()
         .and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok());
-    if cfg.allow_offline_lan_whitelist && (cfg.global_enabled || !eligible_ks_apps.is_empty()) {
+    if cfg.allow_offline_lan_whitelist
+        && (cfg.global_enabled || !unique_lan_whitelist_ks_conds.is_empty())
+    {
         let mut parsed_entries = Vec::new();
+        let mut gw_covered_by_whitelist = false;
         for entry in cfg.lan_whitelist.iter().take(MAX_OFFLINE_LAN_WHITELIST) {
             if let Some((range, port)) = parse_private_lan_entry(entry, default_gw_v4) {
-                // Exclude /32 default gateway and also split/skip exact gateway match;
-                // if IPv6 block is enabled, IPv6 block (Tier 5) strictly outranks IPv6 whitelist,
+                // If IPv6 block is enabled, IPv6 block (weight 14) strictly outranks IPv6 whitelist,
                 // so omit IPv6 whitelist permits cleanly.
                 if matches!(range, ParsedPrivateRange::V6 { .. }) && cfg.block_ipv6 {
                     continue;
                 }
-                if let (ParsedPrivateRange::V4 { addr, mask, .. }, Some(gw)) = (range, default_gw_v4) {
+                if let (ParsedPrivateRange::V4 { addr, mask, .. }, Some(gw)) =
+                    (range, default_gw_v4)
+                {
                     if (u32::from(gw) & mask) == addr {
-                        // Also add an explicit higher-priority block for the exact default gateway IP
-                        // (still below Tier 5, above Tier 3 = weight 10) so the gateway cannot be
-                        // reached directly via a broader /24 LAN whitelist entry (R3/R8).
-                        for layer in [WfpLayer::ConnectV4, WfpLayer::RecvAcceptV4] {
-                            persistent_filters.push(WfpFilterPlan {
-                                name: "billow-pks-gw-exclude",
-                                layer,
-                                permit: false,
-                                weight: WFP_WEIGHT_PERSISTENT_OFFLINE_LAN + 1,
-                                conditions: vec![WfpCondition::RemoteV4 {
-                                    addr: u32::from(gw),
-                                    mask: u32::MAX,
-                                }],
-                            });
-                        }
+                        gw_covered_by_whitelist = true;
                     }
                 }
                 parsed_entries.push((range, port));
             }
         }
+
+        let push_gw_exclude = |filters: &mut Vec<WfpFilterPlan>,
+                               app_cond: Option<&WfpCondition>,
+                               gw: std::net::Ipv4Addr| {
+            for layer in [WfpLayer::ConnectV4, WfpLayer::RecvAcceptV4] {
+                let mut conds = Vec::new();
+                if let Some(app) = app_cond {
+                    conds.push(app.clone());
+                }
+                conds.push(WfpCondition::RemoteV4 {
+                    addr: u32::from(gw),
+                    mask: u32::MAX,
+                });
+                filters.push(WfpFilterPlan {
+                    name: "billow-pks-gw-exclude",
+                    layer,
+                    permit: false,
+                    weight: WFP_WEIGHT_PERSISTENT_GW_EXCLUDE,
+                    conditions: conds,
+                });
+            }
+        };
 
         let push_range_filters = |filters: &mut Vec<WfpFilterPlan>,
                                   app_cond: Option<&WfpCondition>,
@@ -1361,24 +1461,29 @@ pub fn plan_persistent_kill_switch_filters(
             }
         };
 
-        if cfg.global_enabled {
-            for &(range, port) in &parsed_entries {
-                push_range_filters(&mut persistent_filters, None, range, port);
-            }
-        } else {
-            for (_, app_cond, allow_lan, _) in &eligible_ks_apps {
-                if !*allow_lan {
-                    continue;
+        if !parsed_entries.is_empty() {
+            if cfg.global_enabled {
+                if let Some(gw) = default_gw_v4.filter(|_| gw_covered_by_whitelist) {
+                    push_gw_exclude(&mut persistent_filters, None, gw);
                 }
                 for &(range, port) in &parsed_entries {
-                    push_range_filters(&mut persistent_filters, Some(app_cond), range, port);
+                    push_range_filters(&mut persistent_filters, None, range, port);
+                }
+            } else {
+                for app_cond in &unique_lan_whitelist_ks_conds {
+                    if let Some(gw) = default_gw_v4.filter(|_| gw_covered_by_whitelist) {
+                        push_gw_exclude(&mut persistent_filters, Some(app_cond), gw);
+                    }
+                    for &(range, port) in &parsed_entries {
+                        push_range_filters(&mut persistent_filters, Some(app_cond), range, port);
+                    }
                 }
             }
         }
     }
 
-    // Tier 2 (weight 5, persistent): per-app Fail-Closed Kill Switch catch-all block.
-    for (_, app_cond, _, _) in &eligible_ks_apps {
+    // Weight 5 (persistent, block): per-app Fail-Closed Kill Switch catch-all block.
+    for app_cond in &unique_ks_conds {
         for layer in WfpLayer::ALL {
             persistent_filters.push(WfpFilterPlan {
                 name: "billow-pks-app-lock",
@@ -1390,7 +1495,7 @@ pub fn plan_persistent_kill_switch_filters(
         }
     }
 
-    // Tier 1 (weight 1, persistent): global Fail-Closed Kill Switch catch-all block.
+    // Weight 1 (persistent, block): global Fail-Closed Kill Switch catch-all block.
     if cfg.global_enabled {
         for layer in WfpLayer::ALL {
             persistent_filters.push(WfpFilterPlan {
@@ -1403,63 +1508,139 @@ pub fn plan_persistent_kill_switch_filters(
         }
     }
 
-    // Tier 6 (weight 15, dynamic): installed ONLY while the kernel is running and healthy.
+    // Dynamic online layer: installed ONLY while the kernel is running and healthy.
     // Closing the dynamic session (service crash, stop, kernel exit, reboot) immediately
-    // removes Tier 6 permits and activates Tiers 1–5 Fail-Closed persistent blocks.
+    // removes all dynamic permits and activates Fail-Closed persistent blocks.
     if cfg.online_kernel_running && (has_any_persistent_lock || cfg.block_ipv6) {
         if let Some(kernel) = cfg.kernel_exe.as_ref() {
-            for layer in WfpLayer::ALL {
-                let mut permit = |name: &'static str, conditions: Vec<WfpCondition>| {
+            let tun_cond = match cfg.tun_luid {
+                Some(luid) => WfpCondition::InterfaceLuid(luid),
+                None => WfpCondition::InterfaceTypeVirtual,
+            };
+
+            // Weight 13 (dynamic, block): online Fail-Closed for Kill Switch apps whose bound
+            // proxy target is currently missing/unavailable (outranks Wintun 12 & online LAN 10).
+            for app_cond in &unique_unavailable_ks_conds {
+                for layer in WfpLayer::ALL {
                     dynamic_filters.push(WfpFilterPlan {
-                        name,
+                        name: "billow-dks-app-target-unavailable",
+                        layer,
+                        permit: false,
+                        weight: WFP_WEIGHT_DYNAMIC_APP_UNAVAILABLE_BLOCK,
+                        conditions: vec![app_cond.clone()],
+                    });
+                }
+            }
+
+            for layer in WfpLayer::ALL {
+                // Weight 15 (dynamic, permit): loopback, kernel & service self-exemption ONLY.
+                dynamic_filters.push(WfpFilterPlan {
+                    name: "billow-dks-loopback",
+                    layer,
+                    permit: true,
+                    weight: WFP_WEIGHT_DYNAMIC_PERMIT,
+                    conditions: vec![WfpCondition::Loopback],
+                });
+                dynamic_filters.push(WfpFilterPlan {
+                    name: "billow-dks-kernel",
+                    layer,
+                    permit: true,
+                    weight: WFP_WEIGHT_DYNAMIC_PERMIT,
+                    conditions: vec![WfpCondition::AppPath(kernel.clone())],
+                });
+                if let Some(service) = cfg.service_exe.as_ref() {
+                    dynamic_filters.push(WfpFilterPlan {
+                        name: "billow-dks-service",
                         layer,
                         permit: true,
                         weight: WFP_WEIGHT_DYNAMIC_PERMIT,
-                        conditions,
+                        conditions: vec![WfpCondition::AppPath(service.clone())],
                     });
-                };
-                permit("billow-dks-loopback", vec![WfpCondition::Loopback]);
-                permit("billow-dks-kernel", vec![WfpCondition::AppPath(kernel.clone())]);
-                if let Some(service) = cfg.service_exe.as_ref() {
-                    permit(
-                        "billow-dks-service",
-                        vec![WfpCondition::AppPath(service.clone())],
-                    );
                 }
-                // Only permit Wintun traffic when either global lock is active or at least one
-                // locked app has an available target; if an app's target is unavailable/DIRECT,
-                // do NOT exempt it individually so Fail-Closed holds.
-                let any_target_ready = cfg.global_enabled
-                    || eligible_ks_apps.iter().any(|(_, _, _, ready)| *ready);
-                if any_target_ready && !(cfg.block_ipv6 && layer.is_v6()) {
-                    permit(
-                        "billow-dks-tun",
-                        vec![match cfg.tun_luid {
-                            Some(luid) => WfpCondition::InterfaceLuid(luid),
-                            None => WfpCondition::InterfaceTypeVirtual,
-                        }],
-                    );
+
+                // Weight 12 (dynamic, permit): Wintun adapter permit for authorized ready targets.
+                // Strictly below IPv6 block (14), explicit Block apps (13), and unavailable-target
+                // Fail-Closed (13), while above direct DNS block (11) so TUN DNS reaches the kernel.
+                if !(cfg.block_ipv6 && layer.is_v6()) {
+                    if cfg.global_enabled {
+                        dynamic_filters.push(WfpFilterPlan {
+                            name: "billow-dks-tun",
+                            layer,
+                            permit: true,
+                            weight: WFP_WEIGHT_DYNAMIC_TUN_PERMIT,
+                            conditions: vec![tun_cond.clone()],
+                        });
+                    } else {
+                        for app_cond in &unique_ready_ks_conds {
+                            dynamic_filters.push(WfpFilterPlan {
+                                name: "billow-dks-tun",
+                                layer,
+                                permit: true,
+                                weight: WFP_WEIGHT_DYNAMIC_TUN_PERMIT,
+                                conditions: vec![app_cond.clone(), tun_cond.clone()],
+                            });
+                        }
+                    }
                 }
+
+                // Weight 10 (dynamic, permit): online DHCP & optional online LAN permit.
+                // Strictly below IPv6 block (14), Block apps (13), unavailable-target Fail-Closed
+                // (13), and direct DNS 53/853 block (11).
                 if matches!(layer, WfpLayer::ConnectV4 | WfpLayer::ConnectV6)
                     && !(cfg.block_ipv6 && layer.is_v6())
                 {
                     let dhcp = if layer.is_v6() { 547 } else { 67 };
-                    permit("billow-dks-dhcp", vec![WfpCondition::UdpRemotePort(dhcp)]);
+                    dynamic_filters.push(WfpFilterPlan {
+                        name: "billow-dks-dhcp",
+                        layer,
+                        permit: true,
+                        weight: WFP_WEIGHT_DYNAMIC_LAN_PERMIT,
+                        conditions: vec![WfpCondition::UdpRemotePort(dhcp)],
+                    });
                 }
                 if cfg.online_allow_lan && !(cfg.block_ipv6 && layer.is_v6()) {
-                    if layer.is_v6() {
-                        for (addr, prefix) in LAN_V6 {
-                            permit("billow-dks-lan", vec![WfpCondition::RemoteV6 { addr, prefix }]);
-                        }
-                    } else {
-                        for (addr, bits) in LAN_V4 {
-                            permit(
-                                "billow-dks-lan",
-                                vec![WfpCondition::RemoteV4 {
+                    let push_online_lan = |filters: &mut Vec<WfpFilterPlan>,
+                                           app_cond: Option<&WfpCondition>| {
+                        if layer.is_v6() {
+                            for (addr, prefix) in LAN_V6 {
+                                let mut conds = Vec::new();
+                                if let Some(app) = app_cond {
+                                    conds.push(app.clone());
+                                }
+                                conds.push(WfpCondition::RemoteV6 { addr, prefix });
+                                filters.push(WfpFilterPlan {
+                                    name: "billow-dks-lan",
+                                    layer,
+                                    permit: true,
+                                    weight: WFP_WEIGHT_DYNAMIC_LAN_PERMIT,
+                                    conditions: conds,
+                                });
+                            }
+                        } else {
+                            for (addr, bits) in LAN_V4 {
+                                let mut conds = Vec::new();
+                                if let Some(app) = app_cond {
+                                    conds.push(app.clone());
+                                }
+                                conds.push(WfpCondition::RemoteV4 {
                                     addr,
                                     mask: v4_prefix(bits),
-                                }],
-                            );
+                                });
+                                filters.push(WfpFilterPlan {
+                                    name: "billow-dks-lan",
+                                    layer,
+                                    permit: true,
+                                    weight: WFP_WEIGHT_DYNAMIC_LAN_PERMIT,
+                                    conditions: conds,
+                                });
+                            }
+                        }
+                    };
+                    if cfg.global_enabled {
+                        push_online_lan(&mut dynamic_filters, None);
+                    } else {
+                        for app_cond in &unique_ready_ks_conds {
+                            push_online_lan(&mut dynamic_filters, Some(app_cond));
                         }
                     }
                 }
@@ -1474,9 +1655,100 @@ pub fn plan_persistent_kill_switch_filters(
     })
 }
 
+/// Validates that `app_data_dirs` requested over LocalSystem IPC belong strictly
+/// to the trusted policy config roots (or their immediate app-data parent) and
+/// contain no symlinks or reparse points at any ancestor.
+pub fn validate_unlock_all_dirs_with_policy(
+    app_data_dirs: &[PathBuf],
+    policy: &TrustedServicePolicy,
+) -> Result<Vec<PathBuf>, String> {
+    let mut trusted_dirs: Vec<PathBuf> = Vec::new();
+    let mut push_trusted = |p: PathBuf| {
+        let resolved = p.canonicalize().unwrap_or(p);
+        if !trusted_dirs.iter().any(|existing| paths_equal(existing, &resolved)) {
+            trusted_dirs.push(resolved);
+        }
+    };
+    for root in &policy.allowed_config_roots {
+        if has_reparse_or_symlink(root)? {
+            continue;
+        }
+        if let Some(parent) = root.parent() {
+            if !has_reparse_or_symlink(parent)? {
+                push_trusted(parent.to_path_buf());
+            }
+        }
+        push_trusted(root.clone());
+    }
+    if trusted_dirs.is_empty() {
+        return Err("后台服务策略缺少受信任的数据目录白名单".to_string());
+    }
+
+    let mut validated: Vec<PathBuf> = Vec::new();
+    for dir in app_data_dirs {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() || has_parent_traversal(dir) {
+            return Err(format!("拒绝操作非法数据目录路径: {}", dir.display()));
+        }
+        if has_reparse_or_symlink(dir)? {
+            return Err(format!(
+                "拒绝操作包含符号链接或重解析点的数据目录: {}",
+                dir.display()
+            ));
+        }
+        let check_path = if dir.exists() {
+            dir.canonicalize()
+                .map_err(|e| format!("无法规范化数据目录 {}: {e}", dir.display()))?
+        } else {
+            dir.clone()
+        };
+        if !trusted_dirs
+            .iter()
+            .any(|allowed| paths_equal(&check_path, allowed))
+        {
+            return Err(format!(
+                "拒绝在策略白名单外的数据目录执行紧急解锁: {}",
+                dir.display()
+            ));
+        }
+        if !validated.iter().any(|existing| paths_equal(existing, &check_path)) {
+            validated.push(check_path);
+        }
+    }
+    Ok(validated)
+}
+
+/// Validates that a firewall synchronization request matches the running service edition.
+pub fn validate_firewall_sync_for_edition(
+    input: &crate::win_firewall::FirewallSyncInput,
+    expected_edition: Engine,
+) -> Result<(), String> {
+    let requested = input.parsed_edition()?;
+    if requested != expected_edition {
+        return Err(format!(
+            "防火墙同步请求的发行版（{}）与当前后台服务（{}）不匹配",
+            requested.as_str(),
+            expected_edition.as_str()
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", content = "payload", rename_all = "snake_case")]
+enum UnlockAllCliOutput {
+    Ok(UnlockAllReport),
+    Err(String),
+}
+
 fn write_json_atomic(path: &Path, value: &serde_json::Value) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    if has_reparse_or_symlink(path)? {
+        return Err(format!("拒绝写入包含重解析点的目标文件: {}", path.display()));
+    }
     let tmp = path.with_extension("json.tmp");
+    if has_reparse_or_symlink(&tmp)? {
+        return Err(format!("拒绝写入包含重解析点的临时文件: {}", tmp.display()));
+    }
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
     Ok(())
@@ -1540,9 +1812,12 @@ pub fn reset_persisted_state_for_unlock_all(app_data_dirs: &[PathBuf]) -> Unlock
     };
 
     for dir in app_data_dirs {
+        if has_reparse_or_symlink(dir).unwrap_or(true) {
+            continue;
+        }
         // 1) shell-state.json: disable wifi_scene, explicitly preserve lan_guard.
         let shell_path = dir.join("shell-state.json");
-        if shell_path.is_file() {
+        if shell_path.is_file() && !has_reparse_or_symlink(&shell_path).unwrap_or(true) {
             if let Ok(bytes) = std::fs::read(&shell_path) {
                 if let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                     let mut dirty = false;
@@ -1565,7 +1840,7 @@ pub fn reset_persisted_state_for_unlock_all(app_data_dirs: &[PathBuf]) -> Unlock
             dir.join("profiles").join("profiles.json"),
             dir.join("profiles.json"),
         ] {
-            if !candidate.is_file() {
+            if !candidate.is_file() || has_reparse_or_symlink(&candidate).unwrap_or(true) {
                 continue;
             }
             if let Ok(bytes) = std::fs::read(&candidate) {
@@ -1607,7 +1882,7 @@ pub fn reset_persisted_state_for_unlock_all(app_data_dirs: &[PathBuf]) -> Unlock
 
         // 3) Optional standalone app-rules.json if stored separately.
         let app_rules_path = dir.join("app-rules.json");
-        if app_rules_path.is_file() {
+        if app_rules_path.is_file() && !has_reparse_or_symlink(&app_rules_path).unwrap_or(true) {
             if let Ok(bytes) = std::fs::read(&app_rules_path) {
                 if let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                     if let Some(obj) = json.as_object_mut() {
@@ -1802,17 +2077,19 @@ mod platform {
     use std::time::{Duration, Instant};
 
     use super::{
-        EditionConfig, FLAG_INSTALL, FLAG_POLICY_SOURCE, FLAG_REPAIR, FLAG_RESTART, FLAG_RUN,
-        FLAG_UNINSTALL, FLAG_UNLOCK_ALL, MAX_IPC_LINE_BYTES, PersistentKillSwitchConfig,
-        PersistentKillSwitchStatus, SUBCMD_UNLOCK_ALL, ServiceInstallContext, ServiceRequest,
-        ServiceResponse, ServiceState, SessionJobStatus, SkippedPersistentRule,
-        TrustedServicePolicy, UnlockAllReport, ValidatedLaunch, WinServiceStatus,
-        KillSwitchPlanInput, KillSwitchWatchers, WfpCondition, WfpGuid, WfpLayer,
-        classify_service_state, decode_request_line, encode_response_line, expected_version,
-        finalize_unlock_all_messages, has_reparse_or_symlink, paths_equal,
+        EditionConfig, FLAG_INSTALL, FLAG_POLICY_SOURCE, FLAG_REPAIR, FLAG_REPORT_OUT,
+        FLAG_RESTART, FLAG_RUN, FLAG_UNINSTALL, FLAG_UNLOCK_ALL, MAX_IPC_LINE_BYTES,
+        PersistentKillSwitchConfig, PersistentKillSwitchStatus, SUBCMD_UNLOCK_ALL,
+        ServiceInstallContext, ServiceRequest, ServiceResponse, ServiceState, SessionJobStatus,
+        SkippedPersistentRule, TrustedServicePolicy, UnlockAllCliOutput, UnlockAllReport,
+        ValidatedLaunch, WinServiceStatus, KillSwitchPlanInput, KillSwitchWatchers, WfpCondition,
+        WfpGuid, WfpLayer, classify_service_state, decode_request_line, encode_response_line,
+        expected_version, finalize_unlock_all_messages, has_reparse_or_symlink, paths_equal,
         plan_kill_switch_filters, plan_persistent_kill_switch_filters,
         reset_persisted_state_for_unlock_all, stage_runtime_checked,
-        validate_launch_paths_with_policy, validate_pinned_rust_runtime, verify_client_image_path,
+        validate_firewall_sync_for_edition, validate_launch_paths_with_policy,
+        validate_pinned_rust_runtime, validate_unlock_all_dirs_with_policy,
+        verify_client_image_path,
     };
     use crate::engine::Engine;
 
@@ -1822,6 +2099,7 @@ mod platform {
     type PSecurityDescriptor = *mut c_void;
 
     const INVALID_HANDLE_VALUE: isize = -1;
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
     const FLAG_PROGRESS: &str = "--service-progress";
     const ERROR_PIPE_CONNECTED: i32 = 535;
     const ERROR_IO_PENDING: i32 = 997;
@@ -2162,6 +2440,7 @@ mod platform {
             length: u32,
         ) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn AttachConsole(dw_process_id: u32) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
         fn QueryFullProcessImageNameW(
             process: Handle,
@@ -2695,6 +2974,9 @@ mod platform {
         /// Client process whose exit lifts the block; one watcher thread
         /// per client process, however often it re-arms.
         kill_switch_watchers: Mutex<KillSwitchWatchers>,
+        /// Client processes whose exit releases their managed CLI session jobs
+        /// even after the short IPC pipe connection closes (R6).
+        session_job_watchers: Mutex<KillSwitchWatchers>,
         /// Service-level `KILL_ON_JOB_CLOSE` session jobs for strict CLI runs (R6).
         session_jobs: Mutex<BTreeMap<String, ManagedSessionJob>>,
     }
@@ -2714,6 +2996,7 @@ mod platform {
                 persistent_dynamic: Mutex::new(None),
                 last_skipped_rules: Mutex::new(Vec::new()),
                 kill_switch_watchers: Mutex::new(KillSwitchWatchers::default()),
+                session_job_watchers: Mutex::new(KillSwitchWatchers::default()),
                 session_jobs: Mutex::new(BTreeMap::new()),
             }
         }
@@ -2787,21 +3070,27 @@ mod platform {
             config.online_kernel_running = config.online_kernel_running && kernel_running;
 
             let plan = plan_persistent_kill_switch_filters(&config)?;
-            let persistent_count =
-                wfp::sync_persistent_filters(edition_cfg, &plan.persistent_filters)?;
 
-            let dynamic_active = if !plan.dynamic_filters.is_empty() {
+            // When enabling online dynamic permits, establish the dynamic session FIRST
+            // (after ensuring the persistent Provider/SubLayer on a non-dynamic engine handle).
+            // That guarantees zero transient block gap and ensures a dynamic-session failure
+            // never strands newly committed persistent blocks in WFP.
+            let (persistent_count, dynamic_active) = if !plan.dynamic_filters.is_empty() {
                 let dyn_session =
                     wfp::DynamicSession::install_in_sublayer(edition_cfg, &plan.dynamic_filters)?;
+                let persistent_count =
+                    wfp::sync_persistent_filters(edition_cfg, &plan.persistent_filters)?;
                 let mut guard = self
                     .persistent_dynamic
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
                 *guard = Some(dyn_session);
-                true
+                (persistent_count, true)
             } else {
+                let persistent_count =
+                    wfp::sync_persistent_filters(edition_cfg, &plan.persistent_filters)?;
                 self.drop_persistent_dynamic_permits();
-                false
+                (persistent_count, false)
             };
 
             *self
@@ -3456,8 +3745,23 @@ mod platform {
                 ServiceRequest::UnlockAll { app_data_dirs } => {
                     let dirs = if app_data_dirs.is_empty() {
                         discover_edition_app_data_dirs(&cfg, Some(&policy))
+                            .into_iter()
+                            .filter(|d| {
+                                validate_unlock_all_dirs_with_policy(
+                                    std::slice::from_ref(d),
+                                    &policy,
+                                )
+                                .is_ok()
+                            })
+                            .collect()
                     } else {
-                        app_data_dirs
+                        match validate_unlock_all_dirs_with_policy(&app_data_dirs, &policy) {
+                            Ok(valid) => valid,
+                            Err(message) => {
+                                let _ = write_response(&pipe, &ServiceResponse::Error { message });
+                                continue;
+                            }
+                        }
                     };
                     match state.unlock_all(&cfg, &dirs) {
                         Ok(report) => {
@@ -3469,7 +3773,9 @@ mod platform {
                     }
                 }
                 ServiceRequest::SyncFirewallRules { input } => {
-                    match crate::win_firewall::sync_rules(&input) {
+                    match validate_firewall_sync_for_edition(&input, cfg.edition)
+                        .and_then(|()| crate::win_firewall::sync_rules(&input))
+                    {
                         Ok(result) => {
                             let _ =
                                 write_response(&pipe, &ServiceResponse::FirewallSynced { result });
@@ -3494,14 +3800,49 @@ mod platform {
                     session_id: cli_sid,
                     pid,
                     kill_on_close,
-                } => match state.create_session_job(client_pid, cli_sid, pid, kill_on_close) {
-                    Ok(status) => {
-                        let _ = write_response(&pipe, &ServiceResponse::SessionJob { status });
+                } => {
+                    let Some(owner_proc) = owner_proc.clone() else {
+                        let _ = write_response(
+                            &pipe,
+                            &ServiceResponse::Error {
+                                message: "客户端进程不可用".to_string(),
+                            },
+                        );
+                        continue;
+                    };
+                    match state.create_session_job(client_pid, cli_sid, pid, kill_on_close) {
+                        Ok(status) => {
+                            // Independent per-client-PID exit watcher so short-lived IPC pipe
+                            // disconnects never leave orphaned session jobs when the client crashes.
+                            let claimed = state
+                                .session_job_watchers
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .claim(client_pid);
+                            if claimed {
+                                std::thread::spawn(move || {
+                                    let handles = [
+                                        owner_proc.as_raw_handle(),
+                                        state.stop_event.as_raw_handle(),
+                                    ];
+                                    unsafe {
+                                        WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX);
+                                    }
+                                    state
+                                        .session_job_watchers
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .release(client_pid);
+                                    state.release_session_jobs_owned_by(client_pid);
+                                });
+                            }
+                            let _ = write_response(&pipe, &ServiceResponse::SessionJob { status });
+                        }
+                        Err(message) => {
+                            let _ = write_response(&pipe, &ServiceResponse::Error { message });
+                        }
                     }
-                    Err(message) => {
-                        let _ = write_response(&pipe, &ServiceResponse::Error { message });
-                    }
-                },
+                }
                 ServiceRequest::AssignSessionJobPid {
                     session_id: cli_sid,
                     pid,
@@ -5004,7 +5345,13 @@ mod platform {
             }
             FLAG_UNLOCK_ALL | SUBCMD_UNLOCK_ALL => {
                 crate::shutdown::configure_helper_process();
+                // Release builds use `windows_subsystem = "windows"`; attach to the
+                // parent admin console so `billow-service unlock-all` prints its receipt.
+                unsafe {
+                    AttachConsole(ATTACH_PARENT_PROCESS);
+                }
                 let mut explicit_dirs = Vec::new();
+                let mut report_out: Option<PathBuf> = None;
                 let mut i = 2usize;
                 while i < args.len() {
                     if args[i] == "--app-data-dir" {
@@ -5013,17 +5360,38 @@ mod platform {
                             i += 2;
                             continue;
                         }
+                    } else if args[i] == FLAG_REPORT_OUT {
+                        if let Some(out) = args.get(i + 1) {
+                            report_out = Some(PathBuf::from(out));
+                            i += 2;
+                            continue;
+                        }
                     }
                     i += 1;
                 }
+                let write_cli_report = |out_path: &Path, payload: &UnlockAllCliOutput| {
+                    if has_reparse_or_symlink(out_path).unwrap_or(true) {
+                        return;
+                    }
+                    if let Ok(bytes) = serde_json::to_vec(payload) {
+                        let _ = std::fs::write(out_path, bytes);
+                    }
+                };
                 let exit_code = match unlock_all_elevated(cfg, &explicit_dirs) {
                     Ok(report) => {
+                        if let Some(out_path) = report_out.as_deref() {
+                            write_cli_report(out_path, &UnlockAllCliOutput::Ok(report.clone()));
+                        }
                         eprintln!("{}", report.summary);
                         eprintln!("{}", report.recovery_hint);
                         0
                     }
                     Err(error) => {
-                        eprintln!("紧急解除 Billow 网络锁失败: {error}");
+                        let msg = error.to_string();
+                        if let Some(out_path) = report_out.as_deref() {
+                            write_cli_report(out_path, &UnlockAllCliOutput::Err(msg.clone()));
+                        }
+                        eprintln!("紧急解除 Billow 网络锁失败: {msg}");
                         1
                     }
                 };
@@ -5125,6 +5493,88 @@ mod platform {
         }
     }
 
+    fn run_uac_unlock_all(app_data_dirs: &[PathBuf]) -> Result<UnlockAllReport, String> {
+        let exe = std::env::current_exe().map_err(authorization_error)?;
+        let temp_dir = tempfile::tempdir().map_err(authorization_error)?;
+        let report_path = temp_dir.path().join("unlock-all-report.json");
+
+        let mut arg_string = format!("{FLAG_UNLOCK_ALL} {FLAG_REPORT_OUT} \"{}\"", report_path.display());
+        for dir in app_data_dirs {
+            let escaped = dir.to_string_lossy().replace('"', "");
+            if !escaped.is_empty() {
+                arg_string.push_str(&format!(" --app-data-dir \"{escaped}\""));
+            }
+        }
+
+        let file = wide_path(&exe);
+        let args = wide(&arg_string);
+        let verb = wide("runas");
+        let mut info: ShellExecuteInfoW = unsafe { std::mem::zeroed() };
+        info.size = std::mem::size_of::<ShellExecuteInfoW>() as u32;
+        info.mask = 0x0000_0040 | 0x0000_0100 | 0x0000_0400; // NOCLOSEPROCESS | NOASYNC | FLAG_NO_UI
+        info.file = file.as_ptr();
+        info.verb = verb.as_ptr();
+        info.args = args.as_ptr();
+        let err = unsafe {
+            let init = CoInitializeEx(std::ptr::null_mut(), 2) >= 0;
+            let ok = ShellExecuteExW(&mut info);
+            let error = (ok == 0).then(io::Error::last_os_error);
+            if init {
+                CoUninitialize();
+            }
+            error
+        };
+        if let Some(error) = err {
+            return Err(authorization_error(error));
+        }
+        if info.process.is_null() {
+            return Err(Stage::Authorize.diagnostic(0));
+        }
+        let process = unsafe { OwnedHandle::from_raw_handle(info.process) };
+        let wait = unsafe {
+            WaitForMultipleObjects(
+                1,
+                &process.as_raw_handle(),
+                0,
+                ACTION_TIMEOUT.as_millis() as u32,
+            )
+        };
+        if wait != WAIT_OBJECT_0 {
+            return Err("紧急解除 Billow 网络锁超时，请以管理员身份运行 billow-service unlock-all".to_string());
+        }
+
+        let mut exit_code: u32 = 1;
+        if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut exit_code) } == 0 {
+            return Err(authorization_error(io::Error::last_os_error()));
+        }
+
+        let cli_out = std::fs::read(&report_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<UnlockAllCliOutput>(&bytes).ok());
+
+        if exit_code == 0 {
+            if let Some(UnlockAllCliOutput::Ok(report)) = cli_out {
+                return Ok(report);
+            }
+            let cfg = EditionConfig::current();
+            let dirs = if app_data_dirs.is_empty() {
+                discover_edition_app_data_dirs(&cfg, None)
+            } else {
+                app_data_dirs.to_vec()
+            };
+            let mut report = reset_persisted_state_for_unlock_all(&dirs);
+            finalize_unlock_all_messages(&mut report);
+            return Ok(report);
+        }
+
+        if let Some(UnlockAllCliOutput::Err(msg)) = cli_out {
+            return Err(format!("紧急解除 Billow 网络锁失败: {msg}"));
+        }
+        Err(format!(
+            "紧急解除 Billow 网络锁失败（退出码 {exit_code}），请以管理员身份运行 billow-service unlock-all"
+        ))
+    }
+
     /// Emergency unlock-all (R8): prefers the running privileged service; if the
     /// service is offline, falls back to direct elevated execution (or UAC prompt)
     /// and resets persisted lock files while preserving LAN Exposure Guard.
@@ -5138,15 +5588,7 @@ mod platform {
         if crate::elevation::is_admin() {
             return unlock_all_elevated(cfg, app_data_dirs).map_err(|e| e.to_string());
         }
-        run_uac_action(FLAG_UNLOCK_ALL, None)?;
-        let dirs = if app_data_dirs.is_empty() {
-            discover_edition_app_data_dirs(&cfg, None)
-        } else {
-            app_data_dirs.to_vec()
-        };
-        let mut report = reset_persisted_state_for_unlock_all(&dirs);
-        finalize_unlock_all_messages(&mut report);
-        Ok(report)
+        run_uac_unlock_all(app_data_dirs)
     }
 
     pub fn sync_firewall_rules(
@@ -5964,6 +6406,28 @@ mod platform {
             }
         }
 
+        pub fn ensure_edition_provider_and_sublayer(cfg: &EditionConfig) -> Result<(), String> {
+            let guard = open_persistent_engine(cfg.wfp_provider_name)?;
+            status(
+                unsafe { FwpmTransactionBegin0(guard.0, 0) },
+                "FwpmTransactionBegin0(ensure_provider_sublayer)",
+            )?;
+            let result = ensure_provider_and_sublayer(guard.0, cfg);
+            match result {
+                Ok(()) => {
+                    status(
+                        unsafe { FwpmTransactionCommit0(guard.0) },
+                        "FwpmTransactionCommit0(ensure_provider_sublayer)",
+                    )?;
+                    Ok(())
+                }
+                Err(error) => {
+                    unsafe { FwpmTransactionAbort0(guard.0) };
+                    Err(error)
+                }
+            }
+        }
+
         pub fn count_persistent_filters(cfg: &EditionConfig) -> Result<usize, String> {
             let guard = open_persistent_engine(cfg.wfp_provider_name)?;
             Ok(enum_provider_filter_ids(guard.0, cfg.wfp_provider_guid, true)?.len())
@@ -5978,6 +6442,10 @@ mod platform {
                 cfg: &EditionConfig,
                 plan: &[WfpFilterPlan],
             ) -> Result<Self, String> {
+                // Ensure persistent Provider & SubLayer via a NON-dynamic WFP handle first:
+                // Windows rejects persistent object creation on a `FWPM_SESSION_FLAG_DYNAMIC`
+                // handle with `FWP_E_DYNAMIC_SESSION_IN_PROGRESS (0x8032000B)`.
+                ensure_edition_provider_and_sublayer(cfg)?;
                 Self::install_scoped(Some(cfg), cfg.wfp_sublayer_guid, plan)
             }
 
@@ -6018,18 +6486,13 @@ mod platform {
                     unsafe { FwpmTransactionBegin0(engine, 0) },
                     "FwpmTransactionBegin0",
                 )?;
-                let res = (|| -> Result<(), String> {
-                    if let Some(cfg) = edition_cfg {
-                        ensure_provider_and_sublayer(engine, cfg)?;
-                    }
-                    add_filters(
-                        engine,
-                        plan,
-                        edition_cfg.map(|c| c.wfp_provider_guid),
-                        sub_layer_key,
-                        0,
-                    )
-                })();
+                let res = add_filters(
+                    engine,
+                    plan,
+                    edition_cfg.map(|c| c.wfp_provider_guid),
+                    sub_layer_key,
+                    0,
+                );
                 match res {
                     Ok(()) => {
                         status(
@@ -6780,14 +7243,29 @@ mod tests {
             f.conditions.iter().any(|c| matches!(c, WfpCondition::AppPath(p) if p.to_string_lossy().contains("node.exe")))
         }));
 
-        // Verify strict 6-tier weight monotonicity: 15 > 13 > 11 > 9 > 5 > 1.
-        assert!(plan.dynamic_filters.iter().all(|f| f.permit && f.weight == WFP_WEIGHT_DYNAMIC_PERMIT));
-        assert!(plan.persistent_filters.iter().any(|f| !f.permit && f.name == "billow-pks-ipv6-block" && f.weight == WFP_WEIGHT_PERSISTENT_SECURITY_BLOCK));
+        // Verify strict weight monotonicity:
+        // self-exempt (15) > ipv6-block (14) > app-block (13) > tun (12) > dns-block (11)
+        // > online-lan/dhcp (10) > gw-exclude (9) > offline-lan (8) > app-lock (5) > global-lock (1).
+        assert!(plan.dynamic_filters.iter().any(|f| f.permit && f.name == "billow-dks-kernel" && f.weight == WFP_WEIGHT_DYNAMIC_PERMIT));
+        assert!(plan.dynamic_filters.iter().any(|f| f.permit && f.name == "billow-dks-tun" && f.weight == WFP_WEIGHT_DYNAMIC_TUN_PERMIT));
+        assert!(plan.dynamic_filters.iter().any(|f| f.permit && f.name == "billow-dks-dhcp" && f.weight == WFP_WEIGHT_DYNAMIC_LAN_PERMIT));
+        assert!(plan.persistent_filters.iter().any(|f| !f.permit && f.name == "billow-pks-ipv6-block" && f.weight == WFP_WEIGHT_PERSISTENT_IPV6_BLOCK));
         assert!(plan.persistent_filters.iter().any(|f| !f.permit && f.name == "billow-pks-dns-udp-block" && f.weight == WFP_WEIGHT_PERSISTENT_SECURITY_BLOCK));
         assert!(plan.persistent_filters.iter().any(|f| !f.permit && f.name == "billow-pks-app-block" && f.weight == WFP_WEIGHT_PERSISTENT_APP_BLOCK));
         assert!(plan.persistent_filters.iter().any(|f| f.permit && f.name == "billow-pks-offline-lan" && f.weight == WFP_WEIGHT_PERSISTENT_OFFLINE_LAN));
         assert!(plan.persistent_filters.iter().any(|f| !f.permit && f.name == "billow-pks-app-lock" && f.weight == WFP_WEIGHT_PERSISTENT_APP_LOCK && f.conditions.contains(&WfpCondition::PackageFamily("Microsoft.WindowsTerminal_8wekyb3d8bbwe".into()))));
         assert!(plan.persistent_filters.iter().any(|f| !f.permit && f.name == "billow-pks-global-lock" && f.weight == WFP_WEIGHT_PERSISTENT_GLOBAL_LOCK));
+
+        // Verify exact weight ordering guarantees.
+        assert!(WFP_WEIGHT_DYNAMIC_PERMIT > WFP_WEIGHT_PERSISTENT_IPV6_BLOCK);
+        assert!(WFP_WEIGHT_PERSISTENT_IPV6_BLOCK > WFP_WEIGHT_PERSISTENT_APP_BLOCK);
+        assert!(WFP_WEIGHT_PERSISTENT_APP_BLOCK > WFP_WEIGHT_DYNAMIC_TUN_PERMIT);
+        assert!(WFP_WEIGHT_DYNAMIC_TUN_PERMIT > WFP_WEIGHT_PERSISTENT_SECURITY_BLOCK);
+        assert!(WFP_WEIGHT_PERSISTENT_SECURITY_BLOCK > WFP_WEIGHT_DYNAMIC_LAN_PERMIT);
+        assert!(WFP_WEIGHT_DYNAMIC_LAN_PERMIT > WFP_WEIGHT_PERSISTENT_GW_EXCLUDE);
+        assert!(WFP_WEIGHT_PERSISTENT_GW_EXCLUDE > WFP_WEIGHT_PERSISTENT_OFFLINE_LAN);
+        assert!(WFP_WEIGHT_PERSISTENT_OFFLINE_LAN > WFP_WEIGHT_PERSISTENT_APP_LOCK);
+        assert!(WFP_WEIGHT_PERSISTENT_APP_LOCK > WFP_WEIGHT_PERSISTENT_GLOBAL_LOCK);
 
         // Verify offline LAN whitelist red lines:
         // - no port 53/853 permit
@@ -6805,6 +7283,7 @@ mod tests {
         assert!(plan.persistent_filters.iter().any(|f| {
             f.name == "billow-pks-gw-exclude"
                 && !f.permit
+                && f.weight == WFP_WEIGHT_PERSISTENT_GW_EXCLUDE
                 && f.weight > WFP_WEIGHT_PERSISTENT_OFFLINE_LAN
                 && f.conditions.contains(&WfpCondition::RemoteV4 {
                     addr: u32::from(std::net::Ipv4Addr::new(192, 168, 1, 1)),
@@ -6812,12 +7291,191 @@ mod tests {
                 })
         }));
 
-        // Offline mode: dynamic Tier 6 permits vanish completely, Fail-Closed persistent filters remain!
+        // Offline mode: dynamic permits vanish completely, Fail-Closed persistent filters remain!
         let mut offline_cfg = cfg.clone();
         offline_cfg.online_kernel_running = false;
         let offline_plan = plan_persistent_kill_switch_filters(&offline_cfg).unwrap();
         assert!(offline_plan.dynamic_filters.is_empty());
         assert!(!offline_plan.persistent_filters.is_empty());
+    }
+
+    #[test]
+    fn persistent_wfp_per_app_isolation_blocks_unavailable_targets_and_never_leaks_global_dns_or_gw() {
+        let ready_app = PathBuf::from(r"C:\Apps\ready.exe");
+        let broken_app = PathBuf::from(r"C:\Apps\broken.exe");
+        let blocked_app = PathBuf::from(r"C:\Apps\blocked.exe");
+
+        // Per-app mode ONLY (`global_enabled = false`), `online_allow_lan = true`,
+        // `allow_offline_lan_whitelist = true` with overlapping CIDRs covering the default gateway,
+        // and ONLY `ready_app` opted into `allow_lan_whitelist`.
+        let cfg = PersistentKillSwitchConfig {
+            global_enabled: false,
+            block_ipv6: false,
+            block_dns_bypass: true,
+            allow_offline_lan_whitelist: true,
+            default_gateway_v4: Some("192.168.1.1".into()),
+            lan_whitelist: vec![
+                LanWhitelistEntry { cidr: "192.168.0.0/16".into(), port: None },
+                LanWhitelistEntry { cidr: "192.168.1.0/24".into(), port: Some(445) },
+            ],
+            app_rules: vec![
+                PersistentAppLockRule {
+                    id: "ready".into(),
+                    target: Some(PersistentAppTarget::ImagePath(ready_app.clone())),
+                    action: PersistentAppAction::KillSwitch,
+                    allow_lan_whitelist: true,
+                    target_available: true,
+                    ..Default::default()
+                },
+                PersistentAppLockRule {
+                    id: "broken".into(),
+                    target: Some(PersistentAppTarget::ImagePath(broken_app.clone())),
+                    action: PersistentAppAction::KillSwitch,
+                    allow_lan_whitelist: false,
+                    target_available: false,
+                    ..Default::default()
+                },
+                PersistentAppLockRule {
+                    id: "blocked".into(),
+                    target: Some(PersistentAppTarget::ImagePath(blocked_app.clone())),
+                    action: PersistentAppAction::Block,
+                    ..Default::default()
+                },
+            ],
+            online_kernel_running: true,
+            kernel_exe: Some(PathBuf::from(r"C:\ProgramData\Billow-Rust\service\runtime\billow-kernel.exe")),
+            service_exe: Some(PathBuf::from(r"C:\ProgramData\Billow-Rust\service\billow-service.exe")),
+            tun_luid: Some(77),
+            online_allow_lan: true,
+            ..Default::default()
+        };
+
+        let plan = plan_persistent_kill_switch_filters(&cfg).unwrap();
+
+        // 1) Online `billow-dks-lan` (weight 10) MUST be strictly below DNS 53/853 block (11),
+        //    explicit Block apps (13), and unavailable-target Fail-Closed block (13).
+        let online_lan: Vec<&WfpFilterPlan> = plan
+            .dynamic_filters
+            .iter()
+            .filter(|f| f.name == "billow-dks-lan")
+            .collect();
+        assert!(!online_lan.is_empty());
+        assert!(online_lan.iter().all(|f| {
+            f.weight < WFP_WEIGHT_PERSISTENT_SECURITY_BLOCK
+                && f.weight < WFP_WEIGHT_PERSISTENT_APP_BLOCK
+                && f.conditions.contains(&WfpCondition::AppPath(ready_app.clone()))
+        }));
+
+        // 2) `billow-dks-tun` (weight 12) MUST be below `billow-pks-app-block` (13) and
+        //    `billow-dks-app-target-unavailable` (13), and in per-app mode MUST ONLY be
+        //    issued for `ready_app` (NEVER for `broken_app` or `blocked_app`).
+        let tun_permits: Vec<&WfpFilterPlan> = plan
+            .dynamic_filters
+            .iter()
+            .filter(|f| f.name == "billow-dks-tun")
+            .collect();
+        assert!(!tun_permits.is_empty());
+        assert!(tun_permits.iter().all(|f| {
+            f.weight == WFP_WEIGHT_DYNAMIC_TUN_PERMIT
+                && f.weight < WFP_WEIGHT_PERSISTENT_APP_BLOCK
+                && f.weight > WFP_WEIGHT_PERSISTENT_SECURITY_BLOCK
+                && f.conditions.contains(&WfpCondition::AppPath(ready_app.clone()))
+                && !f.conditions.contains(&WfpCondition::AppPath(broken_app.clone()))
+                && !f.conditions.contains(&WfpCondition::AppPath(blocked_app.clone()))
+        }));
+        assert!(plan.dynamic_filters.iter().any(|f| {
+            f.name == "billow-dks-app-target-unavailable"
+                && !f.permit
+                && f.weight == WFP_WEIGHT_DYNAMIC_APP_UNAVAILABLE_BLOCK
+                && f.conditions.contains(&WfpCondition::AppPath(broken_app.clone()))
+        }));
+
+        // 3) Per-app mode MUST scope every `billow-pks-dns-*-block` to a specific controlled/blocked app
+        //    (never global!) so unrelated apps & Windows DNS client are never blocked offline.
+        let dns_blocks: Vec<&WfpFilterPlan> = plan
+            .persistent_filters
+            .iter()
+            .filter(|f| f.name == "billow-pks-dns-udp-block" || f.name == "billow-pks-dns-tcp-block")
+            .collect();
+        assert!(!dns_blocks.is_empty());
+        assert!(dns_blocks.iter().all(|f| {
+            f.conditions.iter().any(|c| matches!(c, WfpCondition::AppPath(_) | WfpCondition::PackageFamily(_)))
+        }));
+
+        // 4) Per-app `billow-pks-gw-exclude` MUST be scoped ONLY to `ready_app` (which enabled
+        //    `allow_lan_whitelist`) and deduplicated across overlapping CIDRs (exact 2 layers: ConnectV4 + RecvAcceptV4).
+        let gw_blocks: Vec<&WfpFilterPlan> = plan
+            .persistent_filters
+            .iter()
+            .filter(|f| f.name == "billow-pks-gw-exclude")
+            .collect();
+        assert_eq!(gw_blocks.len(), 2, "must deduplicate gw-exclude per app across overlapping CIDRs");
+        assert!(gw_blocks.iter().all(|f| f.conditions.contains(&WfpCondition::AppPath(ready_app.clone()))));
+
+        // 5) When NO app enables `allow_lan_whitelist` in per-app mode, ZERO `billow-pks-gw-exclude`
+        //    and ZERO `billow-pks-offline-lan` filters are emitted.
+        let mut no_lan_cfg = cfg.clone();
+        no_lan_cfg.app_rules[0].allow_lan_whitelist = false;
+        let no_lan_plan = plan_persistent_kill_switch_filters(&no_lan_cfg).unwrap();
+        assert!(!no_lan_plan.persistent_filters.iter().any(|f| f.name == "billow-pks-gw-exclude"));
+        assert!(!no_lan_plan.persistent_filters.iter().any(|f| f.name == "billow-pks-offline-lan"));
+    }
+
+    #[test]
+    fn unlock_all_dir_policy_and_firewall_edition_validators_enforce_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let app_dir = root.join("app.billow.client.rust");
+        let profiles_dir = app_dir.join("profiles");
+        let evil_dir = root.join("evil");
+        std::fs::create_dir_all(&profiles_dir).unwrap();
+        std::fs::create_dir_all(&evil_dir).unwrap();
+
+        let policy = TrustedServicePolicy {
+            edition: "rust".into(),
+            allowed_client_exe: root.join("Billow.exe"),
+            mihomo_kernels_root: None,
+            rust_kernel_exe: None,
+            rust_kernel_source: None,
+            allowed_config_roots: vec![profiles_dir.clone()],
+            allowed_home_roots: vec![profiles_dir.clone()],
+        };
+
+        // Allowed: exact config root and its immediate app-data parent.
+        let ok = validate_unlock_all_dirs_with_policy(
+            &[app_dir.clone(), profiles_dir.clone()],
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 2);
+
+        // Rejected: untrusted directory, parent-of-app-data, relative path, and traversal.
+        assert!(validate_unlock_all_dirs_with_policy(&[evil_dir], &policy).is_err());
+        assert!(validate_unlock_all_dirs_with_policy(&[root.clone()], &policy).is_err());
+        assert!(validate_unlock_all_dirs_with_policy(&[PathBuf::from("relative/path")], &policy).is_err());
+        assert!(validate_unlock_all_dirs_with_policy(&[profiles_dir.join("..").join("evil")], &policy).is_err());
+
+        // Cross-edition firewall sync must be rejected.
+        let mihomo_fw = crate::win_firewall::FirewallSyncInput::for_edition(Engine::Mihomo, None, vec![]);
+        let rust_fw = crate::win_firewall::FirewallSyncInput::for_edition(Engine::Rust, None, vec![]);
+        assert!(validate_firewall_sync_for_edition(&rust_fw, Engine::Rust).is_ok());
+        assert!(validate_firewall_sync_for_edition(&mihomo_fw, Engine::Rust).is_err());
+        assert!(validate_firewall_sync_for_edition(&rust_fw, Engine::Mihomo).is_err());
+
+        // UnlockAllCliOutput round-trips both Ok(report) and Err(msg).
+        let ok_payload = UnlockAllCliOutput::Ok(UnlockAllReport {
+            wfp_filters_removed: 14,
+            lan_guard_preserved: true,
+            ..Default::default()
+        });
+        let parsed_ok: UnlockAllCliOutput =
+            serde_json::from_slice(&serde_json::to_vec(&ok_payload).unwrap()).unwrap();
+        assert_eq!(parsed_ok, ok_payload);
+
+        let err_payload = UnlockAllCliOutput::Err("WFP access denied".into());
+        let parsed_err: UnlockAllCliOutput =
+            serde_json::from_slice(&serde_json::to_vec(&err_payload).unwrap()).unwrap();
+        assert_eq!(parsed_err, err_payload);
     }
 
     #[test]
