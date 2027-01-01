@@ -93,8 +93,11 @@ jobs:
           workspaces: |
             src-tauri -> target
             billow-server -> target
+            billow-cli -> target
             native-kernel -> target
       - run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
+      - run: cargo test --manifest-path billow-cli/Cargo.toml --locked
+      - run: cargo build --manifest-path billow-cli/Cargo.toml --locked --release
       - name: Test billow-server web panel backend
         if: runner.os == 'Linux'
         run: |

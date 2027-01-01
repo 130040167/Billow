@@ -1,0 +1,28 @@
+[package]
+name = "billow-cli"
+version = "0.1.97"
+description = "Cross-platform Billow CLI session proxy, transparent command shims, quick control, and MCP stdio bridge"
+license = "GPL-3.0-only"
+edition = "2024"
+rust-version = "1.90"
+
+[[bin]]
+name = "billow"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

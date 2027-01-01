@@ -37,6 +37,60 @@ async function rustWorkspaceVersion(root) {
   return version
 }
 
+async function cliPackageVersion(root) {
+  const manifest = await readFile(resolve(root, 'billow-cli/Cargo.toml'), 'utf8')
+  const block = manifest.match(/\[package\]([\s\S]*?)(?:\n\[|$)/)
+  const version = block?.[1].match(/version\s*=\s*"([^"]+)"/)?.[1]
+  if (!version) throw new Error('billow-cli package version is missing')
+  return version
+}
+
+/**
+ * Builds (or reuses) `billow-cli` and copies it into the desktop resource bundle
+ * (`billow.com` console-subsystem entry on Windows; `billow` on macOS/Linux).
+ * `BILLOW_CLI_BIN` points at a prebuilt binary; `BILLOW_CLI_TARGET` overrides the triple.
+ */
+export async function prepareBillowCli({ root, target, bundle }) {
+  const triple = process.env.BILLOW_CLI_TARGET || RUST_TARGETS[target]
+  if (!triple) throw new Error(`No billow-cli target for ${target}`)
+  const isWindows = triple.includes('windows')
+  const cargoExecutable = isWindows ? 'billow.exe' : 'billow'
+  const bundleExecutable = isWindows ? 'billow.com' : 'billow'
+  const staleExecutable = isWindows ? 'billow' : 'billow.com'
+  const manifestPath = resolve(root, 'billow-cli/Cargo.toml')
+  const hasManifest = await stat(manifestPath).then(() => true, () => false)
+  let source = process.env.BILLOW_CLI_BIN
+  if (!source) {
+    if (!hasManifest) return null
+    const targetDir = process.env.CARGO_TARGET_DIR
+      ? resolve(process.env.CARGO_TARGET_DIR)
+      : resolve(root, 'billow-cli/target')
+    execFileSync('cargo', [
+      'build', '--release', '--locked',
+      '--manifest-path', manifestPath,
+      '--target', triple, '--target-dir', targetDir,
+    ], { cwd: root, stdio: 'inherit' })
+    source = resolve(targetDir, triple, 'release', cargoExecutable)
+  }
+  if ((await stat(source)).size === 0) throw new Error('Billow CLI binary is empty')
+  await rm(resolve(bundle, staleExecutable), { force: true })
+  const destination = resolve(bundle, bundleExecutable)
+  await copyFile(source, destination)
+  await chmod(destination, 0o755)
+  const version = hasManifest ? await cliPackageVersion(root) : '0.0.0'
+  const hash = createHash('sha256')
+  for await (const chunk of createReadStream(destination)) hash.update(chunk)
+  await writeFile(resolve(bundle, 'billow-cli.json'), JSON.stringify({
+    version,
+    target,
+    triple,
+    binary: bundleExecutable,
+    sha256: hash.digest('hex'),
+  }, null, 2))
+  console.log(`Bundled billow-cli ${version} (${bundleExecutable}) for ${target}`)
+  return destination
+}
+
 /**
  * Builds (or reuses) the native Rust kernel and copies it into the desktop
  * resource bundle. `BILLOW_RUST_KERNEL_BIN`
@@ -110,6 +164,7 @@ export async function prepareDesktop({
       await rm(resolve(bundle, name), { force: true })
     }
     await prepareRustKernel({ root, target, bundle })
+    await prepareBillowCli({ root, target, bundle })
     return
   }
   const archivePath = resolve(cache, entry.asset)
@@ -129,4 +184,5 @@ export async function prepareDesktop({
   await writeFile(resolve(bundle, 'kernel.json'), JSON.stringify({ version: manifest.version, ...entry, packed }, null, 2))
   console.log(`Bundled verified Mihomo ${manifest.version} for ${target}`)
   if (shipsRust) await prepareRustKernel({ root, target, bundle })
+  await prepareBillowCli({ root, target, bundle })
 }
