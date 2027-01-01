@@ -922,6 +922,32 @@ impl Inner {
         hook.and_then(|f| f(target, is_proxied))
     }
 
+    pub(crate) fn set_quic_policy_hook(&self, hook: Option<QuicPolicyHook>) {
+        *self
+            .quic_policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    pub(crate) fn set_drop_quic_by_default(&self, drop_quic: bool) {
+        self.drop_quic_by_default
+            .store(drop_quic, Ordering::Relaxed);
+    }
+
+    fn record_packet_diagnostic(
+        &self,
+        code: crate::engine::DiagnosticCode,
+        network: &str,
+        src: SocketAddr,
+        dst: SocketAddr,
+        detail: &str,
+    ) {
+        if let Some(core) = self.core.upgrade() {
+            core.diagnostics
+                .record_packet(code, network, src, dst, "DEFAULT-TUN", detail);
+        }
+    }
+
     fn udp_epoch(&self) -> Option<UdpEpoch> {
         let reset = self.udp_generation.load(Ordering::Acquire);
         let runtime = self.core.upgrade()?.runtime.snapshot();
@@ -1162,6 +1188,10 @@ impl Tunnel {
         });
         if let Some(core) = inner.core.upgrade() {
             *core.device_tunnel.lock().unwrap_or_else(|error| error.into_inner()) = Arc::downgrade(&inner);
+            if core.runtime.snapshot().config.app_rules.drop_quic_by_default() {
+                inner.set_drop_quic_by_default(true);
+            }
+            inner.set_quic_policy_hook(Some(core.quic_policy_hook()));
         }
         let (udp_tx, udp_rx) = mpsc::channel::<UdpCommand>(datagram_queue.max(1));
         *inner
@@ -1263,6 +1293,14 @@ impl Tunnel {
                 std::net::Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 2);
             stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
             stats.ipv6_blocked.fetch_add(1, Ordering::Relaxed);
+            let proto_name = if parsed.protocol == ipstack::IPPROTO_UDP { "udp" } else { "tcp" };
+            self.inner.record_packet_diagnostic(
+                crate::engine::DiagnosticCode::Ipv6Blocked,
+                proto_name,
+                SocketAddr::new(parsed.src, 0),
+                SocketAddr::new(parsed.dst, 0),
+                "IPv6 packet blocked by data-plane IPv6 leak protection",
+            );
             let router = ipv6_router.unwrap_or(DEFAULT_V6_ROUTER);
             if let Some(reply) = build_icmpv6_no_route(packet, &parsed, router) {
                 self.inner.emit(reply);
@@ -1323,6 +1361,13 @@ impl Tunnel {
                 .stats
                 .dns_bypass_blocked
                 .fetch_add(1, Ordering::Relaxed);
+            self.inner.record_packet_diagnostic(
+                crate::engine::DiagnosticCode::DnsFailClosed,
+                "tcp",
+                key.src,
+                key.dst,
+                "DoT port 853 encrypted DNS bypass blocked",
+            );
             return Ingest::Dropped("DoT 853 blocked");
         }
         if let Some(batch) = batch.as_deref_mut() {
@@ -1461,6 +1506,13 @@ impl Tunnel {
                 .stats
                 .dns_bypass_blocked
                 .fetch_add(1, Ordering::Relaxed);
+            self.inner.record_packet_diagnostic(
+                crate::engine::DiagnosticCode::DnsFailClosed,
+                "udp",
+                src,
+                dst,
+                "DoQ port 853 encrypted DNS bypass blocked",
+            );
             return Ingest::Dropped("DoQ 853 blocked");
         }
         if self.inner.should_hijack_dns(dst) {
@@ -1515,6 +1567,13 @@ impl Tunnel {
                     .stats
                     .dropped_inbound
                     .fetch_add(1, Ordering::Relaxed);
+                self.inner.record_packet_diagnostic(
+                    crate::engine::DiagnosticCode::DnsFailClosed,
+                    "udp",
+                    src,
+                    dst,
+                    "hijacked UDP DNS dropped under DNS fail-closed policy",
+                );
                 return Ingest::Dropped("DNS fail-closed");
             }
         }
@@ -2115,6 +2174,13 @@ async fn tcp_flow(
         if inner.is_dns_fail_closed() || inner.never_direct_dns_ports() {
             inner.stats.dns_failures.fetch_add(1, Ordering::Relaxed);
             inner.stats.tcp_rejected.fetch_add(1, Ordering::Relaxed);
+            inner.record_packet_diagnostic(
+                crate::engine::DiagnosticCode::DnsFailClosed,
+                "tcp",
+                key.src,
+                key.dst,
+                "hijacked TCP DNS reset under DNS fail-closed policy",
+            );
             tcp.reset();
             flush(inner, &mut tcp);
             return;
@@ -2323,6 +2389,11 @@ async fn tcp_flow(
         rematch_name: target.rematch_name.clone(),
         process_name: target.process_name.clone(),
         process_path: target.process_path.clone(),
+        process_pid: target.process_pid,
+        process_lineage: target.process_lineage.clone(),
+        app_rule_id: target.app_rule_id.clone(),
+        match_origin: target.app_match_origin,
+        split_lane_id: target.app_split_lane_id.clone(),
         uid: target.uid,
         dscp: target.dscp,
         inbound_port: session.listen_port(),
@@ -3322,10 +3393,28 @@ async fn select_udp_plan(
                 ) {
                     crate::sniff::QuicDecision::DropFallback => {
                         inner.stats.quic_dropped.fetch_add(1, Ordering::Relaxed);
+                        if let Some(core) = inner.core.upgrade() {
+                            core.diagnostics.record_target(
+                                crate::engine::DiagnosticCode::QuicFallback,
+                                target,
+                                "QUIC",
+                                None,
+                                "UDP/443 QUIC dropped so client falls back to proxied TCP",
+                            );
+                        }
                     }
                     crate::sniff::QuicDecision::DropUdpUnsupported => {
                         inner.stats.unsupported_protocols.fetch_add(1, Ordering::Relaxed);
                         inner.stats.quic_dropped.fetch_add(1, Ordering::Relaxed);
+                        if let Some(core) = inner.core.upgrade() {
+                            core.diagnostics.record_target(
+                                crate::engine::DiagnosticCode::UdpUnsupported,
+                                target,
+                                "QUIC",
+                                None,
+                                "UDP/443 QUIC dropped because selected upstream does not support UDP",
+                            );
+                        }
                     }
                     crate::sniff::QuicDecision::Allow => {}
                 }
@@ -3652,6 +3741,13 @@ async fn forward_routed_udp(
                     crate::sniff::QuicDecision::DropFallback => {
                         inner.stats.quic_dropped.fetch_add(1, Ordering::Relaxed);
                         inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+                        session.diagnostics.record_target(
+                            crate::engine::DiagnosticCode::QuicFallback,
+                            &target,
+                            "QUIC",
+                            Some(proxy.name.clone()),
+                            "UDP/443 QUIC dropped so client falls back to proxied TCP",
+                        );
                         tracing::debug!(
                             dst = %datagram.dst,
                             proxy = %proxy.name,
@@ -3663,6 +3759,17 @@ async fn forward_routed_udp(
                         inner.note_udp_unsupported(&proxy.name, proxy.type_name());
                         inner.stats.quic_dropped.fetch_add(1, Ordering::Relaxed);
                         inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+                        session.diagnostics.record_target(
+                            crate::engine::DiagnosticCode::UdpUnsupported,
+                            &target,
+                            "QUIC",
+                            Some(proxy.name.clone()),
+                            format!(
+                                "UDP/443 QUIC dropped because upstream '{}' ({}) does not support UDP",
+                                proxy.name,
+                                proxy.type_name()
+                            ),
+                        );
                         tracing::debug!(
                             dst = %datagram.dst,
                             proxy = %proxy.name,

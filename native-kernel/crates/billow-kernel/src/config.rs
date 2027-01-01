@@ -75,6 +75,7 @@ pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "external-doh-server",
     "secret",
     "tun",
+    "x-billow-app-rules",
 ];
 /// Top-level keys the pinned `RawConfig` declares but this kernel does not
 /// implement. They fail with `[unsupported]`; a key outside both lists is not a
@@ -1318,12 +1319,15 @@ pub struct Config {
     pub ipv6: bool,
     /// `tun:` block (desktop TUN data plane, feature `desktop-tun`).
     pub tun: TunConfig,
+    /// `x-billow-app-rules:` block (native per-app routing, split-lanes & LAN whitelist).
+    pub app_rules: app_rules::AppRulesConfig,
     /// Control-API listeners and auth (T25).
     pub controller: ControllerConfig,
     /// Kept so the identity survives a reload that is rejected.
     pub digest: String,
 }
 
+pub mod app_rules;
 pub(crate) mod extra_inbound;
 pub(crate) mod hysteria2;
 pub(crate) mod tsubasa;
@@ -1478,6 +1482,8 @@ impl Config {
                 auth: None,
                 tls: None,
                 proxy: None,
+                fail_closed: false,
+                missing_target: None,
                 tcp: true,
             })
         })
@@ -2033,6 +2039,7 @@ fn compile_config(
     let mut controller = ControllerConfig::default();
     let mut listener_configs = None;
     let mut tunnel_configs = None;
+    let mut app_rules_value = None;
 
     for (key, value) in mapping.iter() {
         let key = key.as_str().ok_or_else(|| {
@@ -2043,6 +2050,7 @@ fn compile_config(
         match key {
             "listeners" => listener_configs = Some(value),
             "tunnels" => tunnel_configs = Some(value),
+            "x-billow-app-rules" => app_rules_value = Some(value),
             "mixed-port" => mixed_port = parse_port(value, path, key)?,
             "port" => http_port = parse_port(value, path, key)?,
             "socks-port" => socks_port = parse_port(value, path, key)?,
@@ -2310,6 +2318,18 @@ fn compile_config(
         (None, None) => Vec::new(),
         (None, Some(value)) => crate::proxies::parse_proxy_entries(value, importing, &mut warnings)?,
     };
+    if let Some(static_proxies_value) = app_rules::extract_static_proxies(app_rules_value) {
+        let extra = crate::proxies::parse_proxy_entries(
+            static_proxies_value,
+            importing,
+            &mut warnings,
+        )?;
+        for proxy in extra {
+            if !proxies.iter().any(|existing| existing.name == proxy.name) {
+                proxies.push(proxy);
+            }
+        }
+    }
     for proxy in &mut proxies {
         if let crate::proxies::Protocol::Tailscale(option) = &mut proxy.protocol {
             option.device.set_base(base);
@@ -2451,6 +2471,8 @@ fn compile_config(
         Some(value) => (parse_rules(value, path, &context, "", &mut rule_payloads)?, RulesSource::Inline),
     };
 
+    let app_rules = app_rules::parse(app_rules_value, path, &context, &mut warnings)?;
+
     if mapping.contains_key("geo-update-interval") && !geo_auto_update {
         warnings.push("geo-update-interval has no effect while geo-auto-update is false".into());
     }
@@ -2500,6 +2522,7 @@ fn compile_config(
         hosts,
         ipv6: general_ipv6,
         tun,
+        app_rules,
         controller,
         digest,
     };

@@ -43,6 +43,8 @@ pub(crate) struct ExtraInbound {
     pub auth: Option<Arc<InboundAuth>>,
     pub tls: Option<Arc<InboundTls>>,
     pub proxy: Option<Action>,
+    pub fail_closed: bool,
+    pub missing_target: Option<String>,
     pub tcp: bool,
     pub udp: bool,
 }
@@ -65,6 +67,8 @@ struct RawListener {
     #[serde(default, rename = "routing-mark")]
     routing_mark: Value,
     proxy: Option<String>,
+    #[serde(default, rename = "fail-closed", alias = "fail_closed")]
+    fail_closed: bool,
     users: Option<Vec<User>>,
     udp: Option<bool>,
     target: Option<String>,
@@ -202,7 +206,7 @@ pub(super) fn parse(
                 let rule = raw.rule.filter(|name| !name.is_empty()).map(Arc::from);
                 let routing_mark = parse_socket_mark(&raw.routing_mark, &at, "routing-mark")? as u32;
                 let mut entry = if raw.kind == "tunnel" {
-                    forward(
+                    let mut entry = forward(
                         RawTunnel {
                             network: raw.network.unwrap_or_else(|| vec!["tcp".into()]),
                             address: addr.to_string(),
@@ -212,9 +216,12 @@ pub(super) fn parse(
                             proxy: raw.proxy,
                         },
                         raw.name,
+                        raw.fail_closed,
                         context,
                         &invalid,
-                    )?
+                    )?;
+                    entry.fail_closed = raw.fail_closed;
+                    entry
                 } else {
                     if (raw.network.is_some() && raw.kind != "naive") || raw.target.is_some() {
                         return Err(invalid(
@@ -267,6 +274,7 @@ pub(super) fn parse(
                     } else {
                         (true, kind != InboundKind::Redir && raw.udp.unwrap_or(tls.is_none()))
                     };
+                    let (proxy, missing_target) = parse_proxy(raw.proxy, raw.fail_closed, context)?;
                     ExtraInbound {
                         addr,
                         listen_host: None,
@@ -282,7 +290,9 @@ pub(super) fn parse(
                                 .collect(),
                         })),
                         tls,
-                        proxy: parse_proxy(raw.proxy, context)?,
+                        proxy,
+                        fail_closed: raw.fail_closed,
+                        missing_target,
                         tcp,
                         udp,
                     }
@@ -311,7 +321,7 @@ pub(super) fn parse(
                     serde_yaml::from_value(value.clone())
                         .map_err(|error| invalid(error.to_string()))?
                 };
-                let entry = forward(raw, at.clone(), context, &invalid)?;
+                let entry = forward(raw, at.clone(), false, context, &invalid)?;
                 let port = entry.addr.port();
                 (entry, vec![port])
             };
@@ -398,17 +408,23 @@ fn naive_transports(
 
 fn parse_proxy(
     proxy: Option<String>,
+    fail_closed: bool,
     context: &RuleContext<'_>,
-) -> Result<Option<Action>, ConfigError> {
-    proxy
-        .filter(|name| !name.is_empty())
-        .map(|name| parse_action_with(&name, context))
-        .transpose()
+) -> Result<(Option<Action>, Option<String>), ConfigError> {
+    let Some(name) = proxy.filter(|name| !name.is_empty()) else {
+        return Ok((None, None));
+    };
+    match parse_action_with(&name, context) {
+        Ok(action) => Ok((Some(action), None)),
+        Err(_) if fail_closed => Ok((Some(Action::Reject), Some(name))),
+        Err(error) => Err(error),
+    }
 }
 
 fn forward(
     raw: RawTunnel,
     name: String,
+    fail_closed: bool,
     context: &RuleContext<'_>,
     invalid: &impl Fn(String) -> ConfigError,
 ) -> Result<ExtraInbound, ConfigError> {
@@ -423,6 +439,7 @@ fn forward(
     let (host, port) = parse_authority(&raw.target).map_err(|error| invalid(error.to_string()))?;
     let (addr, listen_host) = parse_tunnel_address(&raw.address)
         .ok_or_else(|| invalid(format!("invalid listen address {}", raw.address)))?;
+    let (proxy, missing_target) = parse_proxy(raw.proxy, fail_closed, context)?;
     Ok(ExtraInbound {
         addr,
         listen_host,
@@ -433,7 +450,9 @@ fn forward(
         kind: InboundKind::Forward { host, port },
         auth: None,
         tls: None,
-        proxy: parse_proxy(raw.proxy, context)?,
+        proxy,
+        fail_closed,
+        missing_target,
         tcp: raw.network.iter().any(|net| net == "tcp"),
         udp: raw.network.iter().any(|net| net == "udp"),
     })

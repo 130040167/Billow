@@ -81,8 +81,8 @@ impl OwnerObservation {
                 name: target.process_name.clone(),
                 path: target.process_path.clone(),
                 uid: target.uid,
-                pid: None,
-                metadata: None,
+                pid: target.process_pid,
+                metadata: target.process_metadata.clone(),
             },
         })
     }

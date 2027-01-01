@@ -44,6 +44,7 @@ pub(crate) struct TrafficMeta {
     pub sniff_host: Box<str>,
     pub process: Box<str>,
     pub process_path: Box<str>,
+    pub inbound_name: Box<str>,
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -52,6 +53,7 @@ struct MetaKey<'a> {
     sniff_host: &'a str,
     process: &'a str,
     process_path: &'a str,
+    inbound_name: &'a str,
 }
 
 impl<'a> MetaKey<'a> {
@@ -61,8 +63,13 @@ impl<'a> MetaKey<'a> {
             sniff_host: connection.sniffed_host.as_deref().unwrap_or_default().trim(),
             process: connection.process_name.as_deref().unwrap_or_default().trim(),
             process_path: connection.process_path.as_deref().unwrap_or_default().trim(),
+            inbound_name: connection.inbound_name.trim(),
         };
-        let bytes = key.host.len() + key.sniff_host.len() + key.process.len() + key.process_path.len();
+        let bytes = key.host.len()
+            + key.sniff_host.len()
+            + key.process.len()
+            + key.process_path.len()
+            + key.inbound_name.len();
         (bytes != 0 && bytes <= MAX_META_BYTES).then_some(key)
     }
 
@@ -72,6 +79,7 @@ impl<'a> MetaKey<'a> {
             sniff_host: &meta.sniff_host,
             process: &meta.process,
             process_path: &meta.process_path,
+            inbound_name: &meta.inbound_name,
         }
     }
 
@@ -87,6 +95,7 @@ impl<'a> MetaKey<'a> {
             sniff_host: self.sniff_host.into(),
             process: self.process.into(),
             process_path: self.process_path.into(),
+            inbound_name: self.inbound_name.into(),
         })
     }
 }
@@ -268,6 +277,11 @@ mod tests {
             network: "tcp",
             process_name: process.map(Into::into),
             process_path: process.map(|name| format!("/usr/bin/{name}")),
+            process_pid: None,
+            process_lineage: None,
+            app_rule_id: None,
+            match_origin: None,
+            split_lane_id: None,
             uid: None,
             dscp: 0,
             inbound_name: String::new(),
@@ -366,5 +380,34 @@ mod tests {
         let (rows, unattributed) = traffic.snapshot(std::iter::empty());
         assert_eq!(unattributed.upload, 1);
         assert_eq!(rows.len(), MAX_META_ROWS + MAX_CHAINS);
+    }
+
+    #[test]
+    fn traffic_meta_distinguishes_custom_inbound_and_wsl_proxy() {
+        let mut traffic = ByChain::default();
+        let mut custom = flow(&["JP", "Proxy"], "api.example.com", Some("curl"), 100, 200);
+        custom.inbound_name = "jp-dev-inbound".to_string();
+        let mut wsl = flow(&["JP", "Proxy"], "api.example.com", Some("curl"), 50, 60);
+        wsl.inbound_name = "WSL 代理".to_string();
+
+        traffic.retire(&custom);
+        traffic.retire(&wsl);
+
+        let (rows, _) = traffic.snapshot(std::iter::empty());
+        assert_eq!(rows.len(), 2);
+        let custom_row = rows
+            .iter()
+            .find(|r| r.meta.as_deref().map(|m| &*m.inbound_name) == Some("jp-dev-inbound"))
+            .expect("custom inbound row");
+        assert_eq!((custom_row.upload, custom_row.download), (100, 200));
+
+        let wsl_row = rows
+            .iter()
+            .find(|r| r.meta.as_deref().map(|m| &*m.inbound_name) == Some("WSL 代理"))
+            .expect("WSL proxy row");
+        assert_eq!((wsl_row.upload, wsl_row.download), (50, 60));
+
+        let serialized = serde_json::to_value(wsl_row.meta.as_deref().unwrap()).unwrap();
+        assert_eq!(serialized["inboundName"], "WSL 代理");
     }
 }

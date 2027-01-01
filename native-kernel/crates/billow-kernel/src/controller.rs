@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::ser::SerializeMap;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::broadcast;
@@ -1086,6 +1086,14 @@ enum Route {
     ProxyProviderNodeHealth(String, String),
     RuleProviders,
     RuleProviderPut(String),
+    BillowDiagnosticsConnections,
+    BillowProcessTree,
+    BillowSessionsGet,
+    BillowSessionsPost,
+    BillowSessionsDelete(Option<String>),
+    BillowCircuitBreakGet,
+    BillowCircuitBreakPost,
+    BillowCircuitBreakDelete(Option<String>),
     Logs,
     Traffic,
     Memory,
@@ -1510,6 +1518,26 @@ impl Route {
                 let runtime = core.runtime.snapshot();
                 Response::json(200, "OK", json!({ "providers": rule_providers_map(&runtime) }))
             }
+            Route::BillowDiagnosticsConnections => billow_diagnostics_connections(request, core),
+            Route::BillowProcessTree => billow_process_tree(request, core),
+            Route::BillowSessionsGet => Response::json(
+                200,
+                "OK",
+                json!({ "sessions": core.lineage.list_sessions() }),
+            ),
+            Route::BillowSessionsPost => billow_sessions_post(request, core),
+            Route::BillowSessionsDelete(path_id) => {
+                billow_sessions_delete(request, core, path_id.as_deref())
+            }
+            Route::BillowCircuitBreakGet => Response::json(
+                200,
+                "OK",
+                json!({ "circuitBreakers": core.circuit_breakers.list() }),
+            ),
+            Route::BillowCircuitBreakPost => billow_circuit_break_post(request, core),
+            Route::BillowCircuitBreakDelete(path_id) => {
+                billow_circuit_break_delete(request, core, path_id.as_deref())
+            }
             Route::RuleProviderPut(name) => {
                 let runtime = core.runtime.snapshot();
                 let Some(slot) = runtime.providers.rule_provider(name) else {
@@ -1676,6 +1704,34 @@ fn resolve_route(request: &Request, parts: &[String]) -> Result<Route, Response>
         [providers, rules, name] if providers == "providers" && rules == "rules" => {
             matched(Route::RuleProviderPut(name.clone()), &["PUT"])
         }
+        [billow, diag, conns]
+            if billow == "billow" && diag == "diagnostics" && conns == "connections" =>
+        {
+            matched(Route::BillowDiagnosticsConnections, &["GET"])
+        }
+        [billow, tree] if billow == "billow" && tree == "process-tree" => {
+            matched(Route::BillowProcessTree, &["GET"])
+        }
+        [billow, sessions] if billow == "billow" && sessions == "sessions" => match method {
+            "GET" => Ok(Route::BillowSessionsGet),
+            "POST" => Ok(Route::BillowSessionsPost),
+            "DELETE" => Ok(Route::BillowSessionsDelete(None)),
+            _ => Err(allow(&["GET", "POST", "DELETE"])),
+        },
+        [billow, sessions, id] if billow == "billow" && sessions == "sessions" => match method {
+            "DELETE" => Ok(Route::BillowSessionsDelete(Some(id.clone()))),
+            _ => Err(allow(&["DELETE"])),
+        },
+        [billow, cb] if billow == "billow" && cb == "circuit-break" => match method {
+            "GET" => Ok(Route::BillowCircuitBreakGet),
+            "POST" => Ok(Route::BillowCircuitBreakPost),
+            "DELETE" => Ok(Route::BillowCircuitBreakDelete(None)),
+            _ => Err(allow(&["GET", "POST", "DELETE"])),
+        },
+        [billow, cb, id] if billow == "billow" && cb == "circuit-break" => match method {
+            "DELETE" => Ok(Route::BillowCircuitBreakDelete(Some(id.clone()))),
+            _ => Err(allow(&["DELETE"])),
+        },
         _ => Err(Response::not_found()),
     }
 }
@@ -2674,6 +2730,12 @@ fn connection_json(entry: &OpenConnection, dns_mode: &str) -> Value {
             "dscp": entry.dscp,
             "process": entry.process_name.as_deref().unwrap_or_default(),
             "processPath": entry.process_path.as_deref().unwrap_or_default(),
+            "processPid": entry.process_pid,
+            "matchOrigin": entry.match_origin.map(crate::process::MatchOrigin::as_str),
+            "appRuleId": entry.app_rule_id,
+            "splitLaneId": entry.split_lane_id,
+            "sessionId": entry.process_lineage.as_ref().and_then(|l| l.session_id.as_deref()),
+            "lineage": entry.process_lineage.as_ref().map(|l| &l.chain),
             "specialProxy": "",
             "specialRules": entry.special_rules.as_deref().unwrap_or_default(),
             "remoteDestination": if entry.host.is_empty() { destination_ip } else { entry.host.clone() },
@@ -2695,6 +2757,388 @@ fn connection_json(entry: &OpenConnection, dns_mode: &str) -> Value {
 
 fn inbound_ip(entry: &OpenConnection) -> String {
     entry.source_ip.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// /billow/* endpoints (R6, R9, R10)
+// ---------------------------------------------------------------------------
+
+fn billow_diagnostics_connections(request: &Request, core: &ControlCore) -> Response {
+    let limit = match request.query("limit") {
+        None | Some("") => None,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => return Response::message(400, "Bad Request", "invalid limit"),
+        },
+    };
+    let code_filter = match request.query("code") {
+        None | Some("") => None,
+        Some(raw) => match crate::engine::DiagnosticCode::parse(raw) {
+            Some(code) => Some(code),
+            None => return Response::message(400, "Bad Request", "invalid diagnostic code"),
+        },
+    };
+    let process_filter = request.query("process");
+    let inbound_filter = request.query("inbound");
+    let events = core
+        .diagnostics
+        .snapshot(limit, code_filter, process_filter, inbound_filter);
+    Response::json(
+        200,
+        "OK",
+        json!({
+            "events": events,
+            "total": core.diagnostics.len(),
+            "capacity": crate::engine::MAX_DIAGNOSTIC_EVENTS,
+            "circuitBreakers": core.circuit_breakers.list(),
+        }),
+    )
+}
+
+fn billow_process_tree(request: &Request, core: &ControlCore) -> Response {
+    let mut snapshot = core.lineage.snapshot_tree();
+    let filter = request
+        .query("filter")
+        .map(str::trim)
+        .unwrap_or("all")
+        .to_ascii_lowercase();
+    let only_with_connections = request
+        .query("onlyWithConnections")
+        .or_else(|| request.query("only_with_connections"))
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+
+    if filter != "all" || only_with_connections {
+        fn filter_node(
+            mut node: crate::process::ProcessTreeNode,
+            filter: &str,
+            only_with_connections: bool,
+        ) -> Option<crate::process::ProcessTreeNode> {
+            let children: Vec<_> = node
+                .children
+                .into_iter()
+                .filter_map(|child| filter_node(child, filter, only_with_connections))
+                .collect();
+            let self_filter_ok = match filter {
+                "controlled" => node.rule_id.is_some() || node.session_id.is_some(),
+                "cli" => {
+                    node.session_id.is_some()
+                        || matches!(
+                            node.origin,
+                            crate::process::MatchOrigin::Cli
+                                | crate::process::MatchOrigin::Shim
+                                | crate::process::MatchOrigin::Job
+                        )
+                }
+                _ => true,
+            };
+            let self_conn_ok = !only_with_connections || node.active_connections > 0;
+            if (self_filter_ok && self_conn_ok) || !children.is_empty() {
+                node.children = children;
+                Some(node)
+            } else {
+                None
+            }
+        }
+
+        fn count_nodes(nodes: &[crate::process::ProcessTreeNode]) -> usize {
+            nodes.iter().map(|n| 1 + count_nodes(&n.children)).sum()
+        }
+
+        snapshot.trees = snapshot
+            .trees
+            .into_iter()
+            .filter_map(|tree| filter_node(tree, &filter, only_with_connections))
+            .collect();
+        snapshot.total_trees = snapshot.trees.len();
+        snapshot.total_nodes = count_nodes(&snapshot.trees);
+    }
+
+    Response::json(200, "OK", snapshot)
+}
+
+#[derive(Deserialize)]
+struct SessionRegisterBody {
+    #[serde(default, alias = "sessionId")]
+    session_id: String,
+    #[serde(alias = "rootPid")]
+    root_pid: u32,
+    #[serde(default, alias = "rootCreationTime")]
+    root_creation_time: u64,
+    #[serde(default, alias = "jobId")]
+    job_id: Option<String>,
+    #[serde(default)]
+    origin: crate::process::MatchOrigin,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    strict: bool,
+    #[serde(default, alias = "failClosed")]
+    fail_closed: bool,
+    #[serde(default, alias = "allowQuic")]
+    allow_quic: bool,
+    #[serde(default = "default_true_bool", alias = "inheritChildren")]
+    inherit_children: bool,
+    #[serde(default, alias = "bypassTailscale")]
+    bypass_tailscale: bool,
+    #[serde(default, alias = "bypassLan")]
+    bypass_lan: bool,
+    #[serde(default, alias = "ruleId")]
+    rule_id: Option<String>,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+fn billow_sessions_post(request: &Request, core: &ControlCore) -> Response {
+    let body: SessionRegisterBody = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(_) => return Response::message(400, "Bad Request", "Body invalid"),
+    };
+    if body.root_pid == 0 {
+        return Response::message(400, "Bad Request", "root_pid must be non-zero");
+    }
+    if body.strict
+        && body
+            .target
+            .as_deref()
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("DIRECT"))
+    {
+        return Response::message(400, "Bad Request", "strict session cannot target DIRECT");
+    }
+    let session_id = if body.session_id.trim().is_empty() {
+        uuid::Uuid::new_v4().to_string()
+    } else {
+        body.session_id.trim().to_string()
+    };
+    let created_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let session = crate::process::CliSession {
+        session_id: session_id.clone(),
+        root_pid: body.root_pid,
+        root_creation_time: body.root_creation_time,
+        job_id: body.job_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        origin: body.origin,
+        target: body.target.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        strict: body.strict,
+        fail_closed: body.fail_closed,
+        allow_quic: body.allow_quic,
+        inherit_children: body.inherit_children,
+        bypass_tailscale: body.bypass_tailscale,
+        bypass_lan: body.bypass_lan,
+        rule_id: body.rule_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        created_at_ms,
+    };
+    core.lineage.register_session(session.clone());
+    let stored = core
+        .lineage
+        .list_sessions()
+        .into_iter()
+        .find(|s| s.session_id == session_id)
+        .unwrap_or(session);
+    Response::json(200, "OK", json!({ "session": stored }))
+}
+
+#[derive(Deserialize, Default)]
+struct SessionDeleteBody {
+    #[serde(default, alias = "sessionId", alias = "id")]
+    session_id: Option<String>,
+    #[serde(default = "default_true_bool", alias = "closeConnections")]
+    close_connections: bool,
+}
+
+fn billow_sessions_delete(
+    request: &Request,
+    core: &ControlCore,
+    path_id: Option<&str>,
+) -> Response {
+    let body: SessionDeleteBody = if request.body.is_empty() {
+        SessionDeleteBody::default()
+    } else {
+        match serde_json::from_slice(&request.body) {
+            Ok(body) => body,
+            Err(_) => return Response::message(400, "Bad Request", "Body invalid"),
+        }
+    };
+    let id = path_id
+        .or_else(|| request.query("id"))
+        .or_else(|| request.query("session_id"))
+        .or_else(|| request.query("sessionId"))
+        .or(body.session_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(id) = id else {
+        return Response::message(400, "Bad Request", "session_id is required");
+    };
+    let removed = core.lineage.unregister_session(id);
+    let closed = if body.close_connections {
+        core.connections.close_matching(|conn| {
+            conn.process_lineage
+                .as_ref()
+                .and_then(|l| l.session_id.as_deref())
+                == Some(id)
+        })
+    } else {
+        0
+    };
+    if removed.is_none() {
+        return Response::message(404, "Not Found", "Session not found");
+    }
+    Response::json(
+        200,
+        "OK",
+        json!({
+            "removed": true,
+            "sessionId": id,
+            "closedConnections": closed,
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+struct CircuitBreakPostBody {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default, alias = "ruleId")]
+    rule_id: Option<String>,
+    #[serde(default, alias = "inboundName")]
+    inbound_name: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default = "default_true_bool", alias = "closeExisting")]
+    close_existing: bool,
+}
+
+fn billow_circuit_break_post(request: &Request, core: &ControlCore) -> Response {
+    let body: CircuitBreakPostBody = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(_) => return Response::message(400, "Bad Request", "Body invalid"),
+    };
+    let group = body.group.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let rule_id = body.rule_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let inbound_name = body
+        .inbound_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if group.is_none() && rule_id.is_none() && inbound_name.is_none() {
+        return Response::message(
+            400,
+            "Bad Request",
+            "at least one of group, rule_id, or inbound_name is required",
+        );
+    }
+    let id = body
+        .id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            crate::engine::CircuitBreakerEntry::derived_id(
+                group.as_deref(),
+                rule_id.as_deref(),
+                inbound_name.as_deref(),
+            )
+        });
+    let created_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let entry = crate::engine::CircuitBreakerEntry {
+        id,
+        group,
+        rule_id,
+        inbound_name,
+        reason: body.reason.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        created_at_ms,
+    };
+    let active = core.circuit_breakers.trip(entry);
+    let closed_connections = if body.close_existing {
+        core.connections
+            .close_matching(|conn| active.matches_connection(conn))
+    } else {
+        0
+    };
+    Response::json(
+        200,
+        "OK",
+        json!({
+            "circuitBreaker": active,
+            "closedConnections": closed_connections,
+            "circuitBreakers": core.circuit_breakers.list(),
+        }),
+    )
+}
+
+#[derive(Deserialize, Default)]
+struct CircuitBreakDeleteBody {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default, alias = "ruleId")]
+    rule_id: Option<String>,
+    #[serde(default, alias = "inboundName")]
+    inbound_name: Option<String>,
+}
+
+fn billow_circuit_break_delete(
+    request: &Request,
+    core: &ControlCore,
+    path_id: Option<&str>,
+) -> Response {
+    let body: CircuitBreakDeleteBody = if request.body.is_empty() {
+        CircuitBreakDeleteBody::default()
+    } else {
+        match serde_json::from_slice(&request.body) {
+            Ok(body) => body,
+            Err(_) => return Response::message(400, "Bad Request", "Body invalid"),
+        }
+    };
+    let id = path_id
+        .or_else(|| request.query("id"))
+        .or(body.id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let group = request
+        .query("group")
+        .or(body.group.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let rule_id = request
+        .query("rule_id")
+        .or_else(|| request.query("ruleId"))
+        .or(body.rule_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let inbound_name = request
+        .query("inbound_name")
+        .or_else(|| request.query("inboundName"))
+        .or(body.inbound_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let removed = if let Some(exact_id) = id {
+        if group.is_none() && rule_id.is_none() && inbound_name.is_none() {
+            usize::from(core.circuit_breakers.remove_by_id(exact_id).is_some())
+        } else {
+            core.circuit_breakers
+                .clear_matching(Some(exact_id), group, rule_id, inbound_name)
+        }
+    } else {
+        core.circuit_breakers
+            .clear_matching(None, group, rule_id, inbound_name)
+    };
+    Response::json(
+        200,
+        "OK",
+        json!({
+            "removed": removed,
+            "circuitBreakers": core.circuit_breakers.list(),
+        }),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3767,6 +4211,292 @@ rules:
             assert_eq!(row["extra"]["lastHit"], "");
         }
 
+        let _ = kernel.stop();
+    }
+
+    async fn http_call(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        secret: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, Value) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let body_bytes = body.unwrap_or("").as_bytes();
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body_bytes.len()
+        );
+        if let Some(tok) = secret {
+            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
+        if !body_bytes.is_empty() {
+            req.push_str("Content-Type: application/json\r\n");
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        if !body_bytes.is_empty() {
+            stream.write_all(body_bytes).await.unwrap();
+        }
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        let (head, body_str) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let json = serde_json::from_str(body_str.trim()).unwrap_or(Value::Null);
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn billow_controller_endpoints_auth_sessions_circuit_break_diagnostics_and_process_tree() {
+        let yaml = r#"
+mixed-port: 0
+external-controller: 127.0.0.1:0
+secret: top-secret
+proxies:
+  - name: jp-node
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: JP
+    type: select
+    proxies: [jp-node]
+rules:
+  - DOMAIN,jp.example.com,JP
+  - MATCH,DIRECT
+"#;
+        let (mut kernel, _) = Kernel::start_from_yaml(yaml, None, Limits::default()).unwrap();
+        let ctrl_addr = kernel.controller_addrs().0.expect("controller TCP addr");
+        let core = kernel.control();
+
+        // 1. Auth enforcement on /billow/* endpoints.
+        let (status, _) = http_call(ctrl_addr, "GET", "/billow/diagnostics/connections", None, None).await;
+        assert_eq!(status, 401);
+        let (status, _) = http_call(ctrl_addr, "GET", "/billow/process-tree", Some("wrong"), None).await;
+        assert_eq!(status, 401);
+
+        // 2. POST /billow/sessions validation & registration.
+        let (status, _) = http_call(
+            ctrl_addr,
+            "POST",
+            "/billow/sessions",
+            Some("top-secret"),
+            Some(r#"{"root_pid": 0}"#),
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        let (status, _) = http_call(
+            ctrl_addr,
+            "POST",
+            "/billow/sessions",
+            Some("top-secret"),
+            Some(r#"{"root_pid": 9001, "strict": true, "target": "DIRECT"}"#),
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        let (status, created) = http_call(
+            ctrl_addr,
+            "POST",
+            "/billow/sessions",
+            Some("top-secret"),
+            Some(r#"{"session_id":"cli-sess-1","root_pid":9001,"target":"JP","strict":true,"allow_quic":true}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(created["session"]["session_id"], "cli-sess-1");
+        assert_eq!(created["session"]["allow_quic"], true);
+
+        let (status, listed) = http_call(ctrl_addr, "GET", "/billow/sessions", Some("top-secret"), None).await;
+        assert_eq!(status, 200);
+        assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+
+        // Register a live process tree + open connection with lineage & WSL inbound_name.
+        let parent_meta = crate::process::ProcessMetadata {
+            pid: 9001,
+            creation_time: 1000,
+            ppid: None,
+            name: Some("cursor.exe".into()),
+            image_path: Some("C:\\Apps\\Cursor\\cursor.exe".into()),
+            cmdline: Some("cursor --token=secret".into()),
+            redacted_cmdline: None,
+            cwd: Some("C:\\work\\repo".into()),
+            msix_package_family: None,
+            uid: None,
+        };
+        let child_meta = crate::process::ProcessMetadata {
+            pid: 9002,
+            creation_time: 1010,
+            ppid: Some(9001),
+            name: Some("node.exe".into()),
+            image_path: Some("C:\\Program Files\\nodejs\\node.exe".into()),
+            cmdline: Some("node cli.js".into()),
+            redacted_cmdline: None,
+            cwd: Some("C:\\work\\repo".into()),
+            msix_package_family: None,
+            uid: None,
+        };
+        core.lineage.observe_live(parent_meta.clone());
+        let lineage = Arc::new(core.lineage.resolve_lineage_with(
+            child_meta.clone(),
+            |pid| (pid == 9001).then(|| parent_meta.clone()),
+            |_, _| false,
+        ));
+        let conn_guard = core.connections.register(OpenConnection {
+            id: "conn-lineage-1".into(),
+            host: "api.anthropic.com".into(),
+            sniffed_host: None,
+            sniffed_dns_mode: None,
+            destination_ip: None,
+            destination_port: 443,
+            source_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            source_port: 55555,
+            kind: "HTTPS",
+            network: "tcp",
+            process_name: Some("node.exe".into()),
+            process_path: Some("C:\\Program Files\\nodejs\\node.exe".into()),
+            process_pid: Some(9002),
+            process_lineage: Some(lineage),
+            app_rule_id: Some("ide-rule".into()),
+            match_origin: Some(crate::process::MatchOrigin::Cli),
+            split_lane_id: Some("lane-ai".into()),
+            uid: None,
+            dscp: 0,
+            inbound_name: "WSL 代理".into(),
+            inbound_user: None,
+            special_rules: None,
+            rematch_name: None,
+            inbound_port: 7899,
+            chains: vec!["jp-node".into(), "JP".into()],
+            traffic_profile: None,
+            smart_decision: None,
+            rule: "AppRule",
+            rule_payload: "app-rule:ide-rule:lane:lane-ai".into(),
+            start: SystemTime::now(),
+            upload: Arc::new(std::sync::atomic::AtomicU64::new(128)),
+            download: Arc::new(std::sync::atomic::AtomicU64::new(256)),
+            close: Arc::default(),
+            close_requested: Default::default(),
+        });
+
+        // 3. GET /connections exposes lineage fields & inboundName.
+        let (status, conns_json) = http_call(ctrl_addr, "GET", "/connections", Some("top-secret"), None).await;
+        assert_eq!(status, 200);
+        let row = &conns_json["connections"][0];
+        assert_eq!(row["metadata"]["inboundName"], "WSL 代理");
+        assert_eq!(row["metadata"]["processPid"], 9002);
+        assert_eq!(row["metadata"]["matchOrigin"], "cli");
+        assert_eq!(row["metadata"]["appRuleId"], "ide-rule");
+        assert_eq!(row["metadata"]["splitLaneId"], "lane-ai");
+        assert_eq!(row["metadata"]["sessionId"], "cli-sess-1");
+        assert_eq!(row["metadata"]["lineage"].as_array().unwrap().len(), 2);
+
+        // 4. GET /connections?traffic=true&byChain=true includes inboundName in TrafficMeta.
+        let (status, traffic_json) = http_call(
+            ctrl_addr,
+            "GET",
+            "/connections?traffic=true&byChain=true",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            traffic_json["connections"][0]["metadata"]["inboundName"],
+            "WSL 代理"
+        );
+
+        // 5. GET /billow/process-tree returns nested tree with active_connections & top_domains.
+        let (status, tree_json) = http_call(
+            ctrl_addr,
+            "GET",
+            "/billow/process-tree?filter=cli&onlyWithConnections=true",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(tree_json["total_trees"], 1);
+        let root_node = &tree_json["trees"][0];
+        assert_eq!(root_node["pid"], 9001);
+        let child_node = &root_node["children"][0];
+        assert_eq!(child_node["pid"], 9002);
+        assert_eq!(child_node["active_connections"], 1);
+        assert_eq!(child_node["top_domains"][0][0], "api.anthropic.com");
+
+        // 6. POST /billow/circuit-break trips breaker, closes matching live connection, and blocks subsequent evals.
+        let (status, cb_resp) = http_call(
+            ctrl_addr,
+            "POST",
+            "/billow/circuit-break",
+            Some("top-secret"),
+            Some(r#"{"group":"JP","reason":"country_drift"}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(cb_resp["circuitBreaker"]["id"], "group:JP");
+        assert_eq!(cb_resp["closedConnections"], 1);
+        assert!(conn_guard.entry.close_requested.load(Ordering::Acquire));
+
+        let session = core.test_session();
+        let mut target = Target::new("jp.example.com", None).with_port(443);
+        let (decision, _) = rule_dial_plan(&session, &mut target, None).await;
+        assert_eq!(decision.action, Action::Reject);
+
+        // 7. GET /billow/diagnostics/connections reports exit_guard_blocked event.
+        let (status, diag_json) = http_call(
+            ctrl_addr,
+            "GET",
+            "/billow/diagnostics/connections?code=exit_guard_blocked",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(diag_json["capacity"], 512);
+        let events = diag_json["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["diagnosticCode"], "exit_guard_blocked");
+        assert_eq!(events[0]["host"], "jp.example.com");
+
+        // 8. DELETE /billow/circuit-break/:id clears breaker and restores routing.
+        let (status, del_cb) = http_call(
+            ctrl_addr,
+            "DELETE",
+            "/billow/circuit-break/group:JP",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(del_cb["removed"], 1);
+        let mut target_after = Target::new("jp.example.com", None).with_port(443);
+        let (decision_after, _) = rule_dial_plan(&session, &mut target_after, None).await;
+        assert!(matches!(decision_after.action, Action::Group(_)));
+
+        // 9. DELETE /billow/sessions/:id unregisters session.
+        let (status, del_sess) = http_call(
+            ctrl_addr,
+            "DELETE",
+            "/billow/sessions/cli-sess-1",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(del_sess["removed"], true);
+        assert!(core.lineage.list_sessions().is_empty());
+
+        drop(conn_guard);
         let _ = kernel.stop();
     }
 }

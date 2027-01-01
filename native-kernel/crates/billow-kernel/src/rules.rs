@@ -6,6 +6,7 @@
 //! target is the outbound, `SUB-RULE` lets the named list choose it, and a
 //! configuration without `MATCH` falls through to DIRECT.
 
+pub mod app_rules;
 mod index;
 
 use std::collections::{BTreeMap, HashSet};
@@ -50,6 +51,14 @@ pub struct Target {
     pub dscp: u8,
     pub(crate) process_checked: bool,
     pub(crate) process_peer: Option<std::net::SocketAddr>,
+    pub(crate) process_pid: Option<u32>,
+    pub(crate) process_metadata: Option<Arc<crate::process::ProcessMetadata>>,
+    pub(crate) process_lineage: Option<Arc<crate::process::ProcessLineage>>,
+    pub(crate) app_rule_id: Option<String>,
+    pub(crate) app_match_origin: Option<crate::process::MatchOrigin>,
+    pub(crate) app_allow_quic: Option<bool>,
+    pub(crate) app_split_lane_id: Option<String>,
+    pub(crate) app_rule_label: Option<String>,
 }
 
 impl Target {
@@ -80,6 +89,14 @@ impl Target {
             dscp: 0,
             process_checked: false,
             process_peer: None,
+            process_pid: None,
+            process_metadata: None,
+            process_lineage: None,
+            app_rule_id: None,
+            app_match_origin: None,
+            app_allow_quic: None,
+            app_split_lane_id: None,
+            app_rule_label: None,
         }
     }
 
@@ -130,6 +147,27 @@ impl Target {
     pub fn with_process(mut self, name: Option<&str>, path: Option<&str>) -> Self {
         self.process_name = name.map(str::to_string);
         self.process_path = path.map(str::to_string);
+        self.process_checked = true;
+        self
+    }
+
+    pub fn with_process_metadata(mut self, metadata: Arc<crate::process::ProcessMetadata>) -> Self {
+        self.process_pid = Some(metadata.pid);
+        self.process_name = metadata.name.clone().or_else(|| {
+            let disp = metadata.display_name();
+            (!disp.starts_with("pid:")).then_some(disp)
+        });
+        self.process_path = metadata.image_path.clone();
+        self.uid = metadata.uid;
+        self.process_metadata = Some(metadata);
+        self.process_checked = true;
+        self
+    }
+
+    pub fn with_process_lineage(mut self, lineage: Arc<crate::process::ProcessLineage>) -> Self {
+        self.app_match_origin = Some(lineage.origin);
+        self.app_allow_quic = lineage.allow_quic;
+        self.process_lineage = Some(lineage);
         self.process_checked = true;
         self
     }
@@ -234,6 +272,16 @@ impl RuleRef<'_> {
     }
 
     pub(crate) fn connection_fields(self, config: &Config, target: &Target) -> (&'static str, String) {
+        if !self.matched_rule() {
+            if let Some(label) = target.app_rule_label.as_deref() {
+                let kind = if label.starts_with("session:") {
+                    "Session"
+                } else {
+                    "AppRule"
+                };
+                return (kind, label.to_string());
+            }
+        }
         let (kind, payload) = config.rule_fields(&self.rule.matcher, self.index, target.special_rules.as_deref());
         (kind, payload.into_owned())
     }
@@ -453,6 +501,7 @@ pub struct RuleSet {
     hit_stats: Vec<RuleHitStat>,
     index: Option<RuleIndex>,
     pub(crate) may_match_process: bool,
+    pub(crate) app_rules: Option<app_rules::CompiledAppRules>,
     sub_rules: BTreeMap<String, Vec<CompiledRule>>,
     pub providers: Arc<RuleProviders>,
     pub(crate) sniffer_filters: SnifferFilters,
@@ -479,7 +528,14 @@ impl RuleSet {
     /// Compile `config` against already-prepared providers.
     pub fn compile(config: &Config, providers: Arc<RuleProviders>) -> Result<Arc<Self>, ConfigError> {
         let sniffer_filters = config.sniffer.compile_filters(&providers)?;
-        Self::compile_with_filters(&config.rules, &config.sub_rules, providers, sniffer_filters)
+        let app_rules = app_rules::CompiledAppRules::compile(&config.app_rules);
+        Self::compile_with_filters(
+            &config.rules,
+            &config.sub_rules,
+            providers,
+            sniffer_filters,
+            app_rules,
+        )
     }
 
     pub(crate) fn compile_rules(
@@ -487,7 +543,7 @@ impl RuleSet {
         sub: &BTreeMap<String, Vec<Rule>>,
         providers: Arc<RuleProviders>,
     ) -> Result<Arc<Self>, ConfigError> {
-        Self::compile_with_filters(source, sub, providers, SnifferFilters::default())
+        Self::compile_with_filters(source, sub, providers, SnifferFilters::default(), None)
     }
 
     fn compile_with_filters(
@@ -495,6 +551,7 @@ impl RuleSet {
         sub: &BTreeMap<String, Vec<Rule>>,
         providers: Arc<RuleProviders>,
         sniffer_filters: SnifferFilters,
+        app_rules: Option<app_rules::CompiledAppRules>,
     ) -> Result<Arc<Self>, ConfigError> {
         let geodata = &providers.geodata;
         let slots = providers.slots();
@@ -512,8 +569,10 @@ impl RuleSet {
         }
         let hit_stats = (0..rules.len()).map(|_| RuleHitStat::default()).collect();
         Ok(Arc::new(RuleSet {
-            may_match_process: rules.iter().chain(sub_rules.values().flatten())
-                .any(|rule| may_match_process(rule, &slots)),
+            may_match_process: app_rules.is_some()
+                || rules.iter().chain(sub_rules.values().flatten())
+                    .any(|rule| may_match_process(rule, &slots)),
+            app_rules,
             index: RuleIndex::build(&rules),
             rules,
             hit_stats,

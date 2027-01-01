@@ -39,6 +39,11 @@ use crate::udp_queue::{PacketBudget, FLOW_PACKETS};
 
 use crate::provider::{BootstrapRouter, Preparation, ReloadCaches, Router};
 
+pub(crate) mod diagnostics;
+pub use diagnostics::{
+    CircuitBreakerEntry, ConnectionDiagnosticEvent, DiagnosticCode, MAX_DIAGNOSTIC_EVENTS,
+};
+pub(crate) use diagnostics::{CircuitBreakerRegistry, DiagnosticsBuffer};
 mod forward_udp;
 mod inbound_stream;
 use inbound_stream::InboundStream;
@@ -215,6 +220,11 @@ pub(crate) struct OpenConnection {
     pub network: &'static str,
     pub process_name: Option<String>,
     pub process_path: Option<String>,
+    pub process_pid: Option<u32>,
+    pub process_lineage: Option<Arc<crate::process::ProcessLineage>>,
+    pub app_rule_id: Option<String>,
+    pub match_origin: Option<crate::process::MatchOrigin>,
+    pub split_lane_id: Option<String>,
     pub uid: Option<u32>,
     pub dscp: u8,
     pub inbound_name: String,
@@ -269,6 +279,7 @@ impl OpenConnection {
 pub(crate) struct ConnectionRegistry {
     state: Mutex<ConnectionState>,
     network_reset: watch::Sender<()>,
+    lineage: Option<Arc<crate::process::ProcessLineageTracker>>,
 }
 
 #[derive(Default)]
@@ -280,12 +291,47 @@ struct ConnectionState {
 pub(crate) use traffic::{ChainTraffic, TrafficBytes, TrafficMeta, TrafficProfile};
 
 impl ConnectionRegistry {
+    pub fn with_lineage(lineage: Arc<crate::process::ProcessLineageTracker>) -> Self {
+        Self {
+            state: Mutex::new(ConnectionState::default()),
+            network_reset: watch::Sender::default(),
+            lineage: Some(lineage),
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entries.len()
     }
 
     pub fn register(self: &Arc<Self>, entry: OpenConnection) -> ConnectionGuard {
         let entry = Arc::new(entry);
+        if let (Some(tracker), Some(pid)) = (&self.lineage, entry.process_pid) {
+            let creation_time = entry
+                .process_lineage
+                .as_ref()
+                .and_then(|l| l.chain.first())
+                .map_or(0, |n| n.creation_time);
+            let key = crate::process::ProcessKey { pid, creation_time };
+            let domain = entry
+                .sniffed_host
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or((!entry.host.is_empty()).then_some(entry.host.as_str()));
+            let target = entry.chains.last().map(String::as_str);
+            let origin = entry.match_origin.unwrap_or_default();
+            let session_id = entry
+                .process_lineage
+                .as_ref()
+                .and_then(|l| l.session_id.as_deref());
+            tracker.record_connection(
+                key,
+                domain,
+                entry.app_rule_id.as_deref(),
+                target,
+                origin,
+                session_id,
+            );
+        }
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -324,6 +370,21 @@ impl ConnectionRegistry {
         }
     }
 
+    pub fn close_matching<F>(&self, predicate: F) -> usize
+    where
+        F: Fn(&OpenConnection) -> bool,
+    {
+        let entries = self.snapshot();
+        let mut closed = 0;
+        for entry in &entries {
+            if predicate(entry) {
+                entry.request_close();
+                closed += 1;
+            }
+        }
+        closed
+    }
+
     pub fn close_all(&self) -> usize {
         let entries = self.snapshot();
         for entry in &entries {
@@ -354,6 +415,16 @@ impl ConnectionRegistry {
             }
             retired
         };
+        if let (Some(tracker), Some(entry)) = (&self.lineage, retired.as_ref()) {
+            if let Some(pid) = entry.process_pid {
+                let creation_time = entry
+                    .process_lineage
+                    .as_ref()
+                    .and_then(|l| l.chain.first())
+                    .map_or(0, |n| n.creation_time);
+                tracker.release_connection(crate::process::ProcessKey { pid, creation_time });
+            }
+        }
         drop(retired);
     }
 
@@ -576,8 +647,16 @@ impl ProviderRouting {
             let rules = self.rules.upgrade().ok_or("provider route stopped")?;
             let policy = RuleDialPolicy {
                 process_mode: FindProcessMode::Off,
-                mode: current_mode(&self.mode), groups: &groups,
-                rules: &rules, hosts: &hosts, dns: dns.as_ref(),
+                mode: current_mode(&self.mode),
+                config: &self.config,
+                groups: &groups,
+                rules: &rules,
+                hosts: &hosts,
+                dns: dns.as_ref(),
+                lineage: None,
+                diagnostics: None,
+                circuit_breakers: None,
+                never_direct_dns_ports: false,
             };
             policy.evaluate(&mut target, None).await.1
         }.map_err(|error| error.to_string())?;
@@ -602,6 +681,9 @@ pub(crate) struct SessionContext {
     pub(crate) limits: Limits,
     pub(crate) counters: Arc<Counters>,
     pub(crate) connections: Arc<ConnectionRegistry>,
+    pub(crate) lineage: Arc<crate::process::ProcessLineageTracker>,
+    pub(crate) diagnostics: Arc<DiagnosticsBuffer>,
+    pub(crate) circuit_breakers: Arc<CircuitBreakerRegistry>,
 }
 
 impl SessionContext {
@@ -610,10 +692,16 @@ impl SessionContext {
         RuleDialPolicy {
             process_mode: runtime.process_mode.get(),
             mode: runtime.mode(),
+            config: &runtime.config,
             groups: &runtime.groups,
             rules: &runtime.rules,
             hosts: &runtime.hosts,
             dns: runtime.dns.as_ref(),
+            lineage: Some(&self.lineage),
+            diagnostics: Some(&self.diagnostics),
+            circuit_breakers: Some(&self.circuit_breakers),
+            never_direct_dns_ports: runtime.config.app_rules.is_active()
+                || runtime.config.dns.fail_closed,
         }
     }
 
@@ -681,6 +769,9 @@ pub(crate) struct ControlCore {
     pub limits: Limits,
     pub counters: Arc<Counters>,
     pub connections: Arc<ConnectionRegistry>,
+    pub lineage: Arc<crate::process::ProcessLineageTracker>,
+    pub diagnostics: Arc<DiagnosticsBuffer>,
+    pub circuit_breakers: Arc<CircuitBreakerRegistry>,
     runtime_handle: Mutex<Option<tokio::runtime::Handle>>,
     listener_updates: watch::Sender<Option<Arc<InboundListeners>>>,
     pub(crate) controller_updates: watch::Sender<crate::controller::TcpControllers>,
@@ -983,6 +1074,9 @@ impl ControlCore {
         installed_caches.commit();
         drop(provider_commit);
         next_listeners.commit();
+        #[cfg(feature = "device-vpn")]
+        self.sync_tunnel_app_policy(&next.config);
+        close_connections_for_config_reload(&self.connections, &old, &next);
         self.controller_updates.send_replace(controllers);
         if dns_changed {
             self.dns_updates.send_replace(dns);
@@ -1040,7 +1134,45 @@ impl ControlCore {
             limits: self.limits,
             counters: self.counters.clone(),
             connections: self.connections.clone(),
+            lineage: self.lineage.clone(),
+            diagnostics: self.diagnostics.clone(),
+            circuit_breakers: self.circuit_breakers.clone(),
         })
+    }
+
+    #[cfg(feature = "device-vpn")]
+    pub(crate) fn quic_policy_hook(self: &Arc<Self>) -> crate::tunnel::QuicPolicyHook {
+        let core = Arc::downgrade(self);
+        Arc::new(move |target: &Target, _is_proxied: bool| {
+            if let Some(allow) = target.app_allow_quic {
+                return Some(allow);
+            }
+            if let Some(lineage) = &target.process_lineage {
+                if let Some(allow) = lineage.allow_quic {
+                    return Some(allow);
+                }
+            }
+            let core = core.upgrade()?;
+            let runtime = core.runtime.snapshot();
+            runtime
+                .rules
+                .app_rules
+                .as_ref()
+                .and_then(|app_rules| app_rules.quic_override_for_target(target))
+        })
+    }
+
+    #[cfg(feature = "device-vpn")]
+    pub(crate) fn sync_tunnel_app_policy(self: &Arc<Self>, config: &Config) {
+        let tunnel = self
+            .device_tunnel
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .upgrade();
+        if let Some(tunnel) = tunnel {
+            tunnel.set_drop_quic_by_default(config.app_rules.drop_quic_by_default());
+            tunnel.set_quic_policy_hook(Some(self.quic_policy_hook()));
+        }
     }
 
     #[cfg(feature = "device-vpn")]
@@ -1175,7 +1307,11 @@ impl ControlCore {
             runtime.sniffing.store(enabled && runtime.config.sniffer.enabled, Ordering::Relaxed);
         }
         if let Some(mode) = patch.mode {
+            let previous_mode = runtime.mode();
             runtime.set_mode(mode);
+            if previous_mode != mode {
+                close_connections_for_mode_change(&self.connections, runtime, previous_mode, mode);
+            }
         }
         let policy_changed = if update_policy {
             let mut policy = runtime.inbound_policy.write().unwrap_or_else(|error| error.into_inner());
@@ -1382,7 +1518,10 @@ impl Kernel {
         };
         let config = runtime.config.clone();
         let counters = Arc::new(Counters::default());
-        let connections = Arc::new(ConnectionRegistry::default());
+        let lineage = Arc::new(crate::process::ProcessLineageTracker::new());
+        let diagnostics = Arc::new(DiagnosticsBuffer::new());
+        let circuit_breakers = Arc::new(CircuitBreakerRegistry::new());
+        let connections = Arc::new(ConnectionRegistry::with_lineage(lineage.clone()));
         let (stop_tx, stop_rx) = watch::channel(false);
         let shared = Arc::new(SharedRuntime {
             current: std::sync::RwLock::new(runtime.clone()),
@@ -1394,6 +1533,9 @@ impl Kernel {
             limits,
             counters: counters.clone(),
             connections: connections.clone(),
+            lineage: lineage.clone(),
+            diagnostics: diagnostics.clone(),
+            circuit_breakers: circuit_breakers.clone(),
         });
         runtime.providers.attach_router(
             &runtime, runtime_handle.clone(), scheduler_rx.clone(),
@@ -1454,6 +1596,9 @@ impl Kernel {
             limits,
             counters,
             connections,
+            lineage,
+            diagnostics,
+            circuit_breakers,
             runtime_handle: Mutex::new(Some(runtime_handle.clone())),
             controller_updates,
             #[cfg(feature = "device-vpn")]
@@ -1565,6 +1710,21 @@ impl Kernel {
     /// The `/logs` broadcast bus (also usable by a host logger).
     pub fn log_bus(&self) -> crate::controller::LogBus {
         self.control.log_bus.clone()
+    }
+
+    /// Process lineage, tombstone & CLI/Job session tracker.
+    pub fn lineage_tracker(&self) -> Arc<crate::process::ProcessLineageTracker> {
+        self.control.lineage.clone()
+    }
+
+    /// Bounded 512-entry connection diagnostic event ring buffer.
+    pub fn diagnostics_buffer(&self) -> Arc<DiagnosticsBuffer> {
+        self.control.diagnostics.clone()
+    }
+
+    /// Active Exit Guard circuit-breaker registry.
+    pub fn circuit_breakers(&self) -> Arc<CircuitBreakerRegistry> {
+        self.control.circuit_breakers.clone()
     }
 
     /// Provider registry (rule + proxy snapshots) for hosts and the T25 API.
@@ -2644,8 +2804,16 @@ impl EngineRoute {
             let dns = self.dns()?;
             let policy = RuleDialPolicy {
                 process_mode: self.process_mode.get(),
-                mode: current_mode(&self.mode), groups: &groups,
-                rules: &self.rules, hosts: &self.hosts, dns: Some(&dns),
+                mode: current_mode(&self.mode),
+                config: &self.config,
+                groups: &groups,
+                rules: &self.rules,
+                hosts: &self.hosts,
+                dns: Some(&dns),
+                lineage: None,
+                diagnostics: None,
+                circuit_breakers: None,
+                never_direct_dns_ports: false,
             };
             policy.evaluate(&mut target, None).await.1
         };
@@ -2758,18 +2926,31 @@ pub(crate) async fn rule_dial_plan<'a>(
 pub(crate) struct RuleDialPolicy<'a> {
     process_mode: FindProcessMode,
     mode: RoutingMode,
+    config: &'a Config,
     pub(crate) groups: &'a GroupRegistry,
     rules: &'a RuleSet,
     hosts: &'a HostsTable,
     dns: Option<&'a Arc<DnsService>>,
+    lineage: Option<&'a Arc<crate::process::ProcessLineageTracker>>,
+    diagnostics: Option<&'a Arc<DiagnosticsBuffer>>,
+    circuit_breakers: Option<&'a Arc<CircuitBreakerRegistry>>,
+    never_direct_dns_ports: bool,
 }
 
 impl<'a> RuleDialPolicy<'a> {
+    fn has_active_sessions(&self) -> bool {
+        self.lineage
+            .is_some_and(|tracker| !tracker.list_sessions().is_empty())
+    }
+
     pub(crate) fn may_lookup_process(&self) -> bool {
         match self.process_mode {
             FindProcessMode::Off => false,
             FindProcessMode::Always => true,
-            FindProcessMode::Strict => self.mode == RoutingMode::Rule && self.rules.may_match_process,
+            FindProcessMode::Strict => {
+                self.mode == RoutingMode::Rule
+                    && (self.rules.may_match_process || self.has_active_sessions())
+            }
         }
     }
 
@@ -2794,12 +2975,67 @@ impl<'a> RuleDialPolicy<'a> {
         addrs.iter().find(|addr| addr.is_ipv4()).or_else(|| addrs.first()).map(SocketAddr::ip)
     }
 
+    fn check_circuit_breaker(
+        &self,
+        target: &Target,
+        plan: &DialPlan,
+        rule_label: &str,
+    ) -> Option<CircuitBreakerEntry> {
+        let registry = self.circuit_breakers?;
+        if registry.is_empty() {
+            return None;
+        }
+        let mut chains = Vec::with_capacity(plan.primary.path.len() + 1);
+        chains.push(plan.primary.leaf.clone());
+        chains.extend(plan.primary.path.iter().rev().cloned());
+        let breaker = registry.matching_breaker(
+            target.inbound_name(),
+            target.app_rule_id.as_deref(),
+            &chains,
+        )?;
+        if let Some(diag) = self.diagnostics {
+            diag.record_target(
+                DiagnosticCode::ExitGuardBlocked,
+                target,
+                rule_label,
+                breaker.group.clone().or_else(|| Some(plan.primary.leaf.clone())),
+                breaker
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| format!("circuit breaker '{}' active", breaker.id)),
+            );
+        }
+        Some(breaker)
+    }
+
+    fn reject_plan(&self) -> Result<DialPlan, GroupError> {
+        self.groups.resolve_dial_plan(Action::Reject, &Target::new("", None), true, false)
+    }
+
     pub(crate) async fn evaluate(&self, target: &mut Target, cached_owner: Option<&Owner>) -> (RuleRef<'a>, Result<DialPlan, GroupError>) {
         let process_mode = self.process_mode;
         let process_available = self.may_lookup_process() && crate::process::available();
         let groups = self.groups;
         if process_available && process_mode == FindProcessMode::Always && !target.process_checked {
-            lookup_process(target, cached_owner).await;
+            lookup_process(target, cached_owner, self.lineage).await;
+        }
+        // Check inbound-only circuit breakers early (covers Rule, Direct and Global modes).
+        if let Some(registry) = self.circuit_breakers {
+            if let Some(breaker) = registry.matching_breaker(target.inbound_name(), None, &[]) {
+                if let Some(diag) = self.diagnostics {
+                    diag.record_target(
+                        DiagnosticCode::ExitGuardBlocked,
+                        target,
+                        "CircuitBreak",
+                        breaker.inbound_name.clone(),
+                        breaker
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| format!("circuit breaker '{}' active", breaker.id)),
+                    );
+                }
+                return (RuleRef::forced(Action::Reject), self.reject_plan());
+            }
         }
         let action = match self.mode {
             RoutingMode::Rule => None,
@@ -2809,7 +3045,13 @@ impl<'a> RuleDialPolicy<'a> {
         if let Some(action) = action {
             // Pinned global mode dials the selected adapter directly. Rule-mode
             // UDP group restrictions are applied when a rule picks the group.
-            return (RuleRef::forced(action), groups.resolve_dial_plan(action, target, true, false));
+            let plan = groups.resolve_dial_plan(action, target, true, false);
+            if let Ok(resolved) = &plan {
+                if self.check_circuit_breaker(target, resolved, "Mode").is_some() {
+                    return (RuleRef::forced(Action::Reject), self.reject_plan());
+                }
+            }
+            return (RuleRef::forced(action), plan);
         }
 
         // Pinned `resolveMetadata` applies a hosts entry to `DstIP` before the
@@ -2820,10 +3062,160 @@ impl<'a> RuleDialPolicy<'a> {
                 target.ip = Some(*ip);
             }
         }
+
+        let udp = target.network == Some(NetworkKind::Udp);
+        let ipv6_blocked = !groups.ipv6.enabled();
+
+        // Native per-app routing & CLI/Job session adjudication (R2, R3).
+        let app_rules = self.rules.app_rules.as_ref();
+        let has_sessions = self.has_active_sessions();
+        if app_rules.is_some() || has_sessions {
+            if process_available && !target.process_checked {
+                lookup_process(target, cached_owner, self.lineage).await;
+            } else if target.process_lineage.is_none() {
+                resolve_target_lineage(target, self.lineage);
+            }
+            let session_decision = self.lineage.and_then(|tracker| {
+                let lineage = target.process_lineage.as_ref()?;
+                let session = tracker.matching_session_for_lineage(lineage)?;
+                Some(crate::rules::app_rules::CompiledAppRules::evaluate_session(
+                    &session,
+                    lineage,
+                    target,
+                    self.config,
+                    app_rules,
+                    ipv6_blocked,
+                    self.never_direct_dns_ports,
+                ))
+            });
+            let decision = match session_decision {
+                Some(d) => d,
+                None => match app_rules {
+                    Some(compiled) => compiled.evaluate(
+                        target,
+                        ipv6_blocked,
+                        self.never_direct_dns_ports,
+                        &[],
+                    ),
+                    None => crate::rules::app_rules::AppRuleDecision::Continue,
+                },
+            };
+            match decision {
+                crate::rules::app_rules::AppRuleDecision::Continue => {}
+                crate::rules::app_rules::AppRuleDecision::DelegateToRules(meta) => {
+                    apply_app_match_meta(target, &meta, self.lineage, self.diagnostics);
+                    if let Some(registry) = self.circuit_breakers {
+                        if let Some(breaker) = registry.matching_breaker(
+                            target.inbound_name(),
+                            target.app_rule_id.as_deref(),
+                            &[],
+                        ) {
+                            if let Some(diag) = self.diagnostics {
+                                diag.record_target(
+                                    DiagnosticCode::ExitGuardBlocked,
+                                    target,
+                                    &meta.label,
+                                    meta.target_name.clone(),
+                                    breaker
+                                        .reason
+                                        .clone()
+                                        .unwrap_or_else(|| format!("circuit breaker '{}' active", breaker.id)),
+                                );
+                            }
+                            return (RuleRef::forced(Action::Reject), self.reject_plan());
+                        }
+                    }
+                }
+                crate::rules::app_rules::AppRuleDecision::Decided { action, meta } => {
+                    apply_app_match_meta(target, &meta, self.lineage, self.diagnostics);
+                    if matches!(action, Action::Reject | Action::RejectDrop) {
+                        if let Some(diag) = self.diagnostics {
+                            let code = if meta.ipv6_blocked {
+                                DiagnosticCode::Ipv6Blocked
+                            } else if meta.dns_bypass_blocked {
+                                DiagnosticCode::DnsFailClosed
+                            } else if meta.target_missing {
+                                DiagnosticCode::TargetMissing
+                            } else if meta.kill_switch || meta.strict_session {
+                                DiagnosticCode::KillSwitchBlocked
+                            } else {
+                                DiagnosticCode::RuleBlocked
+                            };
+                            diag.record_target(
+                                code,
+                                target,
+                                &meta.label,
+                                meta.target_name.clone(),
+                                format!("blocked by {}", meta.label),
+                            );
+                        }
+                        return (
+                            RuleRef::forced(action),
+                            groups.resolve_rule_plan(action, target, udp),
+                        );
+                    }
+                    if let Some(registry) = self.circuit_breakers {
+                        if let Some(breaker) = registry.matching_breaker(
+                            target.inbound_name(),
+                            target.app_rule_id.as_deref(),
+                            &[],
+                        ) {
+                            if let Some(diag) = self.diagnostics {
+                                diag.record_target(
+                                    DiagnosticCode::ExitGuardBlocked,
+                                    target,
+                                    &meta.label,
+                                    meta.target_name.clone(),
+                                    breaker
+                                        .reason
+                                        .clone()
+                                        .unwrap_or_else(|| format!("circuit breaker '{}' active", breaker.id)),
+                                );
+                            }
+                            return (RuleRef::forced(Action::Reject), self.reject_plan());
+                        }
+                    }
+                    let resolved = groups.resolve_rule_plan(action, target, udp);
+                    match resolved {
+                        Ok(plan) => {
+                            if self.check_circuit_breaker(target, &plan, &meta.label).is_some() {
+                                return (RuleRef::forced(Action::Reject), self.reject_plan());
+                            }
+                            return (RuleRef::forced(action), Ok(plan));
+                        }
+                        Err(error) => {
+                            if meta.default_proxy_fallback && !meta.fail_closed && !meta.kill_switch {
+                                // R2: Default proxy automatically falls back to DIRECT when proxy target is unavailable.
+                                return (
+                                    RuleRef::forced(Action::Direct),
+                                    groups.resolve_dial_plan(Action::Direct, target, true, udp),
+                                );
+                            }
+                            if let Some(diag) = self.diagnostics {
+                                let code = match &error {
+                                    GroupError::UdpDisabled | GroupError::SmartUdpDisabled(_) => {
+                                        DiagnosticCode::UdpUnsupported
+                                    }
+                                    _ => DiagnosticCode::TargetMissing,
+                                };
+                                diag.record_target(
+                                    code,
+                                    target,
+                                    &meta.label,
+                                    meta.target_name.clone(),
+                                    error.to_string(),
+                                );
+                            }
+                            return (RuleRef::forced(action), Err(error));
+                        }
+                    }
+                }
+            }
+        }
+
         let mut input = MatchInput::default();
         let mut start = 0;
         let mut rematched: Vec<Arc<Proxy>> = Vec::new();
-        let udp = target.network == Some(NetworkKind::Udp);
         let mut skipped_smart = None;
         let record_top_level_hit = |found: &RuleRef<'_>, target: &Target| {
             if target.special_rules.is_none() && found.matched_rule() {
@@ -2860,9 +3252,16 @@ impl<'a> RuleDialPolicy<'a> {
                         Err(error @ crate::groups::GroupError::SmartUdpDisabled(_)) => {
                             skipped_smart = Some((found, Err(error)));
                         }
-                        result => {
+                        Ok(plan) => {
+                            if self.check_circuit_breaker(target, &plan, &found.to_string()).is_some() {
+                                return (RuleRef::forced(Action::Reject), self.reject_plan());
+                            }
                             record_top_level_hit(&found, target);
-                            return (found, result);
+                            return (found, Ok(plan));
+                        }
+                        Err(error) => {
+                            record_top_level_hit(&found, target);
+                            return (found, Err(error));
                         }
                     }
                 }
@@ -2877,7 +3276,7 @@ impl<'a> RuleDialPolicy<'a> {
                         groups.resolve_dial_plan(Action::Direct, target, true, udp),
                     );
                 }
-                RuleStep::NeedProcess => lookup_process(target, cached_owner).await,
+                RuleStep::NeedProcess => lookup_process(target, cached_owner, self.lineage).await,
                 RuleStep::NeedResolve => {
                     input.ip = self.resolve_for_rules(&target.host).await;
                     input.resolved = true;
@@ -2887,7 +3286,82 @@ impl<'a> RuleDialPolicy<'a> {
     }
 }
 
-async fn lookup_process(target: &mut Target, cached_owner: Option<&Owner>) {
+fn resolve_target_lineage(
+    target: &mut Target,
+    lineage_tracker: Option<&Arc<crate::process::ProcessLineageTracker>>,
+) {
+    let Some(tracker) = lineage_tracker else { return };
+    if target.process_lineage.is_some() {
+        return;
+    }
+    if let Some(meta) = crate::rules::app_rules::fallback_metadata(target) {
+        let resolved = tracker.resolve_lineage(meta);
+        target.app_match_origin = Some(resolved.origin);
+        if resolved.allow_quic.is_some() {
+            target.app_allow_quic = resolved.allow_quic;
+        }
+        target.process_lineage = Some(Arc::new(resolved));
+    }
+}
+
+fn apply_app_match_meta(
+    target: &mut Target,
+    meta: &crate::rules::app_rules::AppMatchMeta,
+    lineage_tracker: Option<&Arc<crate::process::ProcessLineageTracker>>,
+    diagnostics: Option<&Arc<DiagnosticsBuffer>>,
+) {
+    target.app_rule_id = meta.rule_id.clone();
+    target.app_split_lane_id = meta.split_lane_id.clone();
+    target.app_match_origin = Some(meta.origin);
+    if meta.allow_quic.is_some() {
+        target.app_allow_quic = meta.allow_quic;
+    }
+    target.app_rule_label = Some(meta.label.clone());
+
+    if let (Some(tracker), Some(proc_meta)) = (lineage_tracker, target.process_metadata.as_deref()) {
+        if meta.rule_id.is_some() && meta.origin == crate::process::MatchOrigin::Direct {
+            let job_id = target
+                .process_lineage
+                .as_ref()
+                .and_then(|l| l.job_id.clone());
+            tracker.record_rule_match(
+                proc_meta.key(),
+                meta.rule_id.clone(),
+                meta.target_name.clone(),
+                meta.origin,
+                meta.session_id.clone(),
+                job_id,
+            );
+        }
+    }
+    if meta.unmatched_direct {
+        if let Some(diag) = diagnostics {
+            diag.record_target(
+                DiagnosticCode::UnmatchedDirect,
+                target,
+                &meta.label,
+                Some("DIRECT".to_string()),
+                "process did not match any explicit app rule; routed via default direct policy",
+            );
+        }
+    } else if meta.target_missing && !meta.fail_closed {
+        if let Some(diag) = diagnostics {
+            diag.record_target(
+                DiagnosticCode::TargetMissing,
+                target,
+                &meta.label,
+                meta.target_name.clone(),
+                "bound target missing; falling back to default routing",
+            );
+        }
+    }
+}
+
+async fn lookup_process(
+    target: &mut Target,
+    cached_owner: Option<&Owner>,
+    lineage_tracker: Option<&Arc<crate::process::ProcessLineageTracker>>,
+) {
     target.process_checked = true;
     let owner = match cached_owner {
         Some(owner) => Some(owner.clone()),
@@ -2897,7 +3371,164 @@ async fn lookup_process(target: &mut Target, cached_owner: Option<&Owner>) {
         target.process_name = owner.name;
         target.process_path = owner.path;
         target.uid = owner.uid;
+        target.process_pid = owner.pid;
+        target.process_metadata = owner.metadata;
+        resolve_target_lineage(target, lineage_tracker);
     }
+}
+
+/// Precisely close live connections affected by a routing mode change (R2).
+pub(crate) fn close_connections_for_mode_change(
+    connections: &ConnectionRegistry,
+    runtime: &RuntimeSnapshot,
+    _old_mode: RoutingMode,
+    new_mode: RoutingMode,
+) -> usize {
+    let global_selected = if new_mode == RoutingMode::Global {
+        runtime
+            .groups
+            .group_status("GLOBAL")
+            .map(|status| status.now)
+    } else {
+        None
+    };
+    connections.close_matching(|conn| match new_mode {
+        RoutingMode::Direct => !conn
+            .chains
+            .first()
+            .is_some_and(|leaf| leaf.eq_ignore_ascii_case("DIRECT")),
+        RoutingMode::Global => match global_selected.as_deref() {
+            Some(selected) => !conn.chains.iter().any(|hop| hop == selected),
+            None => true,
+        },
+        RoutingMode::Rule => true,
+    })
+}
+
+/// Precisely close live connections affected by rule, app-rule, sub-rule or
+/// custom-inbound changes on `PUT /configs` reload (R2, R3).
+pub(crate) fn close_connections_for_config_reload(
+    connections: &ConnectionRegistry,
+    old: &RuntimeSnapshot,
+    next: &RuntimeSnapshot,
+) -> usize {
+    let old_cfg = &old.config;
+    let next_cfg = &next.config;
+
+    let app_rules_changed = old_cfg.app_rules != next_cfg.app_rules;
+    let mut changed_app_rule_ids = std::collections::HashSet::new();
+    let mut app_rules_structural_change = false;
+    if app_rules_changed {
+        if old_cfg.app_rules.enabled != next_cfg.app_rules.enabled
+            || old_cfg.app_rules.default_policy != next_cfg.app_rules.default_policy
+            || old_cfg.app_rules.default_target != next_cfg.app_rules.default_target
+            || old_cfg.app_rules.lan_bypass_whitelist != next_cfg.app_rules.lan_bypass_whitelist
+        {
+            app_rules_structural_change = true;
+        }
+        let old_by_id: HashMap<&str, &crate::config::app_rules::AppRuleConfig> = old_cfg
+            .app_rules
+            .rules
+            .iter()
+            .map(|r| (r.id.as_str(), r))
+            .collect();
+        let next_by_id: HashMap<&str, &crate::config::app_rules::AppRuleConfig> = next_cfg
+            .app_rules
+            .rules
+            .iter()
+            .map(|r| (r.id.as_str(), r))
+            .collect();
+        for (id, old_rule) in &old_by_id {
+            if next_by_id.get(id) != Some(old_rule) {
+                changed_app_rule_ids.insert((*id).to_string());
+            }
+        }
+        for id in next_by_id.keys() {
+            if !old_by_id.contains_key(id) {
+                // Newly added rule could capture previously unmatched processes.
+                app_rules_structural_change = true;
+            }
+        }
+    }
+
+    let rules_changed = old_cfg.rules != next_cfg.rules;
+    let mut changed_sub_rules = std::collections::HashSet::new();
+    for (name, old_list) in &old_cfg.sub_rules {
+        if next_cfg.sub_rules.get(name) != Some(old_list) {
+            changed_sub_rules.insert(name.as_str());
+        }
+    }
+    for name in next_cfg.sub_rules.keys() {
+        if !old_cfg.sub_rules.contains_key(name) {
+            changed_sub_rules.insert(name.as_str());
+        }
+    }
+
+    let mut changed_inbounds = std::collections::HashSet::new();
+    let old_inbounds: HashMap<&str, &ExtraInbound> = old_cfg
+        .extra_inbounds
+        .iter()
+        .map(|e| (e.name.as_str(), e))
+        .collect();
+    let next_inbounds: HashMap<&str, &ExtraInbound> = next_cfg
+        .extra_inbounds
+        .iter()
+        .map(|e| (e.name.as_str(), e))
+        .collect();
+    for (name, old_entry) in &old_inbounds {
+        let affected = match next_inbounds.get(name) {
+            None => true,
+            Some(next_entry) => {
+                old_entry.proxy != next_entry.proxy
+                    || old_entry.rule != next_entry.rule
+                    || old_entry.fail_closed != next_entry.fail_closed
+                    || old_entry.missing_target != next_entry.missing_target
+            }
+        };
+        if affected {
+            changed_inbounds.insert(*name);
+        }
+    }
+
+    let app_rules_active = old_cfg.app_rules.is_active() || next_cfg.app_rules.is_active();
+    if !app_rules_changed && !(app_rules_active && rules_changed) && changed_sub_rules.is_empty() && changed_inbounds.is_empty() {
+        return 0;
+    }
+
+    connections.close_matching(|conn| {
+        if changed_inbounds.contains(conn.inbound_name.as_str()) {
+            return true;
+        }
+        if let Some(sub) = conn.special_rules.as_deref() {
+            if changed_sub_rules.contains(sub) {
+                return true;
+            }
+        }
+        if let Some(rule_id) = conn.app_rule_id.as_deref() {
+            if changed_app_rule_ids.contains(rule_id) || app_rules_structural_change {
+                return true;
+            }
+            // If this app rule delegated to standard Clash rules and those changed, close it.
+            if rules_changed && conn.rule != "AppRule" {
+                return true;
+            }
+            // Unaffected explicit app rule with explicit target stays alive.
+            return false;
+        }
+        if app_rules_structural_change {
+            return true;
+        }
+        if app_rules_active && rules_changed {
+            // Keep connections belonging to an unchanged custom inbound with a fixed proxy.
+            let pinned_inbound = next_inbounds
+                .get(conn.inbound_name.as_str())
+                .is_some_and(|e| e.proxy.is_some());
+            if !pinned_inbound && conn.special_rules.is_none() {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 /// DIRECT TCP dial: the pinned `Direct` adapter resolves a domain through
@@ -3073,6 +3704,7 @@ async fn read_sniff_prefix(
     sniffer: &Sniffer,
     rules: &RuleSet,
     port: u16,
+    mapped_host: &str,
     dial_deadline: tokio::time::Instant,
 ) -> io::Result<(Vec<u8>, Inspection)> {
     // A client that waits for the server can still connect after the sniff
@@ -3093,7 +3725,7 @@ async fn read_sniff_prefix(
             Ok(Err(error)) => return Err(error),
             Ok(Ok(_)) => {}
         }
-        match sniffer.inspect_tcp_prefix(&prefix, port, rules, &mut inspector) {
+        match sniffer.inspect_tcp_prefix_for_mapped(&prefix, port, mapped_host, rules, &mut inspector) {
             Inspection::NeedMore => {
                 if first {
                     deadline = dial_deadline.min(tokio::time::Instant::now() + crate::sniff::TCP_READ_WINDOW);
@@ -3175,7 +3807,7 @@ async fn serve_request(
     let dns_mapped = raw_ip.is_some() && mapped_ip.is_some() && !mapped_host.is_empty();
     if let Some(attempt) = context.runtime.begin_tcp_sniff(mapped_host, peer.ip(), mapped_ip, request.port, dns_mapped) {
         if let Some(forward) = &request.http_forward {
-            inspection = sniffer.inspect_tcp(forward.head.as_bytes(), request.port, rules);
+            inspection = sniffer.inspect_tcp_for_mapped(forward.head.as_bytes(), request.port, mapped_host, rules);
         } else {
             // Explicit CONNECT clients send application data after the proxy reply.
             // As with SOCKS4, any subsequent route failure closes the tunnel.
@@ -3183,7 +3815,7 @@ async fn serve_request(
                 inbound::reply_success(&mut client, &request).await.map_err(|_| SessionOutcome::Failed)?;
                 replied = true;
             }
-            (prefix, inspection) = read_sniff_prefix(&mut client, sniffer, rules, request.port, deadline)
+            (prefix, inspection) = read_sniff_prefix(&mut client, sniffer, rules, request.port, mapped_host, deadline)
                 .await.map_err(|_| SessionOutcome::Failed)?;
         }
         attempt.finish(&inspection);
@@ -3232,10 +3864,68 @@ async fn serve_request(
     target.in_name = entry.route_name.clone();
     target.in_user = request.auth_user.take();
     target.special_rules = entry.rule.clone();
+    if let Some(missing) = &entry.missing_target {
+        context.diagnostics.record_target(
+            DiagnosticCode::TargetMissing,
+            &target,
+            "InboundFailClosed",
+            Some(missing.clone()),
+            format!("inbound '{}' target '{}' is missing (fail-closed)", entry.name, missing),
+        );
+        reply_route_failure(&mut client, protocol, replied, 0x07).await;
+        return Err(SessionOutcome::Rejected);
+    }
     let resolve = async {
         match entry.proxy {
             // A listener with an explicit proxy bypasses rule and process lookup.
-            Some(action) => (RuleRef::forced(action), context.runtime.groups.resolve_dial_plan(action, &target, true, false)),
+            Some(action) => {
+                if let Some(breaker) = context
+                    .circuit_breakers
+                    .matching_breaker(target.inbound_name(), None, &[])
+                {
+                    context.diagnostics.record_target(
+                        DiagnosticCode::ExitGuardBlocked,
+                        &target,
+                        "CircuitBreak",
+                        breaker.inbound_name.clone(),
+                        breaker
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| format!("circuit breaker '{}' active", breaker.id)),
+                    );
+                    return (
+                        RuleRef::forced(Action::Reject),
+                        context.runtime.groups.resolve_dial_plan(Action::Reject, &target, true, false),
+                    );
+                }
+                let plan = context.runtime.groups.resolve_dial_plan(action, &target, true, false);
+                if let Ok(resolved) = &plan {
+                    let mut chains = Vec::with_capacity(resolved.primary.path.len() + 1);
+                    chains.push(resolved.primary.leaf.clone());
+                    chains.extend(resolved.primary.path.iter().rev().cloned());
+                    if let Some(breaker) = context.circuit_breakers.matching_breaker(
+                        target.inbound_name(),
+                        None,
+                        &chains,
+                    ) {
+                        context.diagnostics.record_target(
+                            DiagnosticCode::ExitGuardBlocked,
+                            &target,
+                            "CircuitBreak",
+                            breaker.group.clone().or_else(|| Some(resolved.primary.leaf.clone())),
+                            breaker
+                                .reason
+                                .clone()
+                                .unwrap_or_else(|| format!("circuit breaker '{}' active", breaker.id)),
+                        );
+                        return (
+                            RuleRef::forced(Action::Reject),
+                            context.runtime.groups.resolve_dial_plan(Action::Reject, &target, true, false),
+                        );
+                    }
+                }
+                (RuleRef::forced(action), plan)
+            }
             None => rule_dial_plan(context, &mut target, None).await,
         }
     };
@@ -3265,6 +3955,15 @@ async fn serve_request(
     let plan = match plan {
         Ok(plan) => plan,
         Err(error) => {
+            if entry.fail_closed {
+                context.diagnostics.record_target(
+                    DiagnosticCode::TargetMissing,
+                    &target,
+                    decision.to_string(),
+                    None,
+                    format!("inbound '{}' fail-closed target resolution error: {error}", entry.name),
+                );
+            }
             warn!(session = id, target = %authority, rule = %decision, "group resolution failed: {error}");
             reply_route_failure(&mut client, protocol, replied, 0x01).await;
             return Err(SessionOutcome::Failed);
@@ -3344,6 +4043,11 @@ async fn serve_request(
         rematch_name: target.rematch_name,
         process_name: target.process_name,
         process_path: target.process_path,
+        process_pid: target.process_pid,
+        process_lineage: target.process_lineage,
+        app_rule_id: target.app_rule_id,
+        match_origin: target.app_match_origin,
+        split_lane_id: target.app_split_lane_id,
         uid: target.uid,
         dscp: target.dscp,
         inbound_port,
@@ -4669,11 +5373,73 @@ async fn serve_udp_associate_inner(
                     let cached = process_owners.as_mut()
                         .and_then(|owners| owners.get(&datagram.target))
                         .and_then(OwnerObservation::recent);
+                    if let Some(missing) = entry.and_then(|e| e.missing_target.as_deref()) {
+                        context.diagnostics.record_target(
+                            DiagnosticCode::TargetMissing,
+                            &udp_target,
+                            "InboundFailClosed",
+                            Some(missing.to_string()),
+                            format!(
+                                "UDP inbound '{}' target '{}' is missing (fail-closed)",
+                                entry.map_or("", |e| e.name.as_str()),
+                                missing
+                            ),
+                        );
+                        continue;
+                    }
                     let (decision, selected) = match forced_proxy {
-                        Some(action) => (
-                            RuleRef::forced(action),
-                            context.runtime.groups.resolve_dial_plan(action, &udp_target, true, true),
-                        ),
+                        Some(action) => {
+                            if let Some(breaker) = context
+                                .circuit_breakers
+                                .matching_breaker(udp_target.inbound_name(), None, &[])
+                            {
+                                context.diagnostics.record_target(
+                                    DiagnosticCode::ExitGuardBlocked,
+                                    &udp_target,
+                                    "CircuitBreak",
+                                    breaker.inbound_name.clone(),
+                                    breaker
+                                        .reason
+                                        .clone()
+                                        .unwrap_or_else(|| format!("circuit breaker '{}' active", breaker.id)),
+                                );
+                                (
+                                    RuleRef::forced(Action::Reject),
+                                    context.runtime.groups.resolve_dial_plan(Action::Reject, &udp_target, true, true),
+                                )
+                            } else {
+                                let plan = context.runtime.groups.resolve_dial_plan(action, &udp_target, true, true);
+                                if let Ok(resolved) = &plan {
+                                    let mut chains = Vec::with_capacity(resolved.primary.path.len() + 1);
+                                    chains.push(resolved.primary.leaf.clone());
+                                    chains.extend(resolved.primary.path.iter().rev().cloned());
+                                    if let Some(breaker) = context.circuit_breakers.matching_breaker(
+                                        udp_target.inbound_name(),
+                                        None,
+                                        &chains,
+                                    ) {
+                                        context.diagnostics.record_target(
+                                            DiagnosticCode::ExitGuardBlocked,
+                                            &udp_target,
+                                            "CircuitBreak",
+                                            breaker.group.clone().or_else(|| Some(resolved.primary.leaf.clone())),
+                                            breaker
+                                                .reason
+                                                .clone()
+                                                .unwrap_or_else(|| format!("circuit breaker '{}' active", breaker.id)),
+                                        );
+                                        (
+                                            RuleRef::forced(Action::Reject),
+                                            context.runtime.groups.resolve_dial_plan(Action::Reject, &udp_target, true, true),
+                                        )
+                                    } else {
+                                        (RuleRef::forced(action), plan)
+                                    }
+                                } else {
+                                    (RuleRef::forced(action), plan)
+                                }
+                            }
+                        }
                         None => rule_dial_plan(context, &mut udp_target, cached).await,
                     };
                     if cached.is_none() {
@@ -4691,6 +5457,18 @@ async fn serve_udp_associate_inner(
                     let selected = match selected {
                         Ok(selected) => selected,
                         Err(error) => {
+                            if entry.is_some_and(|e| e.fail_closed) {
+                                context.diagnostics.record_target(
+                                    DiagnosticCode::TargetMissing,
+                                    &udp_target,
+                                    decision.to_string(),
+                                    None,
+                                    format!(
+                                        "UDP inbound '{}' fail-closed target resolution error: {error}",
+                                        entry.map_or("", |e| e.name.as_str())
+                                    ),
+                                );
+                            }
                             debug!(session = id, target = %datagram.target.host, "UDP group resolution failed: {error}");
                             failed = true;
                             continue;
@@ -6970,10 +7748,15 @@ rules:
             RuleDialPolicy {
                 process_mode: FindProcessMode::Off,
                 mode,
+                config: &runtime.config,
                 groups: &runtime.groups,
                 rules: &runtime.rules,
                 hosts: &runtime.hosts,
                 dns: runtime.dns.as_ref(),
+                lineage: None,
+                diagnostics: None,
+                circuit_breakers: None,
+                never_direct_dns_ports: false,
             }
             .evaluate(target, None)
             .await
@@ -7077,5 +7860,415 @@ rules:
         }
 
         let _ = kernel.stop();
+    }
+
+    #[tokio::test]
+    async fn custom_inbound_fail_closed_blocks_missing_target_and_records_diagnostic() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let yaml = format!(
+            r#"
+mixed-port: 0
+listeners:
+  - name: jp-custom
+    type: mixed
+    listen: 127.0.0.1
+    port: {port}
+    proxy: DeletedNode
+    fail-closed: true
+rules:
+  - MATCH,DIRECT
+"#
+        );
+        let mut kernel = start_test_kernel(&yaml);
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            !text.starts_with("HTTP/1.1 200"),
+            "fail-closed missing target must not allow connection, got: {text}"
+        );
+
+        let events = kernel.diagnostics_buffer().snapshot(
+            None,
+            Some(DiagnosticCode::TargetMissing),
+            None,
+            Some("jp-custom"),
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].target.as_deref(), Some("DeletedNode"));
+        kernel.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_hot_reload_keeps_existing_custom_inbound_alive_without_dropping_stream() {
+        let good_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        // Occupy a port to force a bind conflict on hot reload.
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let conflict_port = occupied.local_addr().unwrap().port();
+
+        let yaml = format!(
+            r#"
+mixed-port: 0
+listeners:
+  - name: dev-inbound
+    type: mixed
+    listen: 127.0.0.1
+    port: {good_port}
+    proxy: DIRECT
+rules:
+  - MATCH,DIRECT
+"#
+        );
+        let mut kernel = start_test_kernel(&yaml);
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = origin.local_addr().unwrap();
+
+        let mut client = TcpStream::connect(("127.0.0.1", good_port)).await.unwrap();
+        let req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+        client.write_all(req.as_bytes()).await.unwrap();
+        let (mut server, _) = origin.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(client.read_u8().await.unwrap());
+        }
+        assert!(head.starts_with(b"HTTP/1.1 200"));
+
+        // Attempt hot reload with a conflicting port on a second listener: must fail cleanly.
+        let bad_yaml = format!(
+            r#"
+mixed-port: 0
+listeners:
+  - name: dev-inbound
+    type: mixed
+    listen: 127.0.0.1
+    port: {good_port}
+    proxy: DIRECT
+  - name: broken-inbound
+    type: mixed
+    listen: 127.0.0.1
+    port: {conflict_port}
+    proxy: DIRECT
+rules:
+  - MATCH,DIRECT
+"#
+        );
+        assert!(kernel.reload(&bad_yaml).is_err());
+
+        // Existing stream AND new connections on dev-inbound keep working without interruption.
+        client.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        server.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        server.write_all(b"pong").await.unwrap();
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+
+        drop(occupied);
+        kernel.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn precise_connection_cleanup_on_mode_and_app_rule_changes() {
+        let yaml_v1 = r#"
+mixed-port: 0
+proxies:
+  - name: jp-node
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+  - name: us-node
+    type: socks5
+    server: 127.0.0.1
+    port: 1081
+rules:
+  - MATCH,DIRECT
+x-billow-app-rules:
+  enabled: true
+  default-policy: direct
+  rules:
+    - id: app-a
+      action: proxy
+      target: jp-node
+      process-name: app-a.exe
+    - id: app-b
+      action: proxy
+      target: us-node
+      process-name: app-b.exe
+"#;
+        let mut kernel = start_test_kernel(yaml_v1);
+        let core = kernel.control();
+
+        let mk_conn = |id: &str, app_rule_id: Option<&str>, chains: Vec<String>| {
+            core.connections.register(OpenConnection {
+                id: id.into(),
+                host: "example.com".into(),
+                sniffed_host: None,
+                sniffed_dns_mode: None,
+                destination_ip: None,
+                destination_port: 443,
+                source_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                source_port: 40000,
+                kind: "Tun",
+                network: "tcp",
+                process_name: None,
+                process_path: None,
+                process_pid: None,
+                process_lineage: None,
+                app_rule_id: app_rule_id.map(str::to_string),
+                match_origin: None,
+                split_lane_id: None,
+                uid: None,
+                dscp: 0,
+                inbound_name: "DEFAULT-TUN".into(),
+                inbound_user: None,
+                special_rules: None,
+                rematch_name: None,
+                inbound_port: 0,
+                chains,
+                traffic_profile: None,
+                smart_decision: None,
+                rule: "AppRule",
+                rule_payload: String::new(),
+                start: std::time::SystemTime::now(),
+                upload: Arc::default(),
+                download: Arc::default(),
+                close: Arc::default(),
+                close_requested: Default::default(),
+            })
+        };
+
+        let c_a = mk_conn("c-a", Some("app-a"), vec!["jp-node".into()]);
+        let c_b = mk_conn("c-b", Some("app-b"), vec!["us-node".into()]);
+        let c_direct = mk_conn("c-direct", None, vec!["DIRECT".into()]);
+
+        // Reload changes only app-a (jp-node -> us-node); app-b and c_direct stay open!
+        let yaml_v2 = yaml_v1.replace("target: jp-node", "target: us-node");
+        kernel.reload(&yaml_v2).unwrap();
+        assert!(c_a.entry.close_requested.load(Ordering::Acquire), "changed app-a must be closed");
+        assert!(!c_b.entry.close_requested.load(Ordering::Acquire), "untouched app-b must stay open");
+        assert!(!c_direct.entry.close_requested.load(Ordering::Acquire), "direct conn must stay open");
+
+        // Mode switch to Direct closes proxied app-b while keeping c_direct open!
+        let mut patch = ConfigPatch::default();
+        patch.mode = Some(RoutingMode::Direct);
+        core.patch(patch).unwrap();
+        assert!(c_b.entry.close_requested.load(Ordering::Acquire), "proxied conn must close on Direct mode");
+        assert!(!c_direct.entry.close_requested.load(Ordering::Acquire), "direct conn must survive Direct mode");
+
+        drop((c_a, c_b, c_direct));
+        kernel.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_tun_tcp_sniff_preserves_mapped_host_when_tls_ech_present() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let yaml = format!(
+            r#"
+port: {port}
+sniffer:
+  enable: true
+  force-dns-mapping: true
+  parse-pure-ip: true
+  override-destination: true
+  force-domain:
+    - "secret-target.example"
+  sniff:
+    TLS:
+      ports: [443, {origin_port}]
+hosts:
+  "secret-target.example": "127.0.0.1"
+  "outer-ech.example": "127.0.0.1"
+rules:
+  - DOMAIN,secret-target.example,REJECT
+  - DOMAIN,outer-ech.example,DIRECT
+  - MATCH,REJECT
+"#
+        );
+        let mut kernel = start_test_kernel(&yaml);
+
+        fn build_client_hello(sni: &str, include_ech: bool) -> Vec<u8> {
+            let sni_bytes = sni.as_bytes();
+            let mut sni_ext_data = Vec::new();
+            let list_len = (1 + 2 + sni_bytes.len()) as u16;
+            sni_ext_data.extend_from_slice(&list_len.to_be_bytes());
+            sni_ext_data.push(0); // host_name
+            sni_ext_data.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+            sni_ext_data.extend_from_slice(sni_bytes);
+
+            let mut exts = Vec::new();
+            // SNI extension (0x0000)
+            exts.extend_from_slice(&0x0000u16.to_be_bytes());
+            exts.extend_from_slice(&(sni_ext_data.len() as u16).to_be_bytes());
+            exts.extend_from_slice(&sni_ext_data);
+            if include_ech {
+                // ECH extension (0xfe0d)
+                exts.extend_from_slice(&0xfe0du16.to_be_bytes());
+                exts.extend_from_slice(&4u16.to_be_bytes());
+                exts.extend_from_slice(&[0x00, 0x01, 0x02, 0x03]);
+            }
+
+            let mut body = Vec::new();
+            body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy version
+            body.extend_from_slice(&[0x11; 32]); // random
+            body.push(0); // session_id len
+            body.extend_from_slice(&2u16.to_be_bytes()); // cipher_suites len
+            body.extend_from_slice(&[0x13, 0x01]); // TLS_AES_128_GCM_SHA256
+            body.push(1); // compression len
+            body.push(0); // null compression
+            body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+            body.extend_from_slice(&exts);
+
+            let mut hs = Vec::new();
+            hs.push(1); // ClientHello
+            let blen = body.len();
+            hs.extend_from_slice(&[(blen >> 16) as u8, (blen >> 8) as u8, blen as u8]);
+            hs.extend_from_slice(&body);
+
+            let mut rec = Vec::new();
+            rec.push(22); // Handshake
+            rec.extend_from_slice(&[0x03, 0x01]);
+            rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+            rec.extend_from_slice(&hs);
+            rec
+        }
+
+        // 1. ECH ClientHello on HTTP CONNECT to secret-target.example:
+        //    begin_tcp_sniff sends 200, reads ClientHello via inspect_tcp_prefix_for_mapped,
+        //    preserves secret-target.example (does NOT overwrite with outer-ech.example),
+        //    and therefore hits DOMAIN,secret-target.example,REJECT.
+        let ech_hello = build_client_hello("outer-ech.example", true);
+        let mut ech_client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "CONNECT secret-target.example:{origin_port} HTTP/1.1\r\nHost: secret-target.example:{origin_port}\r\n\r\n"
+        );
+        ech_client.write_all(req.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(ech_client.read_u8().await.unwrap());
+        }
+        assert!(head.starts_with(b"HTTP/1.1 200"));
+        ech_client.write_all(&ech_hello).await.unwrap();
+        let mut tail = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), ech_client.read_to_end(&mut tail))
+            .await
+            .expect("REJECTed ECH connection must close cleanly")
+            .unwrap();
+        assert!(tail.is_empty());
+
+        // 2. Counterexample: Non-ECH ClientHello with SNI=outer-ech.example DOES
+        //    override destination and reaches our origin via DOMAIN,outer-ech.example,DIRECT.
+        let plain_hello = build_client_hello("outer-ech.example", false);
+        let mut plain_client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        plain_client.write_all(req.as_bytes()).await.unwrap();
+        let mut head2 = Vec::new();
+        while !head2.ends_with(b"\r\n\r\n") {
+            head2.push(plain_client.read_u8().await.unwrap());
+        }
+        assert!(head2.starts_with(b"HTTP/1.1 200"));
+        plain_client.write_all(&plain_hello).await.unwrap();
+        let (mut server, _) = tokio::time::timeout(Duration::from_secs(2), origin.accept())
+            .await
+            .expect("non-ECH sniffed connection must reach origin")
+            .unwrap();
+        let mut received = vec![0u8; plain_hello.len()];
+        server.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, plain_hello);
+
+        kernel.stop().unwrap();
+    }
+
+    #[cfg(feature = "device-vpn")]
+    #[tokio::test]
+    async fn attached_tunnel_auto_wires_app_rule_quic_hook_and_emits_diagnostics() {
+        let yaml = r#"
+mixed-port: 0
+ipv6: false
+proxies:
+  - name: jp-node
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+rules:
+  - MATCH,jp-node
+x-billow-app-rules:
+  enabled: true
+  drop-quic-by-default: true
+  rules:
+    - id: allow-quic-app
+      action: proxy
+      target: jp-node
+      process-name: quic-app.exe
+      allow-quic: true
+    - id: block-quic-app
+      action: proxy
+      target: jp-node
+      process-name: default-app.exe
+"#;
+        let mut kernel = start_test_kernel(yaml);
+        let core = kernel.control();
+        let mut opts = crate::tunnel::TunnelOptions::default();
+        opts.block_ipv6 = true;
+        opts.block_dot_doq_853 = true;
+        let tunnel = crate::tunnel::Tunnel::start_attached(&core, opts).unwrap();
+
+        // Attached tunnel should auto-sync drop_quic_by_default & quic_policy_hook from ControlCore.
+        let inner = core
+            .device_tunnel
+            .lock()
+            .unwrap()
+            .upgrade()
+            .expect("attached tunnel inner");
+        assert!(inner.drop_quic_by_default());
+
+        let allow_target = Target::new("example.com", None)
+            .with_port(443)
+            .with_process(Some("quic-app.exe"), None);
+        assert_eq!(inner.quic_allow_override(&allow_target, true), Some(true));
+
+        let default_target = Target::new("example.com", None)
+            .with_port(443)
+            .with_process(Some("default-app.exe"), None);
+        assert_eq!(inner.quic_allow_override(&default_target, true), None);
+
+        // Inject an IPv6 packet and verify DiagnosticCode::Ipv6Blocked is emitted to core.diagnostics.
+        let mut v6_pkt = vec![0u8; 48];
+        v6_pkt[0] = 0x60; // IPv6
+        v6_pkt[5] = 8; // payload len
+        v6_pkt[6] = 17; // UDP
+        v6_pkt[7] = 64; // hop limit
+        v6_pkt[23] = 1; // ::1
+        v6_pkt[24] = 0x20;
+        v6_pkt[25] = 0x01; // 2001::
+        let _ = tunnel.ingest(&v6_pkt);
+
+        let v6_events = kernel.diagnostics_buffer().snapshot(
+            None,
+            Some(DiagnosticCode::Ipv6Blocked),
+            None,
+            None,
+        );
+        assert!(!v6_events.is_empty(), "expected ipv6_blocked diagnostic event");
+
+        tunnel.stop();
+        kernel.stop().unwrap();
     }
 }
