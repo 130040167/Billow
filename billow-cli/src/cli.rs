@@ -178,9 +178,9 @@ pub fn detect_shim_invocation(argv0: &str) -> Option<String> {
             return Some(trimmed.to_string());
         }
     }
-    let filename = std::path::Path::new(argv0)
-        .file_name()
-        .and_then(|s| s.to_str())?
+    let filename = argv0
+        .rsplit(['/', '\\'])
+        .next()?
         .trim();
     if filename.is_empty() {
         return None;
