@@ -18,6 +18,10 @@ mod http_url;
 mod i18n;
 #[path = "../../src-tauri/src/kernel.rs"]
 mod kernel;
+#[path = "../../src-tauri/src/lan_guard.rs"]
+mod lan_guard;
+#[path = "../../src-tauri/src/mcp.rs"]
+mod mcp_core;
 #[path = "../../src-tauri/src/mrs.rs"]
 mod mrs;
 #[path = "../../src-tauri/src/nodes.rs"]
@@ -57,8 +61,20 @@ mod unix_probe;
 mod visual_providers;
 #[path = "../../src-tauri/src/visual_rules.rs"]
 mod visual_rules;
+#[path = "../../src-tauri/src/wifi_scene.rs"]
+mod wifi_scene;
+#[path = "../../src-tauri/src/win_firewall.rs"]
+mod win_firewall;
+#[path = "../../src-tauri/src/wsl.rs"]
+mod wsl;
+
+#[allow(unused_imports)]
+pub(crate) use profile::app_rules;
+#[allow(unused_imports)]
+pub(crate) use profile::inbounds;
 
 mod auth;
+mod mcp;
 mod rpc;
 mod shims;
 mod web;
@@ -69,6 +85,9 @@ pub(crate) use shims::{
     controller_metrics_requested, hotkeys, ios_vpn, lan_ipv4, macos_tray_speed_sample, shutdown,
     spawn_bg, tray, wake_android_status, win_service,
 };
+#[cfg(target_os = "windows")]
+#[allow(unused_imports)]
+pub(crate) use shims::{elevation, win_process};
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -111,6 +130,8 @@ struct CliConfig {
     auto_connect: bool,
     enable_tun: Option<bool>,
     allow_lan: Option<bool>,
+    mcp_http: Option<bool>,
+    mcp_port: Option<u16>,
 }
 
 impl CliConfig {
@@ -130,6 +151,13 @@ impl CliConfig {
         let mut auto_connect = env_truthy("BILLOW_AUTO_CONNECT");
         let mut enable_tun = env_flag("BILLOW_TUN")?;
         let mut allow_lan = env_flag("BILLOW_ALLOW_LAN")?;
+        let mut mcp_http = env_flag("BILLOW_MCP_HTTP")?;
+        let mut mcp_port = env_non_empty("BILLOW_MCP_PORT")
+            .map(|p| {
+                p.parse::<u16>()
+                    .map_err(|_| format!("invalid BILLOW_MCP_PORT '{p}'"))
+            })
+            .transpose()?;
 
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -185,6 +213,17 @@ impl CliConfig {
                 "--no-lan" => {
                     allow_lan = Some(false);
                 }
+                "--mcp-http" => {
+                    mcp_http = Some(true);
+                }
+                "--mcp-port" => {
+                    let raw = next_arg(&mut args, "--mcp-port")?;
+                    let parsed = raw
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid --mcp-port '{raw}'"))?;
+                    mcp_port = Some(parsed);
+                    mcp_http = Some(true);
+                }
                 other => {
                     return Err(format!("unknown argument: {other} (run with --help)"));
                 }
@@ -204,6 +243,8 @@ impl CliConfig {
             auto_connect,
             enable_tun,
             allow_lan,
+            mcp_http,
+            mcp_port,
         })
     }
 }
@@ -530,6 +571,13 @@ async fn main() {
     }));
 
     let (stop, stopping) = tokio::sync::watch::channel(false);
+    let mcp_host = Arc::new(mcp::ServerMcpHost::open(
+        &cfg.data_dir,
+        Arc::clone(&state),
+        cfg.mcp_http,
+        cfg.mcp_port,
+    ));
+    state.attach_mcp(Arc::clone(&mcp_host));
     let ctx = Arc::new(AppCtx {
         stopping,
         state: Arc::clone(&state),
@@ -543,6 +591,9 @@ async fn main() {
     eprintln!("============================================================");
     eprintln!("  Billow Web Panel Server v{}", SERVER_VERSION);
     eprintln!("  Listen   : http://{addr}");
+    if let Some(mcp_addr) = mcp_host.bound_addr() {
+        eprintln!("  MCP HTTP : http://{mcp_addr}/mcp");
+    }
     if addr.ip().is_unspecified() && addr.is_ipv4() {
         if let Some(ip) = lan_ipv4() {
             eprintln!("  LAN URL  : http://{ip}:{}", addr.port());
@@ -574,6 +625,7 @@ async fn main() {
     });
 
     let shutdown_state = Arc::clone(&state);
+    let shutdown_mcp = Arc::clone(&mcp_host);
     let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -582,6 +634,7 @@ async fn main() {
         wait_for_shutdown_signal().await;
         let _ = stop.send(true);
         monitor.abort();
+        shutdown_mcp.stop();
         eprintln!("Billow server shutting down: stopping proxy kernel...");
         let _ = tokio::task::spawn_blocking(move || shutdown_state.shutdown()).await;
     });

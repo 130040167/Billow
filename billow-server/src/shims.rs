@@ -114,7 +114,8 @@ pub mod tray {
 }
 
 pub mod win_service {
-    use serde::Serialize;
+    use std::path::PathBuf;
+    use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Clone, Serialize)]
     pub struct WinServiceStatus {
@@ -141,34 +142,166 @@ pub mod win_service {
         }
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LanWhitelistEntry {
+        pub cidr: String,
+        pub port: Option<u16>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum PersistentAppAction {
+        KillSwitch,
+        Block,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum PersistentAppTarget {
+        ImagePath(PathBuf),
+        MsixPackageFamily(String),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PersistentAppLockRule {
+        pub id: String,
+        pub target: Option<PersistentAppTarget>,
+        pub action: PersistentAppAction,
+        pub has_cmdline_or_cwd_filter: bool,
+        pub targets_direct: bool,
+        pub target_available: bool,
+        pub allow_lan_whitelist: bool,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PersistentKillSwitchConfig {
+        pub global_enabled: bool,
+        pub block_ipv6: bool,
+        pub block_dns_bypass: bool,
+        pub allow_offline_lan_whitelist: bool,
+        pub lan_whitelist: Vec<LanWhitelistEntry>,
+        pub default_gateway_v4: Option<String>,
+        pub app_rules: Vec<PersistentAppLockRule>,
+        pub online_kernel_running: bool,
+        pub kernel_exe: Option<PathBuf>,
+        pub service_exe: Option<PathBuf>,
+        pub tun_interface: Option<String>,
+        pub tun_luid: Option<u64>,
+        pub online_allow_lan: bool,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PersistentKillSwitchStatus {
+        pub supported: bool,
+        pub armed: bool,
+        pub persistent_filter_count: usize,
+        pub dynamic_filter_count: usize,
+        pub message: Option<String>,
+    }
+
     pub struct WinServiceSession;
 
     impl WinServiceSession {
-        pub fn try_connect(
-            _config: &std::path::Path,
-            _home: &std::path::Path,
+        pub fn try_connect() -> Result<Self, String> {
+            Err("Windows service is unavailable on headless server".to_string())
+        }
+
+        pub fn start(
+            &mut self,
             _kernel_path: &std::path::Path,
-            _engine: crate::engine::Engine,
+            _home: &std::path::Path,
+            _config: &std::path::Path,
+            _engine: &str,
             _tun: bool,
-        ) -> Result<Option<Self>, String> {
-            Ok(None)
+        ) -> Result<(), String> {
+            Err("Windows service is unavailable on headless server".to_string())
+        }
+
+        pub fn take_stdout(&mut self) -> Option<std::fs::File> {
+            None
+        }
+
+        pub fn running(&self) -> bool {
+            false
         }
 
         pub fn stop(&mut self) {}
     }
 
-    pub fn kill_switch_arm(_allow_lan: bool) -> Result<(), String> {
+    pub fn kill_switch_arm(_allow_lan: bool, _tun_interface: Option<&str>) -> Result<(), String> {
         Err("Windows service is unavailable on headless server".to_string())
     }
 
     pub fn kill_switch_disarm() -> Result<(), String> {
         Ok(())
     }
+
+    pub fn sync_firewall_rules(
+        _input: &crate::win_firewall::FirewallSyncInput,
+    ) -> Result<crate::win_firewall::FirewallSyncResult, String> {
+        Err("Windows service is unavailable on headless server".to_string())
+    }
+
+    pub fn persistent_kill_switch_sync(
+        _cfg: &PersistentKillSwitchConfig,
+    ) -> Result<PersistentKillSwitchStatus, String> {
+        Err("Windows service is unavailable on headless server".to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub mod elevation {
+    pub fn is_admin() -> bool {
+        false
+    }
+
+    pub struct ElevatedKernel;
+
+    impl ElevatedKernel {
+        pub fn prepare() -> Result<Self, String> {
+            Err("Interactive UAC elevation is unavailable on headless server".to_string())
+        }
+
+        pub fn start(
+            &mut self,
+            _kernel_path: &std::path::Path,
+            _home: &std::path::Path,
+            _config: &std::path::Path,
+            _engine: &str,
+            _tun: bool,
+        ) -> Result<(), String> {
+            Err("Interactive UAC elevation is unavailable on headless server".to_string())
+        }
+
+        pub fn take_stdout(&mut self) -> Option<std::fs::File> {
+            None
+        }
+
+        pub fn running(&self) -> bool {
+            false
+        }
+
+        pub fn stop(&mut self) {}
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub mod win_process {
+    #[derive(Debug)]
+    pub struct StrayKernel {
+        pub pid: u32,
+    }
+
+    pub fn end_stray_kernels(_root: &std::path::Path, _keep_pid: Option<u32>) -> Vec<StrayKernel> {
+        Vec::new()
+    }
+
+    pub fn bind_to_app_lifetime(_child: &std::process::Child) {}
 }
 
 pub mod ios_vpn {
     use serde::{Deserialize, Serialize};
     use std::path::{Path, PathBuf};
+
+    pub const IOS_SCENE_CAPABILITY_NOTE: &str = "";
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct IosEngineState {

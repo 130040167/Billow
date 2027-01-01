@@ -29,6 +29,8 @@ mod i18n;
 mod ios_vpn;
 mod kernel;
 mod lan_guard;
+mod local_ipc;
+mod mcp;
 mod mrs;
 mod nodes;
 mod override_engine;
@@ -1283,6 +1285,51 @@ fn prepare_profiles(app: &tauri::App) {
         tun: takeover::host_tun(),
         vpn,
     };
+    // R12: Automatically recover any interrupted three-phase restore on startup.
+    {
+        let client = subscription_client(app.handle());
+        let snapshots_store = session.book.snapshots_store().clone();
+        let shell_path_opt = shell_path(app.handle()).ok();
+        let _ = backup::recover_interrupted_restore(
+            &snapshots_store,
+            diagnostics::now_ms(),
+            |prev_profiles, prev_shell| {
+                let ProfileSession {
+                    book,
+                    runtime,
+                    proxy,
+                    tun,
+                    vpn,
+                } = &mut session;
+                book.restore_backup(prev_profiles, &client, runtime)?;
+                book.apply_release(proxy, tun, vpn);
+                book.reconcile_system_proxy(proxy);
+                if let (Some(shell_backup), Some(path)) = (prev_shell, shell_path_opt.as_ref()) {
+                    let store = app.state::<Store>();
+                    let mut state = lock(&store.state);
+                    let restored_shell = shell_backup.apply(&state);
+                    let _ = write_shell_state(path, &restored_shell);
+                    *state = restored_shell;
+                }
+                Ok(())
+            },
+        );
+    }
+    // R7: When LAN Exposure Guard is enabled, start in narrowed state until trust is confirmed.
+    if let Some(store) = app.try_state::<Store>() {
+        let lan_settings = lock(&store.state).lan_guard.clone();
+        let initial_guard = lan_guard::LanGuardMachine::new(lan_settings);
+        if initial_guard.is_narrowed() {
+            let ProfileSession {
+                book,
+                runtime,
+                proxy,
+                tun,
+                vpn,
+            } = &mut session;
+            let _ = book.set_lan_guard_narrowed(true, runtime, proxy, tun, vpn);
+        }
+    }
     sync_platform_kill_switch(&mut session);
     app.manage(ProfileStore::new(session));
     bind_install_links(app.handle());
@@ -2898,6 +2945,7 @@ fn select_profile_node(app: AppHandle, group: String, node: String) -> ProfileSn
     });
     sync_ios_shortcuts_index(&snapshot);
     notify_sync_local_change(&app);
+    notify_exit_guard_node_changed(&app, &group, &node);
     snapshot
 }
 
@@ -5180,20 +5228,33 @@ fn backup_platform() -> String {
     takeover::ClientPlatform::current().as_str().to_string()
 }
 
-/// Build the live state as a backup document.
+/// Build the live state as a backup document (R12: includes R2–R11 extensions,
+/// strips MCP Bearer token, and excludes traffic history).
 fn current_backup(app: &AppHandle) -> Result<backup::BackupFile, String> {
     let profiles = with_profile(app, |session| session.book.backup_state());
     let shell = {
         let store = app.state::<Store>();
         lock(&store.state).clone()
     };
-    Ok(backup::compose(
+    let cli_shims = app
+        .try_state::<CliShimsStore>()
+        .and_then(|s| lock_mutex(&s.config).to_backup_value());
+    let exit_guard_val = app
+        .try_state::<ExitGuardStore>()
+        .and_then(|s| lock_mutex(&s.engine).config().to_backup_value());
+    let mcp_prefs = app
+        .try_state::<McpStore>()
+        .and_then(|s| s.server.config().to_backup_value());
+    Ok(backup::compose_with_extensions(
         profiles,
         &shell,
         &app.package_info().version.to_string(),
         &backup_platform(),
         &backup::device_name(),
         diagnostics::now_ms(),
+        cli_shims,
+        exit_guard_val,
+        mcp_prefs,
     ))
 }
 
@@ -5295,54 +5356,129 @@ fn apply_manual_backup(
         }
     };
     let shell_after = file.shell.apply(&shell_before);
+    let cli_shims_after = file.cli_shims.clone();
+    let exit_guard_after = file.exit_guard.clone();
+    let mcp_prefs_after = file.mcp_preferences.clone();
+    let cli_shims_before = app
+        .try_state::<CliShimsStore>()
+        .map(|s| lock_mutex(&s.config).clone());
+    let exit_guard_before = app
+        .try_state::<ExitGuardStore>()
+        .map(|s| lock_mutex(&s.engine).config().clone());
+    let mcp_prefs_before = app
+        .try_state::<McpStore>()
+        .and_then(|s| s.server.config().to_backup_value());
 
-    // R7: always capture a local protection snapshot before applying any backup restore.
-    with_profile(&app, |session| {
-        let _ = session.book.capture_pre_restore_snapshot();
-    });
-
+    let snapshots_store = with_profile(&app, |session| session.book.snapshots_store().clone());
     let (mihomo, rust) = engine_paths(&app);
     let client = subscription_client(&app);
+    let path = shell_path(&app)?;
     cancel_active_node_test(&app);
-    let outcome = {
-        let store = app.state::<ProfileStore>();
-        let mut session = lock_profiles(&store.session);
-        prepare_runtime_paths(&mut session, mihomo, rust);
-        let ProfileSession {
-            book,
-            runtime,
-            proxy,
-            tun,
-            vpn,
-        } = &mut *session;
-        match book.restore_backup(file.profiles, &client, runtime) {
-            Ok(snapshot) => {
-                // Restored settings can defer a takeover release or move the
-                // listener port; follow the new state instead of the old one.
+
+    let mut restored_snap: Option<ProfileSnapshot> = None;
+    let profiles_after = file.profiles;
+    let three_phase = backup::execute_three_phase_restore(
+        &snapshots_store,
+        "manual-backup",
+        &profiles_before,
+        &shell_before,
+        diagnostics::now_ms(),
+        || {
+            // Phase 2: staged write of profiles, shell, and R6/R9/R11 extensions.
+            let store = app.state::<ProfileStore>();
+            let mut session = lock_profiles(&store.session);
+            prepare_runtime_paths(&mut session, mihomo.clone(), rust.clone());
+            let ProfileSession {
+                book,
+                runtime,
+                proxy,
+                tun,
+                vpn,
+            } = &mut *session;
+            let snapshot = book.restore_backup(profiles_after.clone(), &client, runtime)?;
+            book.apply_release(proxy, tun, vpn);
+            book.reconcile_system_proxy(proxy);
+            restored_snap = Some(snapshot);
+            drop(session);
+
+            write_shell_state(&path, &shell_after)?;
+            if let Some(shims_store) = app.try_state::<CliShimsStore>() {
+                let next_shims = local_ipc::CliShimsConfig::from_backup_value(cli_shims_after.as_ref());
+                local_ipc::save_cli_shims(&shims_store.path, &next_shims)?;
+                *lock_mutex(&shims_store.config) = next_shims;
+            }
+            if let Some(eg_store) = app.try_state::<ExitGuardStore>() {
+                let next_eg = exit_guard::ExitGuardConfig::from_backup_value(exit_guard_after.as_ref());
+                exit_guard::save_config(&eg_store.path, &next_eg)?;
+                let mut eng = lock_mutex(&eg_store.engine);
+                eng.update_config(next_eg, None);
+            }
+            if let Some(mcp_store) = app.try_state::<McpStore>() {
+                let _ = mcp_store.server.replace_config_from_backup(mcp_prefs_after.as_ref())?;
+                mcp_store.sync_http_listener();
+            }
+            Ok(())
+        },
+        || {
+            // Phase 3: verify persisted state is readable before committing journal.
+            if !path.is_file() {
+                return Err("shell-state.json 写入校验失败".to_string());
+            }
+            Ok(())
+        },
+        |prev_profiles, prev_shell| {
+            let _ = with_profile(&app, |session| {
+                let ProfileSession {
+                    book,
+                    runtime,
+                    proxy,
+                    tun,
+                    vpn,
+                } = session;
+                let res = book.restore_backup(prev_profiles, &client, runtime);
                 book.apply_release(proxy, tun, vpn);
                 book.reconcile_system_proxy(proxy);
-                Ok(snapshot)
+                res
+            });
+            if let Some(sb) = prev_shell {
+                let rolled_shell = sb.apply(&shell_before);
+                let _ = write_shell_state(&path, &rolled_shell);
             }
-            Err(reason) => Err(reason),
+            if let (Some(shims_store), Some(prev)) = (app.try_state::<CliShimsStore>(), cli_shims_before.as_ref()) {
+                let _ = local_ipc::save_cli_shims(&shims_store.path, prev);
+                *lock_mutex(&shims_store.config) = prev.clone();
+            }
+            if let (Some(eg_store), Some(prev)) = (app.try_state::<ExitGuardStore>(), exit_guard_before.as_ref()) {
+                let _ = exit_guard::save_config(&eg_store.path, prev);
+                lock_mutex(&eg_store.engine).update_config(prev.clone(), None);
+            }
+            if let Some(mcp_store) = app.try_state::<McpStore>() {
+                let _ = mcp_store.server.replace_config_from_backup(mcp_prefs_before.as_ref());
+                mcp_store.sync_http_listener();
+            }
+            Ok(())
+        },
+    );
+    if let Err((reason, _report)) = three_phase {
+        return Err(i18n::tr_args(
+            i18n::Key::BackupRestoreFailed,
+            &[("reason", &reason)],
+        ));
+    }
+    let restored = restored_snap.unwrap_or_else(|| with_profile(&app, |s| s.book.snapshot()));
+    if let Some(lan_store) = app.try_state::<LanGuardStore>() {
+        let transition = lock_mutex(&lan_store.machine).update_settings(shell_after.lan_guard.clone());
+        if transition.changed {
+            apply_lan_guard_narrowed(&app, transition.now_narrowed);
         }
-    };
-    let restored = match outcome {
-        Ok(snapshot) => snapshot,
-        Err(reason) => {
-            return Err(i18n::tr_args(i18n::Key::BackupRestoreFailed, &[("reason", &reason)]))
-        }
-    };
-
-    let path = shell_path(&app)?;
-    if let Err(error) = write_shell_state(&path, &shell_after) {
-        // The profile half is already written, so undo it too.
-        let _ = with_profile(&app, |session| {
-            let ProfileSession { book, runtime, proxy, .. } = session;
-            let undone = book.restore_backup(profiles_before, &client, runtime);
-            book.reconcile_system_proxy(proxy);
-            undone
-        });
-        return Err(i18n::tr_args(i18n::Key::BackupRestoreFailed, &[("reason", &error)]));
+        let _ = app.emit("lan-guard-changed", lan_guard_view(&app));
+    }
+    if let Some(eg_store) = app.try_state::<ExitGuardStore>() {
+        eg_store.wake_worker();
+        let _ = app.emit("exit-guard-changed", exit_guard_view(&app));
+    }
+    if let Some(mcp_store) = app.try_state::<McpStore>() {
+        let _ = app.emit("mcp-status-changed", mcp_store.status_view(&app));
     }
     {
         let store = app.state::<Store>();
@@ -6778,7 +6914,7 @@ fn spawn_kernel_guardian(
             });
             next_sleep = kernel_guardian_interval(connected || blocking, guard_pending);
             #[cfg(all(desktop, not(target_os = "android"), not(target_os = "ios")))]
-            if wifi_scene_is_enabled(&handle) {
+            if wifi_scene_is_enabled(&handle) || lan_guard_is_enabled(&handle) {
                 poll_desktop_wifi_scene(&handle);
                 let cap = if wifi_scene_needs_fast_poll(&handle) {
                     std::time::Duration::from_secs(1)
@@ -8080,6 +8216,15 @@ pub(crate) fn cleanup_for_exit(app: &AppHandle) {
         close_floating_window_for_exit(app);
         if let Some(sync_store) = app.try_state::<SyncStore>() {
             sync_store.wake_worker();
+        }
+        if let Some(eg_store) = app.try_state::<ExitGuardStore>() {
+            eg_store.stop();
+        }
+        if let Some(mcp_store) = app.try_state::<McpStore>() {
+            mcp_store.stop_http_listener();
+        }
+        if let Some(ipc_store) = app.try_state::<LocalIpcStore>() {
+            ipc_store.stop();
         }
         release_proxy_on_exit(app);
         flush_traffic_history(app);
@@ -9601,15 +9746,12 @@ pub(crate) fn wifi_scene_status_snapshot(app: &AppHandle) -> wifi_scene::WifiSce
         (rt.machine.status().current_ssid.is_none(), rt.machine.enabled())
     };
     if !cfg!(target_os = "ios") && (current_enabled || probe_needed) {
+        let ctx = wifi_scene::probe_network_context();
         let probe = wifi_scene::probe_wifi();
         // Side-effect-free display refresh: never advances state transitions or
         // discards WifiSceneEffect during a read-only status query.
         let mut rt = lock_mutex(&store.runtime);
-        rt.machine.record_probe_network_for_display(
-            probe.ssid.as_deref(),
-            probe.network_kind,
-            probe.permission,
-        );
+        rt.machine.record_context_for_display(ctx, probe.permission);
         return rt.machine.status();
     }
     lock_mutex(&store.runtime).machine.status()
@@ -9752,32 +9894,50 @@ fn handle_observed_wifi_scene(
 
 #[cfg(all(desktop, not(target_os = "android"), not(target_os = "ios")))]
 fn poll_desktop_wifi_scene(app: &AppHandle) {
-    if !wifi_scene_is_enabled(app) || shutdown::suppress_background_work() {
+    if shutdown::suppress_background_work() {
         return;
     }
-    let probe = wifi_scene::probe_wifi();
-    let Some(store) = app.try_state::<WifiSceneStore>() else {
+    let wifi_on = wifi_scene_is_enabled(app);
+    let lan_on = lan_guard_is_enabled(app);
+    if !wifi_on && !lan_on {
         return;
-    };
-    let scene_state = current_scene_state(app);
-    let (effect, status) = {
-        let mut rt = lock_mutex(&store.runtime);
-        let mut effect = rt.machine.observe_state(
-            probe.ssid.as_deref(),
-            probe.network_kind,
-            probe.permission,
-            std::time::Instant::now(),
-            &scene_state,
-        );
-        if effect == wifi_scene::WifiSceneEffect::None {
-            effect = rt
-                .machine
-                .poll_debounce_state(std::time::Instant::now(), &scene_state);
+    }
+    let ctx = wifi_scene::probe_network_context();
+    let perm = wifi_scene::probe_wifi().permission;
+    with_profile(app, |session| {
+        session
+            .book
+            .set_runtime_network_context(ctx.ipv4_gateways.clone(), None);
+    });
+
+    let mut matched_trusted_scene = false;
+    if wifi_on {
+        if let Some(store) = app.try_state::<WifiSceneStore>() {
+            let scene_state = current_scene_state(app);
+            let (effect, status) = {
+                let mut rt = lock_mutex(&store.runtime);
+                let mut effect = rt.machine.observe_context(
+                    ctx.clone(),
+                    perm,
+                    std::time::Instant::now(),
+                    &scene_state,
+                );
+                if effect == wifi_scene::WifiSceneEffect::None {
+                    effect = rt
+                        .machine
+                        .poll_debounce_state(std::time::Instant::now(), &scene_state);
+                }
+                (effect, rt.machine.status())
+            };
+            matched_trusted_scene = status.active_rule_id.is_some();
+            apply_wifi_scene_effect(app, effect);
+            let _ = app.emit("wifi-scene-changed", &status);
         }
-        (effect, rt.machine.status())
-    };
-    apply_wifi_scene_effect(app, effect);
-    let _ = app.emit("wifi-scene-changed", &status);
+    }
+
+    if lan_on {
+        observe_lan_guard_context(app, ctx, matched_trusted_scene);
+    }
 }
 
 fn apply_wifi_scene_effect(app: &AppHandle, effect: wifi_scene::WifiSceneEffect) {
@@ -10545,6 +10705,2057 @@ pub extern "C" fn billow_ios_intent_free(pointer: *mut std::ffi::c_char) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// R2–R12 Stores, Workers, Local IPC, MCP Server & Tauri Commands
+// ---------------------------------------------------------------------------
+
+struct LanGuardStore {
+    machine: Mutex<lan_guard::LanGuardMachine>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LanGuardView {
+    settings: shell::LanGuardSettings,
+    status: lan_guard::LanGuardStatus,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppRoutingView {
+    config: app_rules::AppRoutingConfig,
+    presets: Vec<app_rules::SplitLanePresetInfo>,
+    degradations: Vec<app_rules::AppRuleDegradation>,
+    engine: String,
+}
+
+struct CliShimsStore {
+    path: std::path::PathBuf,
+    config: Mutex<local_ipc::CliShimsConfig>,
+}
+
+struct ExitGuardStore {
+    path: std::path::PathBuf,
+    engine: Mutex<exit_guard::ExitGuardEngine>,
+    pending_node_changes: Mutex<Vec<(String, String)>>,
+    stop: AtomicBool,
+    wake: (Mutex<u64>, std::sync::Condvar),
+}
+
+impl ExitGuardStore {
+    fn wake_worker(&self) {
+        let mut seq = lock_mutex(&self.wake.0);
+        *seq = seq.wrapping_add(1);
+        self.wake.1.notify_all();
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.wake_worker();
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExitGuardView {
+    config: exit_guard::ExitGuardConfig,
+    status: exit_guard::ExitGuardStatusSnapshot,
+}
+
+struct McpStore {
+    server: Arc<mcp::McpServer>,
+    http_handle: Mutex<Option<mcp::McpHttpServerHandle>>,
+    last_error: Mutex<Option<String>>,
+}
+
+impl McpStore {
+    fn sync_http_listener(&self) {
+        let cfg = self.server.config();
+        let mut slot = lock_mutex(&self.http_handle);
+        if !cfg.http_enabled {
+            if let Some(mut handle) = slot.take() {
+                handle.stop();
+            }
+            *lock_mutex(&self.last_error) = None;
+            return;
+        }
+        if slot
+            .as_ref()
+            .is_some_and(|h| h.addr().port() == cfg.http_port)
+        {
+            *lock_mutex(&self.last_error) = None;
+            return;
+        }
+        if let Some(mut handle) = slot.take() {
+            handle.stop();
+        }
+        match mcp::start_local_http_server(cfg.http_port, Arc::clone(&self.server)) {
+            Ok(handle) => {
+                *slot = Some(handle);
+                *lock_mutex(&self.last_error) = None;
+            }
+            Err(err) => {
+                *lock_mutex(&self.last_error) = Some(err);
+            }
+        }
+    }
+
+    fn stop_http_listener(&self) {
+        let mut slot = lock_mutex(&self.http_handle);
+        if let Some(mut handle) = slot.take() {
+            handle.stop();
+        }
+    }
+
+    fn status_view(&self, app: &AppHandle) -> mcp::McpStatusView {
+        let running = lock_mutex(&self.http_handle).is_some();
+        let last_error = lock_mutex(&self.last_error).clone();
+        let ipc_endpoint = app
+            .try_state::<LocalIpcStore>()
+            .and_then(|s| lock_mutex(&s.handle).as_ref().map(|h| h.endpoint().display()));
+        self.server.status_view(running, ipc_endpoint, last_error)
+    }
+}
+
+struct LocalIpcStore {
+    handle: Mutex<Option<local_ipc::IpcServerHandle>>,
+}
+
+impl LocalIpcStore {
+    fn stop(&self) {
+        if let Some(mut h) = lock_mutex(&self.handle).take() {
+            h.stop();
+        }
+    }
+}
+
+fn lan_guard_is_enabled(app: &AppHandle) -> bool {
+    app.try_state::<Store>()
+        .is_some_and(|store| lock(&store.state).lan_guard.enabled)
+}
+
+fn lan_guard_view(app: &AppHandle) -> LanGuardView {
+    let settings = app
+        .try_state::<Store>()
+        .map(|s| lock(&s.state).lan_guard.clone())
+        .unwrap_or_default();
+    let status = app
+        .try_state::<LanGuardStore>()
+        .map(|s| lock_mutex(&s.machine).status())
+        .unwrap_or_else(|| {
+            lan_guard::evaluate_lan_guard(
+                &settings,
+                false,
+                None,
+                false,
+                cfg!(target_os = "windows"),
+            )
+        });
+    LanGuardView { settings, status }
+}
+
+fn apply_lan_guard_narrowed(app: &AppHandle, narrowed: bool) {
+    let snapshot = with_session(app, |session| {
+        let ProfileSession {
+            book,
+            runtime,
+            proxy,
+            tun,
+            vpn,
+        } = session;
+        book.set_lan_guard_narrowed(narrowed, runtime, proxy, tun, vpn)
+    });
+    let _ = sync_windows_inbound_firewall_best_effort(app);
+    refresh_tray(app, &snapshot);
+    let _ = app.emit("profile-changed", snapshot);
+}
+
+#[cfg(all(desktop, not(target_os = "android"), not(target_os = "ios")))]
+fn observe_lan_guard_context(
+    app: &AppHandle,
+    ctx: wifi_scene::NetworkContext,
+    matched_trusted_scene: bool,
+) {
+    let Some(store) = app.try_state::<LanGuardStore>() else {
+        return;
+    };
+    let transition = lock_mutex(&store.machine).observe(ctx, matched_trusted_scene);
+    if transition.changed {
+        apply_lan_guard_narrowed(app, transition.now_narrowed);
+    }
+    let _ = app.emit("lan-guard-changed", lan_guard_view(app));
+}
+
+fn prepare_lan_guard(app: &tauri::App) {
+    let settings = {
+        let store = app.state::<Store>();
+        lock(&store.state).lan_guard.clone()
+    };
+    app.manage(LanGuardStore {
+        machine: Mutex::new(lan_guard::LanGuardMachine::new(settings)),
+    });
+}
+
+fn config_file_path(app: &AppHandle, file_name: &str) -> std::path::PathBuf {
+    app.path()
+        .app_config_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("billow-config"))
+        .join(file_name)
+}
+
+fn prepare_cli_shims(app: &tauri::App) {
+    let path = config_file_path(app.handle(), "cli-shims.json");
+    let config = local_ipc::load_cli_shims(&path);
+    app.manage(CliShimsStore {
+        path,
+        config: Mutex::new(config),
+    });
+}
+
+fn prepare_exit_guard(app: &tauri::App) {
+    let path = config_file_path(app.handle(), "exit-guard.json");
+    let config = exit_guard::load_config(&path);
+    app.manage(ExitGuardStore {
+        path,
+        engine: Mutex::new(exit_guard::ExitGuardEngine::new(config)),
+        pending_node_changes: Mutex::new(Vec::new()),
+        stop: AtomicBool::new(false),
+        wake: (Mutex::new(0), std::sync::Condvar::new()),
+    });
+}
+
+fn exit_guard_view(app: &AppHandle) -> ExitGuardView {
+    let now = diagnostics::now_ms();
+    if let Some(store) = app.try_state::<ExitGuardStore>() {
+        let eng = lock_mutex(&store.engine);
+        ExitGuardView {
+            config: eng.config().clone(),
+            status: eng.status_snapshot(now),
+        }
+    } else {
+        let eng = exit_guard::ExitGuardEngine::default();
+        ExitGuardView {
+            config: eng.config().clone(),
+            status: eng.status_snapshot(now),
+        }
+    }
+}
+
+fn notify_exit_guard_node_changed(app: &AppHandle, group: &str, node: &str) {
+    let Some(store) = app.try_state::<ExitGuardStore>() else {
+        return;
+    };
+    let enabled = lock_mutex(&store.engine).config().enabled;
+    if !enabled {
+        return;
+    }
+    lock_mutex(&store.pending_node_changes).push((group.to_string(), node.to_string()));
+    store.wake_worker();
+}
+
+#[cfg(desktop)]
+fn emit_exit_guard_desktop_notification(
+    app: &AppHandle,
+    notification: &exit_guard::ExitGuardNotification,
+) {
+    use tauri_plugin_notification::NotificationExt;
+    let _ = app
+        .notification()
+        .builder()
+        .title(&notification.title)
+        .body(&notification.body)
+        .show();
+}
+
+#[cfg(not(desktop))]
+fn emit_exit_guard_desktop_notification(
+    _app: &AppHandle,
+    _notification: &exit_guard::ExitGuardNotification,
+) {
+}
+
+fn dispatch_exit_guard_notifications(
+    app: &AppHandle,
+    desktop_notifications: bool,
+    events: &[exit_guard::ExitGuardEvent],
+) {
+    if !desktop_notifications {
+        return;
+    }
+    for ev in events {
+        if let Some(ref notif) = ev.notification {
+            emit_exit_guard_desktop_notification(app, notif);
+        }
+    }
+}
+
+fn build_exit_guard_backend(
+    app: &AppHandle,
+) -> Option<exit_guard::ControllerExitGuardBackend<'static>> {
+    let (endpoint, slots, mixed_port) = with_profile(app, |session| {
+        let endpoint = ProfileBook::controller_of(&mut session.runtime)?;
+        let slots = session.book.node_probe_slots();
+        let snap = session.book.snapshot();
+        let mixed = snap.mixed_port.and_then(|p| u16::try_from(p).ok());
+        Some((endpoint, slots, mixed))
+    })?;
+    Some(exit_guard::ControllerExitGuardBackend::new(
+        endpoint,
+        probe::shared_probe_pool(),
+        slots,
+        mixed_port,
+    ))
+}
+
+#[cfg(not(target_os = "android"))]
+fn spawn_exit_guard_worker(app: AppHandle) {
+    std::thread::Builder::new()
+        .name("billow-exit-guard".to_string())
+        .spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let mut startup_done = false;
+            loop {
+                let Some(store) = app.try_state::<ExitGuardStore>() else {
+                    break;
+                };
+                if store.stop.load(Ordering::Acquire) || shutdown::is_system_shutting_down() {
+                    break;
+                }
+                let observed = *lock_mutex(&store.wake.0);
+                let (enabled, desktop_notifs, has_pending_change) = {
+                    let eng = lock_mutex(&store.engine);
+                    let pending = !lock_mutex(&store.pending_node_changes).is_empty();
+                    (eng.config().enabled, eng.config().desktop_notifications, pending)
+                };
+
+                // Default-OFF guarantee (R1, R9, R13): park indefinitely with ZERO probes when disabled.
+                if !enabled {
+                    startup_done = false;
+                    let guard = lock_mutex(&store.wake.0);
+                    let _guard = store.wake.1.wait_while(guard, |seq| {
+                        *seq == observed
+                            && !store.stop.load(Ordering::Acquire)
+                            && !shutdown::is_system_shutting_down()
+                    });
+                    continue;
+                }
+
+                if let Some(backend) = build_exit_guard_backend(&app) {
+                    let now = diagnostics::now_ms();
+                    let mut events = Vec::new();
+                    if !startup_done {
+                        startup_done = true;
+                        let mut eng = lock_mutex(&store.engine);
+                        events.extend(eng.on_startup(&backend, now, &cancel));
+                    }
+                    let changes: Vec<(String, String)> = {
+                        let mut q = lock_mutex(&store.pending_node_changes);
+                        std::mem::take(&mut *q)
+                    };
+                    for (group, node) in changes {
+                        let mut eng = lock_mutex(&store.engine);
+                        events.extend(eng.on_node_changed(&group, &node, &backend, diagnostics::now_ms(), &cancel));
+                    }
+                    if !has_pending_change {
+                        let mut eng = lock_mutex(&store.engine);
+                        events.extend(eng.run_due_checks(&backend, diagnostics::now_ms(), &cancel));
+                    }
+                    if !events.is_empty() {
+                        dispatch_exit_guard_notifications(&app, desktop_notifs, &events);
+                        let _ = app.emit("exit-guard-changed", exit_guard_view(&app));
+                    }
+                }
+
+                let guard = lock_mutex(&store.wake.0);
+                let _guard = store.wake.1.wait_timeout_while(
+                    guard,
+                    std::time::Duration::from_secs(10),
+                    |seq| {
+                        *seq == observed
+                            && !store.stop.load(Ordering::Acquire)
+                            && !shutdown::is_system_shutting_down()
+                    },
+                );
+            }
+        })
+        .ok();
+}
+
+fn sync_windows_inbound_firewall_best_effort(
+    app: &AppHandle,
+) -> Result<win_firewall::FirewallSyncResult, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let (edition, settings, effective_mixed_port, lan_narrowed, program) =
+            with_profile(app, |session| {
+                let snap = session.book.snapshot();
+                let mixed = snap
+                    .mixed_port
+                    .and_then(|p| u16::try_from(p).ok())
+                    .unwrap_or(7890);
+                let prog = match session.book.engine() {
+                    Engine::Rust => rust_kernel_path(app),
+                    Engine::Mihomo => engine_paths(app).0,
+                };
+                (
+                    session.book.engine(),
+                    snap.settings,
+                    mixed,
+                    snap.lan_guard_narrowed,
+                    prog,
+                )
+            });
+        let detection = wsl::detect_wsl();
+        takeover::windows_runtime::sync_inbound_firewall(
+            edition,
+            &settings,
+            effective_mixed_port,
+            lan_narrowed,
+            &detection,
+            program,
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        Ok(win_firewall::FirewallSyncResult {
+            supported: false,
+            backend: "unsupported".to_string(),
+            ..Default::default()
+        })
+    }
+}
+
+fn sync_windows_persistent_kill_switch_best_effort(
+    app: &AppHandle,
+) -> Result<win_service::PersistentKillSwitchStatus, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let (settings, available_targets, running, kernel_exe, tun_iface) =
+            with_profile(app, |session| {
+                let snap = session.book.snapshot();
+                let mut targets = std::collections::BTreeSet::new();
+                for group in &snap.node_catalog {
+                    targets.insert(group.name.clone());
+                    for node in &group.nodes {
+                        targets.insert(node.name.clone());
+                    }
+                }
+                let kernel_exe = match session.book.engine() {
+                    Engine::Rust => rust_kernel_path(app),
+                    Engine::Mihomo => engine_paths(app).0,
+                };
+                (
+                    snap.settings,
+                    targets,
+                    session.runtime.running(),
+                    kernel_exe,
+                    session.book.tun_device(),
+                )
+            });
+        let ctx = wifi_scene::probe_network_context();
+        let default_gw = ctx.ipv4_gateways.into_iter().next();
+        let targets_opt = (!available_targets.is_empty()).then_some(&available_targets);
+        takeover::windows_runtime::sync_persistent_kill_switch(
+            &settings,
+            targets_opt,
+            running,
+            kernel_exe,
+            None,
+            tun_iface,
+            default_gw,
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        win_service::persistent_kill_switch_status()
+    }
+}
+
+// --- R3: App Routing Commands ---
+
+#[tauri::command(async)]
+fn get_app_routing(app: AppHandle) -> AppRoutingView {
+    with_profile(&app, |session| {
+        let snap = session.book.snapshot();
+        AppRoutingView {
+            config: snap.settings.app_routing,
+            presets: app_rules::builtin_split_lane_presets(),
+            degradations: snap.app_rule_degradations,
+            engine: snap.engine,
+        }
+    })
+}
+
+#[tauri::command(async)]
+fn set_app_routing(
+    app: AppHandle,
+    config: app_rules::AppRoutingConfig,
+) -> Result<ProfileSnapshot, String> {
+    let snapshot = with_session_result(&app, |session| {
+        let ProfileSession {
+            book,
+            runtime,
+            proxy,
+            tun,
+            vpn,
+        } = session;
+        book.set_app_routing(config, runtime, proxy, tun, vpn)
+    })?;
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
+    refresh_tray(&app, &snapshot);
+    notify_sync_local_change(&app);
+    let _ = app.emit("profile-changed", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command(async)]
+fn resolve_app_file(
+    app: AppHandle,
+    path: String,
+) -> Result<takeover::desktop_process::ResolvedAppTarget, String> {
+    let (mihomo, rust) = engine_paths(&app);
+    let mut extra: Vec<&std::path::Path> = Vec::new();
+    if let Some(ref p) = mihomo {
+        extra.push(p.as_path());
+    }
+    if let Some(ref p) = rust {
+        extra.push(p.as_path());
+    }
+    takeover::desktop_process::resolve_app_file(std::path::Path::new(path.trim()), &extra)
+}
+
+#[tauri::command(async)]
+fn app_rule_degradations(app: AppHandle) -> Vec<app_rules::AppRuleDegradation> {
+    with_profile(&app, |session| session.book.app_rule_degradations())
+}
+
+// --- R4 & R5: Custom Local Inbounds, WSL 2 Proxy & Windows Firewall Commands ---
+
+#[tauri::command(async)]
+fn get_custom_inbounds(app: AppHandle) -> Vec<inbounds::CustomInbound> {
+    with_profile(&app, |session| session.book.snapshot().settings.custom_inbounds)
+}
+
+#[tauri::command(async)]
+fn set_custom_inbounds(
+    app: AppHandle,
+    inbounds: Vec<inbounds::CustomInbound>,
+) -> Result<ProfileSnapshot, String> {
+    let snapshot = with_session_result(&app, |session| {
+        let ProfileSession {
+            book,
+            runtime,
+            proxy,
+            tun,
+            vpn,
+        } = session;
+        book.set_custom_inbounds(inbounds, runtime, proxy, tun, vpn)
+    })?;
+    let _ = sync_windows_inbound_firewall_best_effort(&app);
+    refresh_tray(&app, &snapshot);
+    notify_sync_local_change(&app);
+    let _ = app.emit("profile-changed", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command(async)]
+fn get_wsl_proxy(app: AppHandle) -> inbounds::WslInboundConfig {
+    with_profile(&app, |session| session.book.snapshot().settings.wsl_proxy)
+}
+
+#[tauri::command(async)]
+fn set_wsl_proxy(
+    app: AppHandle,
+    config: inbounds::WslInboundConfig,
+) -> Result<ProfileSnapshot, String> {
+    let detection = wsl::detect_wsl();
+    let listen_addrs = if detection.listen_addresses.is_empty() {
+        None
+    } else {
+        Some(detection.listen_addresses.clone())
+    };
+    let snapshot = with_session_result(&app, |session| {
+        let ProfileSession {
+            book,
+            runtime,
+            proxy,
+            tun,
+            vpn,
+        } = session;
+        book.set_wsl_proxy(config, listen_addrs, runtime, proxy, tun, vpn)
+    })?;
+    let _ = sync_windows_inbound_firewall_best_effort(&app);
+    refresh_tray(&app, &snapshot);
+    notify_sync_local_change(&app);
+    let _ = app.emit("profile-changed", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command(async)]
+fn wsl_proxy_status(app: AppHandle) -> wsl::WslStatus {
+    let (wsl_cfg, connected) = with_profile(&app, |session| {
+        let snap = session.book.snapshot();
+        (snap.settings.wsl_proxy, snap.connected && snap.kernel_running)
+    });
+    let cfg = wsl::WslProxyConfig {
+        enabled: wsl_cfg.enabled,
+        port: wsl_cfg.port,
+        target_type: wsl_cfg.target_type,
+        target: wsl_cfg.target,
+        bypass_lan: wsl_cfg.bypass_lan,
+        udp: wsl_cfg.udp,
+        fail_closed: wsl_cfg.fail_closed,
+    }
+    .normalized();
+    let detection = wsl::detect_wsl();
+    let fw_synced = if cfg.enabled && detection.supported && !detection.firewall_subnets.is_empty() {
+        detect_inbound_firewall_drift(app)
+            .map(|r| r.in_sync)
+            .unwrap_or(false)
+    } else {
+        true
+    };
+    wsl::build_status(&cfg, detection, connected && cfg.enabled, fw_synced)
+}
+
+#[tauri::command(async)]
+fn sync_inbound_firewall(app: AppHandle) -> Result<win_firewall::FirewallSyncResult, String> {
+    sync_windows_inbound_firewall_best_effort(&app)
+}
+
+#[tauri::command(async)]
+fn detect_inbound_firewall_drift(
+    app: AppHandle,
+) -> Result<win_firewall::FirewallDriftReport, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let (edition, settings, effective_mixed_port, lan_narrowed, program) =
+            with_profile(&app, |session| {
+                let snap = session.book.snapshot();
+                let mixed = snap
+                    .mixed_port
+                    .and_then(|p| u16::try_from(p).ok())
+                    .unwrap_or(7890);
+                let prog = match session.book.engine() {
+                    Engine::Rust => rust_kernel_path(&app),
+                    Engine::Mihomo => engine_paths(&app).0,
+                };
+                (
+                    session.book.engine(),
+                    snap.settings,
+                    mixed,
+                    snap.lan_guard_narrowed,
+                    prog,
+                )
+            });
+        let detection = wsl::detect_wsl();
+        takeover::windows_runtime::detect_inbound_firewall_drift(
+            edition,
+            &settings,
+            effective_mixed_port,
+            lan_narrowed,
+            &detection,
+            program,
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        Ok(win_firewall::FirewallDriftReport {
+            supported: false,
+            in_sync: true,
+            ..Default::default()
+        })
+    }
+}
+
+// --- R7: LAN Exposure Guard & Live Network Context Commands ---
+
+#[tauri::command(async)]
+fn get_lan_guard(app: AppHandle) -> LanGuardView {
+    lan_guard_view(&app)
+}
+
+#[tauri::command(async)]
+fn set_lan_guard(
+    app: AppHandle,
+    settings: shell::LanGuardSettings,
+) -> Result<LanGuardView, String> {
+    let normalized = settings.normalized();
+    let updated_shell = {
+        let store = app.state::<Store>();
+        let mut state = lock(&store.state);
+        state.lan_guard = normalized.clone();
+        persist(&app, &state);
+        state.clone()
+    };
+    if let Some(lan_store) = app.try_state::<LanGuardStore>() {
+        let transition = lock_mutex(&lan_store.machine).update_settings(normalized);
+        if transition.changed {
+            apply_lan_guard_narrowed(&app, transition.now_narrowed);
+        }
+    }
+    let view = lan_guard_view(&app);
+    let _ = app.emit("lan-guard-changed", &view);
+    let _ = app.emit("shell-changed", ShellInfo::of(&updated_shell));
+    notify_sync_local_change(&app);
+    Ok(view)
+}
+
+#[tauri::command(async)]
+fn network_context() -> wifi_scene::NetworkContext {
+    wifi_scene::probe_network_context()
+}
+
+// --- R8: Windows Persistent WFP Kill Switch & Emergency Unlock All ---
+
+#[tauri::command(async)]
+fn persistent_kill_switch_status() -> Result<win_service::PersistentKillSwitchStatus, String> {
+    win_service::persistent_kill_switch_status()
+}
+
+#[tauri::command(async)]
+fn sync_persistent_kill_switch(
+    app: AppHandle,
+) -> Result<win_service::PersistentKillSwitchStatus, String> {
+    sync_windows_persistent_kill_switch_best_effort(&app)
+}
+
+#[tauri::command(async)]
+fn emergency_unlock_all(app: AppHandle) -> Result<win_service::UnlockAllReport, String> {
+    let mut dirs = Vec::new();
+    if let Ok(d) = app.path().app_config_dir() {
+        dirs.push(d);
+    }
+    if let Ok(d) = app.path().app_data_dir() {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    if let Ok(d) = profiles_dir(&app) {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    let report = match win_service::unlock_all(&dirs) {
+        Ok(r) => r,
+        Err(_) => {
+            // Even when the Windows service is unavailable or on non-Windows,
+            // perform the persisted state reset so the user is never trapped.
+            let mut fallback = win_service::reset_persisted_state_for_unlock_all(&dirs);
+            win_service::finalize_unlock_all_messages(&mut fallback);
+            fallback
+        }
+    };
+
+    // Synchronize live in-memory settings (disable persistent KS, disable Block app rules,
+    // reset DefaultAppPolicy::Block -> Direct, disable wifi_scene; preserve lan_guard!).
+    let snapshot = with_session(&app, |session| {
+        let ProfileSession {
+            book,
+            runtime,
+            proxy,
+            tun,
+            vpn,
+        } = session;
+        let mut settings = book.snapshot().settings;
+        settings.persistent_kill_switch = false;
+        settings.kill_switch = false;
+        for rule in &mut settings.app_routing.rules {
+            if rule.action == app_rules::AppRuleAction::Block {
+                rule.enabled = false;
+            }
+            rule.kill_switch = false;
+        }
+        if settings.app_routing.default_policy == app_rules::DefaultAppPolicy::Block {
+            settings.app_routing.default_policy = app_rules::DefaultAppPolicy::Direct;
+        }
+        let _ = book.restore_network(runtime, proxy, tun, vpn);
+        book.save_settings(settings, runtime, proxy, tun, vpn)
+    });
+
+    // Disable wifi_scene automation while preserving lan_guard (R8).
+    let updated_shell = {
+        let store = app.state::<Store>();
+        let mut state = lock(&store.state);
+        state.wifi_scene.enabled = false;
+        persist(&app, &state);
+        state.clone()
+    };
+    if let Some(wifi_store) = app.try_state::<WifiSceneStore>() {
+        let scene_state = current_scene_state(&app);
+        let status = {
+            let mut rt = lock_mutex(&wifi_store.runtime);
+            let _ = rt
+                .machine
+                .update_settings_state(updated_shell.wifi_scene.clone(), &scene_state);
+            rt.machine.status()
+        };
+        let _ = app.emit("wifi-scene-changed", status);
+    }
+    refresh_tray(&app, &snapshot);
+    let _ = app.emit("profile-changed", &snapshot);
+    let _ = app.emit("shell-changed", ShellInfo::of(&updated_shell));
+    Ok(report)
+}
+
+// --- R9: AI & Exit Risk Guard + Desktop Native Notifications ---
+
+#[tauri::command(async)]
+fn exit_guard_status(app: AppHandle) -> ExitGuardView {
+    exit_guard_view(&app)
+}
+
+#[tauri::command(async)]
+fn set_exit_guard_config(
+    app: AppHandle,
+    config: exit_guard::ExitGuardConfig,
+) -> Result<ExitGuardView, String> {
+    let store = app
+        .try_state::<ExitGuardStore>()
+        .ok_or_else(|| "Exit Guard 未初始化".to_string())?;
+    let normalized = config.normalized();
+    exit_guard::save_config(&store.path, &normalized)?;
+    let backend = build_exit_guard_backend(&app);
+    {
+        let mut eng = lock_mutex(&store.engine);
+        eng.update_config(
+            normalized,
+            backend.as_ref().map(|b| b as &dyn exit_guard::ExitGuardBackend),
+        );
+    }
+    store.wake_worker();
+    let view = exit_guard_view(&app);
+    let _ = app.emit("exit-guard-changed", &view);
+    notify_sync_local_change(&app);
+    Ok(view)
+}
+
+#[tauri::command(async)]
+fn exit_guard_check_now(
+    app: AppHandle,
+    rule_id: Option<String>,
+) -> Result<ExitGuardView, String> {
+    let store = app
+        .try_state::<ExitGuardStore>()
+        .ok_or_else(|| "Exit Guard 未初始化".to_string())?;
+    let backend = build_exit_guard_backend(&app)
+        .ok_or_else(|| "代理内核未运行，无法执行出口风控检查".to_string())?;
+    let cancel = AtomicBool::new(false);
+    let now = diagnostics::now_ms();
+    let (desktop_notifs, events) = {
+        let mut eng = lock_mutex(&store.engine);
+        let notifs = eng.config().desktop_notifications;
+        let mut events = Vec::new();
+        if let Some(id) = rule_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let outcome = eng.check_rule(id, &backend, now, true, &cancel)?;
+            if let Some(ev) = outcome.event {
+                events.push(ev);
+            }
+        } else {
+            let ids: Vec<String> = eng
+                .config()
+                .rules
+                .iter()
+                .filter(|r| r.enabled)
+                .map(|r| r.id.clone())
+                .collect();
+            for id in ids {
+                if let Ok(outcome) = eng.check_rule(&id, &backend, diagnostics::now_ms(), true, &cancel) {
+                    if let Some(ev) = outcome.event {
+                        events.push(ev);
+                    }
+                }
+            }
+        }
+        (notifs, events)
+    };
+    dispatch_exit_guard_notifications(&app, desktop_notifs, &events);
+    let view = exit_guard_view(&app);
+    let _ = app.emit("exit-guard-changed", &view);
+    Ok(view)
+}
+
+#[tauri::command(async)]
+fn exit_guard_adopt_baseline(app: AppHandle, rule_id: String) -> Result<ExitGuardView, String> {
+    let store = app
+        .try_state::<ExitGuardStore>()
+        .ok_or_else(|| "Exit Guard 未初始化".to_string())?;
+    let backend = build_exit_guard_backend(&app);
+    let updated_cfg = {
+        let mut eng = lock_mutex(&store.engine);
+        let _ = eng.adopt_current_baseline(
+            rule_id.trim(),
+            backend.as_ref().map(|b| b as &dyn exit_guard::ExitGuardBackend),
+            diagnostics::now_ms(),
+        )?;
+        eng.config().clone()
+    };
+    exit_guard::save_config(&store.path, &updated_cfg)?;
+    let view = exit_guard_view(&app);
+    let _ = app.emit("exit-guard-changed", &view);
+    notify_sync_local_change(&app);
+    Ok(view)
+}
+
+#[tauri::command(async)]
+fn exit_guard_pause(
+    app: AppHandle,
+    rule_id: Option<String>,
+    duration_secs: Option<u64>,
+) -> Result<ExitGuardView, String> {
+    let store = app
+        .try_state::<ExitGuardStore>()
+        .ok_or_else(|| "Exit Guard 未初始化".to_string())?;
+    let backend = build_exit_guard_backend(&app);
+    let dur = duration_secs.unwrap_or(exit_guard::DEFAULT_PAUSE_SECS);
+    {
+        let mut eng = lock_mutex(&store.engine);
+        if let Some(id) = rule_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = eng.pause_rule(
+                id,
+                dur,
+                backend.as_ref().map(|b| b as &dyn exit_guard::ExitGuardBackend),
+                diagnostics::now_ms(),
+            )?;
+        } else {
+            let _ = eng.pause_all(
+                dur,
+                backend.as_ref().map(|b| b as &dyn exit_guard::ExitGuardBackend),
+                diagnostics::now_ms(),
+            );
+        }
+    }
+    let view = exit_guard_view(&app);
+    let _ = app.emit("exit-guard-changed", &view);
+    Ok(view)
+}
+
+#[tauri::command(async)]
+fn exit_guard_resume(app: AppHandle, rule_id: Option<String>) -> Result<ExitGuardView, String> {
+    let store = app
+        .try_state::<ExitGuardStore>()
+        .ok_or_else(|| "Exit Guard 未初始化".to_string())?;
+    {
+        let mut eng = lock_mutex(&store.engine);
+        if let Some(id) = rule_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = eng.resume_rule(id, diagnostics::now_ms())?;
+        } else {
+            eng.resume_all(diagnostics::now_ms());
+        }
+    }
+    store.wake_worker();
+    let view = exit_guard_view(&app);
+    let _ = app.emit("exit-guard-changed", &view);
+    Ok(view)
+}
+
+#[tauri::command(async)]
+fn test_desktop_notification(app: AppHandle) -> Result<(), String> {
+    let notif = exit_guard::ExitGuardEngine::build_test_notification(diagnostics::now_ms());
+    emit_exit_guard_desktop_notification(&app, &notif);
+    Ok(())
+}
+
+// --- R10: Connection Diagnostics & Process Tree Commands ---
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ConnectionDiagnosticsQueryArg {
+    limit: Option<usize>,
+    code: Option<String>,
+    process: Option<String>,
+    inbound: Option<String>,
+    read_only: bool,
+}
+
+#[tauri::command(async)]
+fn connection_diagnostics(
+    app: AppHandle,
+    query: Option<ConnectionDiagnosticsQueryArg>,
+) -> Result<diagnostics::ConnectionDiagnosticsSnapshotView, String> {
+    let endpoint = with_profile(&app, |session| ProfileBook::controller_of(&mut session.runtime));
+    let Some(endpoint) = endpoint else {
+        return Ok(diagnostics::ConnectionDiagnosticsSnapshotView {
+            supported: false,
+            unsupported_reason: Some("kernel_not_running".to_string()),
+            ..Default::default()
+        });
+    };
+    let q = query.unwrap_or_default();
+    let inner = diagnostics::ConnectionDiagnosticsQuery {
+        limit: q.limit,
+        code: q.code,
+        process: q.process,
+        inbound: q.inbound,
+        read_only: q.read_only,
+    };
+    diagnostics::fetch_connection_diagnostics(&endpoint, &inner)
+}
+
+#[tauri::command(async)]
+fn process_tree(
+    app: AppHandle,
+    filter: Option<String>,
+    only_with_connections: Option<bool>,
+) -> Result<diagnostics::ProcessTreeSnapshotView, String> {
+    let endpoint = with_profile(&app, |session| ProfileBook::controller_of(&mut session.runtime));
+    let Some(endpoint) = endpoint else {
+        return Ok(diagnostics::ProcessTreeSnapshotView {
+            supported: false,
+            unsupported_reason: Some("kernel_not_running".to_string()),
+            ..Default::default()
+        });
+    };
+    diagnostics::fetch_process_tree(
+        &endpoint,
+        filter.as_deref(),
+        only_with_connections.unwrap_or(false),
+    )
+}
+
+// --- R12: Sanitized Plaintext Export & Restore Journal Commands ---
+
+#[tauri::command(async)]
+fn export_sanitized_plaintext(app: AppHandle) -> Result<Option<String>, String> {
+    let file = current_backup(&app)?;
+    let text = backup::to_sanitized_plaintext(&file)?;
+    let stamp = backup::utc_stamp(diagnostics::now_ms());
+    let filename = format!("billow-sanitized-{stamp}.json");
+    save_export::save(
+        &app,
+        |folder| {
+            let dest = folder.join(&filename);
+            std::fs::write(&dest, text.as_bytes()).map_err(|e| e.to_string())?;
+            Ok(dest)
+        },
+        i18n::tr(i18n::Key::BackupExportFailed),
+    )
+}
+
+#[tauri::command(async)]
+fn restore_journal_status(app: AppHandle) -> Option<snapshots::RestoreJournal> {
+    with_profile(&app, |session| {
+        session.book.snapshots_store().read_restore_journal()
+    })
+}
+
+// --- R6: CLI Shim Persistence Commands ---
+
+#[tauri::command(async)]
+fn get_cli_shims(app: AppHandle) -> local_ipc::CliShimsConfig {
+    app.try_state::<CliShimsStore>()
+        .map(|s| lock_mutex(&s.config).clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command(async)]
+fn set_cli_shims(
+    app: AppHandle,
+    config: local_ipc::CliShimsConfig,
+) -> Result<local_ipc::CliShimsConfig, String> {
+    let store = app
+        .try_state::<CliShimsStore>()
+        .ok_or_else(|| "CLI Shim 存储未初始化".to_string())?;
+    let normalized = config.normalized();
+    normalized.validate()?;
+    local_ipc::save_cli_shims(&store.path, &normalized)?;
+    *lock_mutex(&store.config) = normalized.clone();
+    let _ = app.emit("cli-shims-changed", &normalized);
+    notify_sync_local_change(&app);
+    Ok(normalized)
+}
+
+// --- R11: MCP Server Commands & Desktop Backend ---
+
+#[tauri::command(async)]
+fn mcp_status(app: AppHandle) -> mcp::McpStatusView {
+    if let Some(store) = app.try_state::<McpStore>() {
+        store.status_view(&app)
+    } else {
+        mcp::McpStatusView {
+            stdio_enabled: true,
+            http_enabled: false,
+            http_running: false,
+            http_listen_addr: format!("127.0.0.1:{}", mcp::DEFAULT_MCP_HTTP_PORT),
+            http_endpoint_url: format!("http://127.0.0.1:{}/mcp", mcp::DEFAULT_MCP_HTTP_PORT),
+            http_port: mcp::DEFAULT_MCP_HTTP_PORT,
+            permission_tier: mcp::McpPermissionTier::Readonly,
+            confirm_timeout_secs: mcp::DEFAULT_CONFIRM_TIMEOUT_SECS,
+            headless: false,
+            has_token: false,
+            token_masked: String::new(),
+            ipc_endpoint: None,
+            tool_count: mcp::tool_catalog().len(),
+            stdio_client_config: mcp::build_stdio_client_config(),
+            http_client_config_masked: mcp::build_http_client_config(
+                mcp::DEFAULT_MCP_HTTP_PORT,
+                "****",
+            ),
+            last_error: None,
+        }
+    }
+}
+
+#[tauri::command(async)]
+fn set_mcp_config(
+    app: AppHandle,
+    config: mcp::McpConfigUpdate,
+) -> Result<mcp::McpStatusView, String> {
+    let store = app
+        .try_state::<McpStore>()
+        .ok_or_else(|| "MCP 服务未初始化".to_string())?;
+    let _ = store.server.update_config(config)?;
+    store.sync_http_listener();
+    let view = store.status_view(&app);
+    let _ = app.emit("mcp-status-changed", &view);
+    notify_sync_local_change(&app);
+    Ok(view)
+}
+
+#[tauri::command(async)]
+fn mcp_reset_token(app: AppHandle) -> Result<mcp::McpTokenResetView, String> {
+    let store = app
+        .try_state::<McpStore>()
+        .ok_or_else(|| "MCP 服务未初始化".to_string())?;
+    let cfg = store.server.reset_token()?;
+    let status = store.status_view(&app);
+    let _ = app.emit("mcp-status-changed", &status);
+    let http_client_config = mcp::build_http_client_config(cfg.http_port, &cfg.bearer_token);
+    Ok(mcp::McpTokenResetView {
+        token_masked: mcp::mask_token(&cfg.bearer_token),
+        http_endpoint_url: format!("http://127.0.0.1:{}/mcp", cfg.http_port),
+        http_client_config,
+        token: cfg.bearer_token,
+        status,
+    })
+}
+
+#[tauri::command(async)]
+fn mcp_audit_logs(app: AppHandle, limit: Option<usize>) -> Vec<mcp::McpAuditEntry> {
+    app.try_state::<McpStore>()
+        .map(|s| s.server.audit_logs(limit.unwrap_or(100)))
+        .unwrap_or_default()
+}
+
+#[tauri::command(async)]
+fn mcp_respond_confirmation(
+    app: AppHandle,
+    request_id: String,
+    approved: bool,
+) -> Result<bool, String> {
+    let store = app
+        .try_state::<McpStore>()
+        .ok_or_else(|| "MCP 服务未初始化".to_string())?;
+    Ok(store.server.confirm_gate().respond(request_id.trim(), approved))
+}
+
+struct DesktopMcpBackend {
+    app: AppHandle,
+}
+
+impl mcp::McpBackend for DesktopMcpBackend {
+    fn server_version(&self) -> String {
+        self.app.package_info().version.to_string()
+    }
+
+    fn call_tool(&self, name: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        let app = &self.app;
+        match name {
+            // --- Tier 1: Readonly ---
+            "billow_get_status" => {
+                let snap = with_profile(app, |s| s.book.snapshot());
+                let lan = lan_guard_view(app);
+                let eg = exit_guard_view(app);
+                Ok(json!({
+                    "connected": snap.connected,
+                    "kernelRunning": snap.kernel_running,
+                    "engine": snap.engine,
+                    "runningEngine": snap.running_engine,
+                    "engineVersion": snap.engine_version,
+                    "mode": snap.mode,
+                    "activeProfileId": snap.active_id,
+                    "systemProxy": snap.system_proxy,
+                    "tun": snap.tun,
+                    "mixedPort": snap.mixed_port,
+                    "lanGuardNarrowed": snap.lan_guard_narrowed,
+                    "lanGuard": lan.status,
+                    "customInboundCount": snap.custom_inbound_summaries.len(),
+                    "wslEnabled": snap.settings.wsl_proxy.enabled,
+                    "exitGuardEnabled": eg.config.enabled,
+                    "exitGuardAlerts": eg.status.banner_alerts.len(),
+                }))
+            }
+            "billow_list_profiles" => {
+                let snap = with_profile(app, |s| s.book.snapshot());
+                let profiles: Vec<serde_json::Value> = snap
+                    .profiles
+                    .into_iter()
+                    .map(|p| {
+                        json!({
+                            "id": p.id,
+                            "name": p.name,
+                            "kind": p.kind,
+                            "active": snap.active_id.as_deref() == Some(p.id.as_str()),
+                            "updatedAt": p.updated_ms,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "activeId": snap.active_id, "profiles": profiles }))
+            }
+            "billow_list_groups" => {
+                let snap = with_profile(app, |s| s.book.snapshot());
+                serde_json::to_value(&snap.node_catalog).map_err(|e| e.to_string())
+            }
+            "billow_list_connections" => {
+                let snap = with_profile(app, |s| s.book.snapshot());
+                let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(200)
+                    .clamp(1, 500) as usize;
+                let mut rows = if query.trim().is_empty() {
+                    snap.connections
+                } else {
+                    diagnostics::filter_connections(&snap.connections, query)
+                };
+                rows.truncate(limit);
+                Ok(json!({ "total": snap.connection_total, "connections": rows }))
+            }
+            "billow_get_process_tree" => {
+                let filter = args.get("filter").and_then(|v| v.as_str()).map(str::to_string);
+                let only = args.get("onlyWithConnections").and_then(|v| v.as_bool());
+                let res = process_tree(app.clone(), filter, only)?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+            "billow_get_connection_diagnostics" => {
+                let query = ConnectionDiagnosticsQueryArg {
+                    limit: args.get("limit").and_then(|v| v.as_u64()).map(|n| n as usize),
+                    code: args.get("code").and_then(|v| v.as_str()).map(str::to_string),
+                    process: args.get("process").and_then(|v| v.as_str()).map(str::to_string),
+                    inbound: args.get("inbound").and_then(|v| v.as_str()).map(str::to_string),
+                    read_only: false,
+                };
+                let res = connection_diagnostics(app.clone(), Some(query))?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+            "billow_list_rules" => {
+                let (rules_snap, visual, app_routing) = with_profile(app, |s| {
+                    let ProfileSession { book, runtime, .. } = s;
+                    let r = book.rules(runtime);
+                    let snap = book.snapshot();
+                    (r, snap.visual_rules, snap.settings.app_routing)
+                });
+                Ok(json!({
+                    "rules": rules_snap,
+                    "visualRules": visual,
+                    "appRouting": app_routing,
+                }))
+            }
+            "billow_get_traffic_stats" => {
+                let today = traffic_history::today();
+                let history = app
+                    .try_state::<TrafficStore>()
+                    .map(|t| t.lock().history.view("7d", None, None, &today));
+                let snap = with_profile(app, |s| s.book.snapshot());
+                Ok(json!({
+                    "upload": snap.upload,
+                    "download": snap.download,
+                    "uploadTotal": snap.upload_total,
+                    "downloadTotal": snap.download_total,
+                    "history": history,
+                }))
+            }
+            "billow_get_logs" => {
+                let snap = with_profile(app, |s| s.book.snapshot());
+                let level = args.get("level").and_then(|v| v.as_str()).unwrap_or("all");
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(200)
+                    .clamp(1, 500) as usize;
+                let mut rows = diagnostics::filter_logs(&snap.logs, level);
+                if rows.len() > limit {
+                    let start = rows.len() - limit;
+                    rows = rows.split_off(start);
+                }
+                Ok(json!({ "logs": rows }))
+            }
+            "billow_list_inbounds" => {
+                let snap = with_profile(app, |s| s.book.snapshot());
+                let sanitized_inbounds: Vec<inbounds::CustomInbound> = snap
+                    .settings
+                    .custom_inbounds
+                    .iter()
+                    .map(inbounds::CustomInbound::sanitized)
+                    .collect();
+                let wsl = wsl_proxy_status(app.clone());
+                Ok(json!({
+                    "lanGuardNarrowed": snap.lan_guard_narrowed,
+                    "customInbounds": sanitized_inbounds,
+                    "summaries": snap.custom_inbound_summaries,
+                    "wsl": wsl,
+                }))
+            }
+            "billow_list_shims" => {
+                let cfg = get_cli_shims(app.clone());
+                serde_json::to_value(cfg).map_err(|e| e.to_string())
+            }
+            "billow_get_exit_guard_status" => {
+                let view = exit_guard_view(app);
+                serde_json::to_value(view).map_err(|e| e.to_string())
+            }
+            "billow_diagnose_dns" => {
+                let target = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing required parameter `name`".to_string())?;
+                let qtype = args
+                    .get("qtype")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("A");
+                let endpoint = with_profile(app, |s| ProfileBook::controller_of(&mut s.runtime));
+                let res = diagnostics::dns_compare_query(
+                    endpoint.as_ref(),
+                    target,
+                    qtype,
+                    None,
+                    std::time::Duration::from_secs(5),
+                );
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+            "billow_diagnose_exit_ip" => {
+                let with_details = args
+                    .get("withDetails")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let mixed = with_profile(app, |s| s.book.snapshot().mixed_port)
+                    .and_then(|p| u16::try_from(p).ok())
+                    .unwrap_or(7890);
+                let proxy = format!("http://127.0.0.1:{mixed}");
+                let mut exit =
+                    diagnostics::query_exit_ip(&proxy, std::time::Duration::from_secs(8))?;
+                if with_details {
+                    let details = diagnostics::query_exit_ip_details(
+                        &proxy,
+                        std::time::Duration::from_secs(6),
+                        &exit.ip,
+                    );
+                    diagnostics::apply_exit_ip_details(&mut exit, details);
+                }
+                serde_json::to_value(exit).map_err(|e| e.to_string())
+            }
+            "billow_diagnose_service_probe" => {
+                let ids: Vec<String> = args
+                    .get("services")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mixed = with_profile(app, |s| s.book.snapshot().mixed_port)
+                    .and_then(|p| u16::try_from(p).ok())
+                    .unwrap_or(7890);
+                let cancel = AtomicBool::new(false);
+                let res = probe::probe_exit_and_services_via_proxy(
+                    &format!("http://127.0.0.1:{mixed}"),
+                    &ids,
+                    false,
+                    &cancel,
+                    std::time::Duration::from_secs(6),
+                    probe::ProbeTimeouts::default(),
+                )?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+            "billow_diagnose_leak_test" => {
+                let (port, platform, dns_hijacked) = with_profile(app, |s| {
+                    let book = &s.book;
+                    (book.connected_mixed_port(), book.leak_platform(), book.dns_hijacked())
+                });
+                let Some(port) = port else {
+                    return Err("代理未连接，无法执行泄漏检测".to_string());
+                };
+                let cancel = Arc::new(AtomicBool::new(false));
+                let res = probe::leak_test_with_runner(
+                    format!("http://127.0.0.1:{port}"),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                    platform,
+                    dns_hijacked,
+                    None,
+                    None,
+                    &cancel,
+                    |proxy, _| probe::exit_ip_until_cancelled(proxy, &cancel),
+                    probe::leak_test_streaming_default,
+                    |_| {},
+                );
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+            "billow_match_rule" => {
+                let host = args
+                    .get("host")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing required parameter `host`".to_string())?;
+                let input = diagnostics::RuleMatchInput {
+                    target: host.to_string(),
+                    dst_port: args.get("port").and_then(|v| v.as_u64()).map(|p| p as u16),
+                    network: Some(
+                        args.get("network")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tcp")
+                            .to_string(),
+                    ),
+                    process: args
+                        .get("process")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    ..Default::default()
+                };
+                let res = with_profile(app, |s| {
+                    let ProfileSession { book, runtime, .. } = s;
+                    let rules = book.rules(runtime);
+                    let yaml = book.effective_config().unwrap_or_default();
+                    let home = runtime.provider_home();
+                    diagnostics::match_rules(&rules.rules, &yaml, home.as_deref(), &input, book.engine())
+                })?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+            // --- Tier 2: Controlled Write ---
+            "billow_select_node" => {
+                let group = args
+                    .get("group")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing required parameter `group`".to_string())?;
+                let node = args
+                    .get("node")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing required parameter `node`".to_string())?;
+                let snap = select_profile_node(app.clone(), group.to_string(), node.to_string());
+                let _ = app.emit("profile-changed", &snap);
+                Ok(json!({ "ok": true, "group": group, "node": node }))
+            }
+            "billow_set_mode" => {
+                let mode = args
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing required parameter `mode`".to_string())?;
+                if !matches!(mode, "rule" | "global" | "direct") {
+                    return Err(format!("invalid outbound mode: {mode}"));
+                }
+                let snap = apply_outbound_mode(app, mode);
+                refresh_tray(app, &snap);
+                let _ = app.emit("profile-changed", &snap);
+                Ok(json!({ "ok": true, "mode": snap.mode }))
+            }
+            "billow_test_group" => {
+                let snap = if let Some(group) = args.get("group").and_then(|v| v.as_str()) {
+                    run_node_test(app, profile::NodeTestScope::Group(group))
+                } else {
+                    run_node_test(app, profile::NodeTestScope::All)
+                };
+                let _ = app.emit("profile-changed", &snap);
+                Ok(json!({ "ok": true, "groups": snap.node_catalog.len() }))
+            }
+            "billow_save_visual_rules" => {
+                let rules: Vec<visual_rules::VisualRule> = serde_json::from_value(
+                    args.get("rules")
+                        .cloned()
+                        .ok_or_else(|| "missing required parameter `rules`".to_string())?,
+                )
+                .map_err(|e| format!("invalid visual rules: {e}"))?;
+                let snap = with_session_result(app, |s| {
+                    let ProfileSession { book, runtime, .. } = s;
+                    book.save_visual_rules(rules, runtime)
+                })?;
+                let _ = app.emit("profile-changed", &snap);
+                notify_sync_local_change(app);
+                Ok(json!({ "ok": true, "count": snap.visual_rules.rules.len() }))
+            }
+            "billow_save_app_routing" => {
+                let cfg: app_rules::AppRoutingConfig = serde_json::from_value(
+                    args.get("config")
+                        .cloned()
+                        .ok_or_else(|| "missing required parameter `config`".to_string())?,
+                )
+                .map_err(|e| format!("invalid app routing config: {e}"))?;
+                let snap = set_app_routing(app.clone(), cfg)?;
+                Ok(json!({ "ok": true, "ruleCount": snap.settings.app_routing.rules.len() }))
+            }
+            "billow_manage_shim" => {
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing required parameter `action`".to_string())?;
+                let mut cfg = get_cli_shims(app.clone());
+                match action {
+                    "save" => {
+                        let entry: local_ipc::CliShimEntry = serde_json::from_value(
+                            args.get("entry")
+                                .cloned()
+                                .ok_or_else(|| "missing required parameter `entry`".to_string())?,
+                        )
+                        .map_err(|e| format!("invalid shim entry: {e}"))?;
+                        let entry = entry.normalized();
+                        entry.validate()?;
+                        if let Some(slot) = cfg
+                            .shims
+                            .iter_mut()
+                            .find(|s| s.name.eq_ignore_ascii_case(&entry.name))
+                        {
+                            *slot = entry;
+                        } else {
+                            cfg.shims.push(entry);
+                        }
+                    }
+                    "remove" => {
+                        let target = args
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| "missing `name`".to_string())?;
+                        cfg.shims.retain(|s| !s.name.eq_ignore_ascii_case(target));
+                    }
+                    "enable" | "disable" => {
+                        let target = args
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| "missing `name`".to_string())?;
+                        let slot = cfg
+                            .shims
+                            .iter_mut()
+                            .find(|s| s.name.eq_ignore_ascii_case(target))
+                            .ok_or_else(|| format!("shim not found: {target}"))?;
+                        slot.enabled = action == "enable";
+                    }
+                    other => return Err(format!("unsupported shim action: {other}")),
+                }
+                let saved = set_cli_shims(app.clone(), cfg)?;
+                serde_json::to_value(saved).map_err(|e| e.to_string())
+            }
+            "billow_refresh_profile" => {
+                let id = args
+                    .get("profileId")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .or_else(|| with_profile(app, |s| s.book.active_profile().map(|(id, _)| id)))
+                    .ok_or_else(|| "没有可刷新的配置".to_string())?;
+                refresh_one(app, &subscription_client(app), &id);
+                let snap = with_profile(app, |s| s.book.snapshot());
+                let _ = app.emit("profile-changed", &snap);
+                Ok(json!({ "ok": snap.failure.is_none(), "profileId": id, "failure": snap.failure }))
+            }
+            "billow_exit_guard_pause" => {
+                let rule_id = args.get("ruleId").and_then(|v| v.as_str()).map(str::to_string);
+                let dur = args.get("durationSecs").and_then(|v| v.as_u64());
+                let view = exit_guard_pause(app.clone(), rule_id, dur)?;
+                serde_json::to_value(view).map_err(|e| e.to_string())
+            }
+            "billow_exit_guard_resume" => {
+                let rule_id = args.get("ruleId").and_then(|v| v.as_str()).map(str::to_string);
+                let view = exit_guard_resume(app.clone(), rule_id)?;
+                serde_json::to_value(view).map_err(|e| e.to_string())
+            }
+            "billow_exit_guard_adopt_baseline" => {
+                let rule_id = args
+                    .get("ruleId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing required parameter `ruleId`".to_string())?;
+                let view = exit_guard_adopt_baseline(app.clone(), rule_id.to_string())?;
+                serde_json::to_value(view).map_err(|e| e.to_string())
+            }
+            "billow_close_connections" => {
+                let id = args.get("id").and_then(|v| v.as_str());
+                let snap = with_session(app, |s| {
+                    let ProfileSession { book, runtime, .. } = s;
+                    book.close_connections(id, runtime)
+                });
+                let _ = app.emit("profile-changed", &snap);
+                Ok(json!({ "ok": true, "remaining": snap.connection_total }))
+            }
+            // --- Tier 3: Full Ops (Interactive Confirmation Verified by McpServer) ---
+            "billow_import_profile" => {
+                let url = args.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                let name = args.get("name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                let content = args.get("content").and_then(|v| v.as_str());
+                let snap = if let Some(url) = url {
+                    with_profile(app, |s| s.book.add_subscription_named(url, name))
+                } else if let Some(content) = content {
+                    with_profile(app, |s| s.book.add_local(name.unwrap_or("MCP Import"), content))
+                } else {
+                    return Err("需要提供 `url` 或 `content` 参数".to_string());
+                };
+                if let Some(err) = snap.input_error.clone() {
+                    return Err(err);
+                }
+                let _ = app.emit("profile-changed", &snap);
+                notify_sync_local_change(app);
+                Ok(json!({ "ok": true, "profileCount": snap.profiles.len() }))
+            }
+            "billow_delete_profile" => {
+                let id = args
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing required parameter `id`".to_string())?;
+                let snap = delete_profile(app.clone(), id.to_string());
+                let _ = app.emit("profile-changed", &snap);
+                Ok(json!({ "ok": true, "profileCount": snap.profiles.len() }))
+            }
+            "billow_switch_profile" => {
+                let target = args
+                    .get("target")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing required parameter `target`".to_string())?;
+                let resolved_id = resolve_profile_id_by_name_or_id(app, target)?;
+                let client = subscription_client(app);
+                let snap = with_session(app, |s| {
+                    let ProfileSession { book, runtime, .. } = s;
+                    book.enable(&resolved_id, &client, runtime)
+                });
+                refresh_tray(app, &snap);
+                let _ = app.emit("profile-changed", &snap);
+                notify_sync_local_change(app);
+                Ok(json!({ "ok": snap.failure.is_none(), "activeId": snap.active_id, "failure": snap.failure }))
+            }
+            "billow_set_system_proxy" => {
+                let enabled = args
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| "missing required parameter `enabled`".to_string())?;
+                let snap = set_system_proxy(app.clone(), enabled);
+                let _ = app.emit("profile-changed", &snap);
+                Ok(json!({ "ok": true, "systemProxy": snap.system_proxy }))
+            }
+            "billow_set_tun" => {
+                let enabled = args
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| "missing required parameter `enabled`".to_string())?;
+                let snap = set_tun_enabled(app.clone(), enabled)?;
+                let _ = app.emit("profile-changed", &snap);
+                Ok(json!({ "ok": snap.failure.is_none(), "tun": snap.tun, "failure": snap.failure }))
+            }
+            "billow_set_allow_lan" => {
+                let enabled = args
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| "missing required parameter `enabled`".to_string())?;
+                let snap = with_session(app, |s| {
+                    let ProfileSession {
+                        book,
+                        runtime,
+                        proxy,
+                        tun,
+                        vpn,
+                    } = s;
+                    let mut next = book.snapshot().settings;
+                    next.allow_lan = Some(enabled);
+                    book.save_settings(next, runtime, proxy, tun, vpn)
+                });
+                let _ = sync_windows_inbound_firewall_best_effort(app);
+                refresh_tray(app, &snap);
+                let _ = app.emit("profile-changed", &snap);
+                Ok(json!({ "ok": true, "allowLan": snap.settings.allow_lan, "lanGuardNarrowed": snap.lan_guard_narrowed }))
+            }
+            "billow_set_kill_switch" => {
+                let enabled = args
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| "missing required parameter `enabled`".to_string())?;
+                let allow_lan = args.get("allowLan").and_then(|v| v.as_bool());
+                let snap = set_kill_switch(app.clone(), enabled, allow_lan)?;
+                let _ = app.emit("profile-changed", &snap);
+                Ok(json!({ "ok": true, "killSwitch": snap.settings.kill_switch }))
+            }
+            "billow_save_custom_inbounds" => {
+                let list: Vec<inbounds::CustomInbound> = serde_json::from_value(
+                    args.get("inbounds")
+                        .cloned()
+                        .ok_or_else(|| "missing required parameter `inbounds`".to_string())?,
+                )
+                .map_err(|e| format!("invalid custom inbounds: {e}"))?;
+                let snap = set_custom_inbounds(app.clone(), list)?;
+                Ok(json!({ "ok": true, "count": snap.settings.custom_inbounds.len() }))
+            }
+            "billow_set_wsl_proxy" => {
+                let cfg: inbounds::WslInboundConfig = serde_json::from_value(
+                    args.get("config")
+                        .cloned()
+                        .ok_or_else(|| "missing required parameter `config`".to_string())?,
+                )
+                .map_err(|e| format!("invalid wsl proxy config: {e}"))?;
+                let snap = set_wsl_proxy(app.clone(), cfg)?;
+                Ok(json!({ "ok": true, "wslEnabled": snap.settings.wsl_proxy.enabled }))
+            }
+            other => Err(format!("Unsupported MCP tool: {other}")),
+        }
+    }
+}
+
+fn resolve_profile_id_by_name_or_id(app: &AppHandle, target: &str) -> Result<String, String> {
+    let q = target.trim();
+    if q.is_empty() {
+        return Err("配置名称或 ID 不能为空".to_string());
+    }
+    let snap = with_profile(app, |s| s.book.snapshot());
+    if let Some(p) = snap.profiles.iter().find(|p| p.id == q) {
+        return Ok(p.id.clone());
+    }
+    if let Some(p) = snap
+        .profiles
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(q))
+    {
+        return Ok(p.id.clone());
+    }
+    Err(format!("未找到名称或 ID 为「{q}」的配置"))
+}
+
+fn post_kernel_session_json(
+    endpoint: &nodes::ControllerEndpoint,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let url = format!("http://{}:{}{}", endpoint.host, endpoint.port, path);
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(5))
+        .build();
+    let res = match method {
+        "POST" => {
+            let mut req = agent.post(&url);
+            if !endpoint.secret.trim().is_empty() {
+                req = req.set("Authorization", &format!("Bearer {}", endpoint.secret.trim()));
+            }
+            let payload = body
+                .map(|b| serde_json::to_string(b).unwrap_or_else(|_| "{}".to_string()))
+                .unwrap_or_else(|| "{}".to_string());
+            req.set("Content-Type", "application/json")
+                .send_string(&payload)
+        }
+        "DELETE" => {
+            let mut req = agent.delete(&url);
+            if !endpoint.secret.trim().is_empty() {
+                req = req.set("Authorization", &format!("Bearer {}", endpoint.secret.trim()));
+            }
+            req.call()
+        }
+        _ => return Err(format!("unsupported method {method}")),
+    };
+    let resp = res.map_err(|e| format!("内核会话接口调用失败：{e}"))?;
+    let text = resp
+        .into_string()
+        .map_err(|e| format!("读取内核会话响应失败：{e}"))?;
+    serde_json::from_str(&text).or_else(|_| Ok(serde_json::json!({ "ok": true, "raw": text })))
+}
+
+fn dispatch_local_ipc_request(app: &AppHandle, raw: &str) -> Option<String> {
+    use serde_json::{Value, json};
+    let parsed: Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(err) => {
+            return Some(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {err}") }
+                })
+                .to_string(),
+            );
+        }
+    };
+    let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+    if !method.starts_with("billow.") {
+        // Forward MCP JSON-RPC 2.0 traffic directly to McpServer (`stdio` transport).
+        let mcp_store = app.try_state::<McpStore>()?;
+        return mcp_store
+            .server
+            .handle_jsonrpc_value(parsed, "stdio", "billow-cli-mcp")
+            .map(|v| v.to_string());
+    }
+    let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+    let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let res: Result<Value, String> = match method {
+        "billow.ping" => Ok(json!({ "ok": true, "version": app.package_info().version.to_string() })),
+        "billow.status" => {
+            let snap = with_profile(app, |s| s.book.snapshot());
+            Ok(json!({
+                "connected": snap.connected,
+                "kernelRunning": snap.kernel_running,
+                "engine": snap.engine,
+                "runningEngine": snap.running_engine,
+                "mode": snap.mode,
+                "activeProfileId": snap.active_id,
+                "tun": snap.tun,
+                "systemProxy": snap.system_proxy,
+                "mixedPort": snap.mixed_port,
+                "lanGuardNarrowed": snap.lan_guard_narrowed,
+            }))
+        }
+        "billow.mode" => {
+            if let Some(mode) = params.get("mode").and_then(Value::as_str) {
+                if !matches!(mode, "rule" | "global" | "direct") {
+                    Err(format!("invalid mode: {mode}"))
+                } else {
+                    let snap = apply_outbound_mode(app, mode);
+                    refresh_tray(app, &snap);
+                    let _ = app.emit("profile-changed", &snap);
+                    Ok(json!({ "mode": snap.mode }))
+                }
+            } else {
+                let snap = with_profile(app, |s| s.book.snapshot());
+                Ok(json!({ "mode": snap.mode }))
+            }
+        }
+        "billow.profile.list" => {
+            let snap = with_profile(app, |s| s.book.snapshot());
+            let items: Vec<Value> = snap
+                .profiles
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "id": p.id,
+                        "name": p.name,
+                        "kind": p.kind,
+                        "active": snap.active_id.as_deref() == Some(p.id.as_str()),
+                        "updatedAt": p.updated_ms,
+                    })
+                })
+                .collect();
+            Ok(json!({ "activeId": snap.active_id, "profiles": items }))
+        }
+        "billow.profile.use" => {
+            let target = params
+                .get("target")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing `target`".to_string());
+            target.and_then(|t| {
+                let resolved_id = resolve_profile_id_by_name_or_id(app, t)?;
+                let client = subscription_client(app);
+                let snap = with_session(app, |s| {
+                    let ProfileSession { book, runtime, .. } = s;
+                    book.enable(&resolved_id, &client, runtime)
+                });
+                refresh_tray(app, &snap);
+                let _ = app.emit("profile-changed", &snap);
+                notify_sync_local_change(app);
+                Ok(json!({ "ok": snap.failure.is_none(), "activeId": snap.active_id, "failure": snap.failure }))
+            })
+        }
+        "billow.inbound.list" => {
+            let snap = with_profile(app, |s| s.book.snapshot());
+            Ok(json!({ "inbounds": snap.custom_inbound_summaries }))
+        }
+        "billow.inbound.url" => {
+            let target = params
+                .get("target")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let snap = with_profile(app, |s| s.book.snapshot());
+            if target.is_empty() {
+                let port = snap.mixed_port.unwrap_or(7890);
+                Ok(json!({ "name": "default", "url": format!("http://127.0.0.1:{port}") }))
+            } else if let Some(item) = snap
+                .custom_inbound_summaries
+                .iter()
+                .find(|i| i.id == target || i.name.eq_ignore_ascii_case(target))
+            {
+                Ok(json!({ "id": item.id, "name": item.name, "url": item.proxy_url }))
+            } else {
+                Err(format!("未找到入口「{target}」"))
+            }
+        }
+        "billow.group.list" => {
+            let snap = with_profile(app, |s| s.book.snapshot());
+            let groups: Vec<Value> = snap
+                .node_catalog
+                .into_iter()
+                .map(|g| {
+                    json!({
+                        "name": g.name,
+                        "kind": g.kind,
+                        "now": g.now,
+                        "nodes": g.nodes.into_iter().map(|n| n.name).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            Ok(json!({ "groups": groups }))
+        }
+        "billow.group.use" => {
+            let group = params.get("group").and_then(Value::as_str);
+            let node = params.get("node").and_then(Value::as_str);
+            match (group, node) {
+                (Some(g), Some(n)) => {
+                    let snap = select_profile_node(app.clone(), g.to_string(), n.to_string());
+                    let _ = app.emit("profile-changed", &snap);
+                    Ok(json!({ "ok": true, "group": g, "node": n }))
+                }
+                _ => Err("missing `group` or `node`".to_string()),
+            }
+        }
+        "billow.session.register" => {
+            let strict = params.get("strict").and_then(Value::as_bool).unwrap_or(false);
+            let root_pid = params
+                .get("root_pid")
+                .or_else(|| params.get("rootPid"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            let session_id = params
+                .get("session_id")
+                .or_else(|| params.get("sessionId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("cli-{}-{}", root_pid, diagnostics::now_ms()));
+            let (endpoint, is_rust, tun_active, mixed_port) = with_profile(app, |s| {
+                let snap = s.book.snapshot();
+                (
+                    ProfileBook::controller_of(&mut s.runtime),
+                    s.book.engine() == Engine::Rust && snap.kernel_running,
+                    snap.tun && snap.connected,
+                    snap.mixed_port.unwrap_or(7890),
+                )
+            });
+            if is_rust && tun_active {
+                if let Some(ep) = endpoint {
+                    let mut body = params.clone();
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.insert("session_id".to_string(), json!(session_id));
+                    }
+                    let mut job_created = false;
+                    #[cfg(target_os = "windows")]
+                    if strict && root_pid > 0 {
+                        if win_service::create_session_job(&session_id, root_pid, true).is_ok() {
+                            job_created = true;
+                        }
+                    }
+                    post_kernel_session_json(&ep, "POST", "/billow/sessions", Some(&body)).map(|mut v| {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("mode".to_string(), json!("tun_session"));
+                            obj.insert("session_id".to_string(), json!(session_id));
+                            obj.insert("job_bound".to_string(), json!(job_created));
+                        }
+                        v
+                    })
+                } else {
+                    Err("内核控制器未就绪".to_string())
+                }
+            } else {
+                Ok(json!({
+                    "mode": "env_fallback",
+                    "session_id": session_id,
+                    "proxy_url": format!("http://127.0.0.1:{mixed_port}"),
+                    "socks_url": format!("socks5h://127.0.0.1:{mixed_port}"),
+                    "strict_warning": if strict {
+                        Some("当前未开启 Billow Rust 桌面 TUN，已回落至环境变量代理模式（忽略环境变量的程序无法强制接管）")
+                    } else {
+                        None
+                    }
+                }))
+            }
+        }
+        "billow.session.unregister" => {
+            let session_id = params
+                .get("session_id")
+                .or_else(|| params.get("sessionId"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if session_id.is_empty() {
+                Err("missing `session_id`".to_string())
+            } else {
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = win_service::release_session_job(session_id, false);
+                }
+                let endpoint = with_profile(app, |s| ProfileBook::controller_of(&mut s.runtime));
+                if let Some(ep) = endpoint {
+                    let path = format!("/billow/sessions/{}", diagnostics::encode_path(session_id));
+                    let _ = post_kernel_session_json(&ep, "DELETE", &path, None);
+                }
+                Ok(json!({ "ok": true, "session_id": session_id }))
+            }
+        }
+        "billow.shim.list" => serde_json::to_value(get_cli_shims(app.clone())).map_err(|e| e.to_string()),
+        "billow.shim.save" => serde_json::from_value::<local_ipc::CliShimsConfig>(params)
+            .map_err(|e| format!("invalid shims config: {e}"))
+            .and_then(|cfg| set_cli_shims(app.clone(), cfg))
+            .and_then(|saved| serde_json::to_value(saved).map_err(|e| e.to_string())),
+        other => Err(format!("Unknown local IPC method: {other}")),
+    };
+
+    let response = match res {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err(msg) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": msg } }),
+    };
+    Some(response.to_string())
+}
+
+fn prepare_mcp_and_local_ipc(app: &tauri::App) {
+    let config_path = config_file_path(app.handle(), "mcp-config.json");
+    let audit_path = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("billow-data"))
+        .join("mcp-audit.jsonl");
+    let cfg = mcp::load_or_init_config(&config_path);
+
+    let confirm_gate = Arc::new(mcp::McpConfirmGate::desktop());
+    let emit_handle = app.handle().clone();
+    confirm_gate.set_notifier(Arc::new(move |req| {
+        #[cfg(desktop)]
+        show_main(&emit_handle);
+        let _ = emit_handle.emit("mcp-confirm-request", req);
+    }));
+
+    let backend: Arc<dyn mcp::McpBackend> = Arc::new(DesktopMcpBackend {
+        app: app.handle().clone(),
+    });
+    let server = Arc::new(mcp::McpServer::new(
+        cfg,
+        config_path,
+        audit_path,
+        confirm_gate,
+        backend,
+    ));
+    let mcp_store = McpStore {
+        server,
+        http_handle: Mutex::new(None),
+        last_error: Mutex::new(None),
+    };
+    // Default-OFF: only starts local 127.0.0.1 HTTP server if user explicitly enabled it.
+    mcp_store.sync_http_listener();
+    app.manage(mcp_store);
+
+    #[cfg(desktop)]
+    {
+        let edition = Engine::packaged().unwrap_or(Engine::Rust);
+        let runtime_dir = app.path().app_data_dir().ok();
+        let ipc_handle = local_ipc::default_endpoint(edition, runtime_dir.as_deref())
+            .and_then(|ep| {
+                let handle = app.handle().clone();
+                let handler: local_ipc::IpcRequestHandler =
+                    Arc::new(move |line| dispatch_local_ipc_request(&handle, line));
+                local_ipc::start_server(ep, handler)
+            })
+            .ok();
+        app.manage(LocalIpcStore {
+            handle: Mutex::new(ipc_handle),
+        });
+    }
+    #[cfg(not(desktop))]
+    {
+        app.manage(LocalIpcStore {
+            handle: Mutex::new(None),
+        });
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "windows")]
@@ -10809,7 +13020,42 @@ pub fn run() {
             linux_tun_status,
             authorize_linux_tun,
             provider_detail,
-            geo_files
+            geo_files,
+            get_app_routing,
+            set_app_routing,
+            resolve_app_file,
+            app_rule_degradations,
+            get_custom_inbounds,
+            set_custom_inbounds,
+            get_wsl_proxy,
+            set_wsl_proxy,
+            wsl_proxy_status,
+            sync_inbound_firewall,
+            detect_inbound_firewall_drift,
+            get_lan_guard,
+            set_lan_guard,
+            network_context,
+            persistent_kill_switch_status,
+            sync_persistent_kill_switch,
+            emergency_unlock_all,
+            exit_guard_status,
+            set_exit_guard_config,
+            exit_guard_check_now,
+            exit_guard_adopt_baseline,
+            exit_guard_pause,
+            exit_guard_resume,
+            test_desktop_notification,
+            connection_diagnostics,
+            process_tree,
+            export_sanitized_plaintext,
+            restore_journal_status,
+            get_cli_shims,
+            set_cli_shims,
+            mcp_status,
+            set_mcp_config,
+            mcp_reset_token,
+            mcp_audit_logs,
+            mcp_respond_confirmation
         ])
         .setup(move |app| {
             #[cfg(target_os = "ios")]
@@ -10826,6 +13072,10 @@ pub fn run() {
             android_tile::attach(app)?;
             #[cfg(not(target_os = "android"))]
             prepare_profiles(app);
+            prepare_lan_guard(app);
+            prepare_cli_shims(app);
+            prepare_exit_guard(app);
+            prepare_mcp_and_local_ipc(app);
             prepare_wifi_scene(app);
             #[cfg(not(target_os = "android"))]
             {
@@ -10898,6 +13148,7 @@ pub fn run() {
             #[cfg(not(target_os = "android"))]
             {
                 spawn_kernel_guardian(app.handle().clone());
+                spawn_exit_guard_worker(app.handle().clone());
                 spawn_traffic_recorder(app.handle().clone(), app.state::<TrafficStore>().inner().clone());
             }
             Ok(())
@@ -12512,6 +14763,41 @@ rules:
             "set_webdav_sync_passphrase",
             "trigger_webdav_sync",
             "resolve_webdav_sync_conflict",
+            "get_app_routing",
+            "set_app_routing",
+            "resolve_app_file",
+            "app_rule_degradations",
+            "get_custom_inbounds",
+            "set_custom_inbounds",
+            "get_wsl_proxy",
+            "set_wsl_proxy",
+            "wsl_proxy_status",
+            "sync_inbound_firewall",
+            "detect_inbound_firewall_drift",
+            "get_lan_guard",
+            "set_lan_guard",
+            "network_context",
+            "persistent_kill_switch_status",
+            "sync_persistent_kill_switch",
+            "emergency_unlock_all",
+            "exit_guard_status",
+            "set_exit_guard_config",
+            "exit_guard_check_now",
+            "exit_guard_adopt_baseline",
+            "exit_guard_pause",
+            "exit_guard_resume",
+            "test_desktop_notification",
+            "connection_diagnostics",
+            "process_tree",
+            "export_sanitized_plaintext",
+            "restore_journal_status",
+            "get_cli_shims",
+            "set_cli_shims",
+            "mcp_status",
+            "set_mcp_config",
+            "mcp_reset_token",
+            "mcp_audit_logs",
+            "mcp_respond_confirmation",
         ] {
             assert!(
                 commands.iter().any(|cmd| cmd == required),

@@ -22,3 +22,93 @@ commands.allow = ["set_kernel_channel"]
 identifier = "allow-connect-kernel"
 description = "Enables the connect_kernel command without any pre-configured scope."
 commands.allow = ["connect_kernel"]
+
+[[permission]]
+identifier = "allow-get-custom-inbounds"
+description = "Reads configured custom local proxy inbounds."
+commands.allow = ["get_custom_inbounds"]
+
+[[permission]]
+identifier = "allow-set-custom-inbounds"
+description = "Validates and saves custom local proxy inbounds."
+commands.allow = ["set_custom_inbounds"]
+
+[[permission]]
+identifier = "allow-get-wsl-proxy"
+description = "Reads WSL 2 dedicated proxy channel settings."
+commands.allow = ["get_wsl_proxy"]
+
+[[permission]]
+identifier = "allow-set-wsl-proxy"
+description = "Saves WSL 2 dedicated proxy channel settings."
+commands.allow = ["set_wsl_proxy"]
+
+[[permission]]
+identifier = "allow-wsl-proxy-status"
+description = "Detects WSL 2 network mode, virtual adapter, firewall status, and shell export command."
+commands.allow = ["wsl_proxy_status"]
+
+[[permission]]
+identifier = "allow-sync-inbound-firewall"
+description = "Synchronizes Windows Firewall inbound rules for LAN and WSL proxy listeners."
+commands.allow = ["sync_inbound_firewall"]
+
+[[permission]]
+identifier = "allow-detect-inbound-firewall-drift"
+description = "Detects drift between desired and observed Windows Firewall inbound rules."
+commands.allow = ["detect_inbound_firewall_drift"]
+
+[[permission]]
+identifier = "allow-persistent-kill-switch-status"
+description = "Reads Windows persistent WFP Kill Switch status."
+commands.allow = ["persistent_kill_switch_status"]
+
+[[permission]]
+identifier = "allow-sync-persistent-kill-switch"
+description = "Synchronizes Windows persistent WFP Kill Switch rules."
+commands.allow = ["sync_persistent_kill_switch"]
+
+[[permission]]
+identifier = "allow-emergency-unlock-all"
+description = "Clears all persistent Billow WFP filters and resets blocking policies."
+commands.allow = ["emergency_unlock_all"]
+
+[[permission]]
+identifier = "allow-exit-guard-status"
+description = "Reads AI & Exit Risk Guard configuration, runtime status, and banner alerts."
+commands.allow = ["exit_guard_status"]
+
+[[permission]]
+identifier = "allow-set-exit-guard-config"
+description = "Saves AI & Exit Risk Guard policy configuration."
+commands.allow = ["set_exit_guard_config"]
+
+[[permission]]
+identifier = "allow-exit-guard-check-now"
+description = "Runs an immediate Exit Guard check for one rule or all enabled rules."
+commands.allow = ["exit_guard_check_now"]
+
+[[permission]]
+identifier = "allow-exit-guard-adopt-baseline"
+description = "Adopts the currently observed clean exit IP/country as the new baseline."
+commands.allow = ["exit_guard_adopt_baseline"]
+
+[[permission]]
+identifier = "allow-exit-guard-pause"
+description = "Pauses Exit Guard enforcement temporarily (default 30 minutes)."
+commands.allow = ["exit_guard_pause"]
+
+[[permission]]
+identifier = "allow-exit-guard-resume"
+description = "Resumes paused Exit Guard enforcement."
+commands.allow = ["exit_guard_resume"]
+
+[[permission]]
+identifier = "allow-connection-diagnostics"
+description = "Fetches structured connection anomaly diagnostics and one-click fix suggestions."
+commands.allow = ["connection_diagnostics"]
+
+[[permission]]
+identifier = "allow-process-tree"
+description = "Fetches the bounded process lineage tree snapshot from Billow Rust kernel."
+commands.allow = ["process_tree"]

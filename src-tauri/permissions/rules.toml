@@ -37,3 +37,23 @@ commands.allow = ["save_visual_providers"]
 identifier = "allow-apply-curated-rule-pack"
 description = "Enables the apply_curated_rule_pack command without any pre-configured scope."
 commands.allow = ["apply_curated_rule_pack"]
+
+[[permission]]
+identifier = "allow-get-app-routing"
+description = "Reads per-application fine-grained routing configuration and built-in presets."
+commands.allow = ["get_app_routing"]
+
+[[permission]]
+identifier = "allow-set-app-routing"
+description = "Saves per-application fine-grained routing rules and split-lane exceptions."
+commands.allow = ["set_app_routing"]
+
+[[permission]]
+identifier = "allow-resolve-app-file"
+description = "Resolves .exe, .lnk, .msix, AppExecLink, or directory targets for application routing."
+commands.allow = ["resolve_app_file"]
+
+[[permission]]
+identifier = "allow-app-rule-degradations"
+description = "Lists per-application routing degradation warnings on the active engine."
+commands.allow = ["app_rule_degradations"]

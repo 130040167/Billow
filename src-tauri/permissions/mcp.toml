@@ -1,0 +1,34 @@
+[[permission]]
+identifier = "allow-get-cli-shims"
+description = "Reads persisted CLI command shim configuration."
+commands.allow = ["get_cli_shims"]
+
+[[permission]]
+identifier = "allow-set-cli-shims"
+description = "Saves persisted CLI command shim configuration."
+commands.allow = ["set_cli_shims"]
+
+[[permission]]
+identifier = "allow-mcp-status"
+description = "Reads MCP server status, masked token, and client configuration snippets."
+commands.allow = ["mcp_status"]
+
+[[permission]]
+identifier = "allow-set-mcp-config"
+description = "Updates MCP server transport, permission tier, and confirmation settings."
+commands.allow = ["set_mcp_config"]
+
+[[permission]]
+identifier = "allow-mcp-reset-token"
+description = "Rotates the local MCP Streamable HTTP Bearer Token."
+commands.allow = ["mcp_reset_token"]
+
+[[permission]]
+identifier = "allow-mcp-audit-logs"
+description = "Reads recent redacted MCP audit log entries."
+commands.allow = ["mcp_audit_logs"]
+
+[[permission]]
+identifier = "allow-mcp-respond-confirmation"
+description = "Submits the user's approve/reject decision for a high-risk MCP confirmation modal."
+commands.allow = ["mcp_respond_confirmation"]

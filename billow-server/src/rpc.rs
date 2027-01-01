@@ -26,7 +26,7 @@ use crate::secret_store::{
     SecretBackend, SecretStoreError, SecretStoreStatus, WEBDAV_SYNC_PASSPHRASE_KEY,
 };
 use crate::shell::{
-    HomeLayoutConfig, MAX_WEBSITE_CHECK_TARGETS, ShellBackup, ShellState, WebsiteCheckTarget,
+    HomeLayoutConfig, MAX_WEBSITE_CHECK_TARGETS, ShellState, WebsiteCheckTarget,
     clean_favorite_nodes, clean_home_pinned_groups, clean_website_check_targets, read_shell_state,
     resolve_entry, resolve_language, resolve_palette, resolve_theme, write_shell_state,
 };
@@ -134,6 +134,7 @@ pub struct ServerState {
     exit_ip_cancel: Mutex<Option<Arc<AtomicBool>>>,
     run_seq: AtomicU64,
     events: broadcast::Sender<ServerEvent>,
+    mcp: Mutex<Option<Arc<crate::mcp::ServerMcpHost>>>,
 }
 
 impl ServerState {
@@ -219,7 +220,13 @@ impl ServerState {
             // ids must keep growing across server restarts.
             run_seq: AtomicU64::new(diagnostics::now_ms()),
             events,
+            mcp: Mutex::new(None),
         }
+    }
+
+    pub fn attach_mcp(&self, host: Arc<crate::mcp::ServerMcpHost>) {
+        let mut slot = self.mcp.lock().unwrap_or_else(|p| p.into_inner());
+        *slot = Some(host);
     }
 
     pub fn active_engine_label(&self) -> String {
@@ -504,16 +511,32 @@ impl ServerState {
             s.book.backup_state()
         };
         let shell = self.shell.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        BackupFile {
-            format: backup::FORMAT.to_string(),
-            version: backup::VERSION,
-            app_version: crate::SERVER_VERSION.to_string(),
-            platform: "linux".to_string(),
-            device: backup::device_name(),
-            created_ms: diagnostics::now_ms(),
+        let mcp_prefs = self
+            .mcp
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|h| {
+                let st = h.status_view();
+                Some(json!({
+                    "stdioEnabled": st.stdio_enabled,
+                    "httpEnabled": st.http_enabled,
+                    "httpPort": st.http_port,
+                    "permissionTier": st.permission_tier,
+                    "confirmTimeoutSecs": st.confirm_timeout_secs,
+                }))
+            });
+        backup::compose_with_extensions(
             profiles,
-            shell: ShellBackup::of(&shell),
-        }
+            &shell,
+            crate::SERVER_VERSION,
+            "linux",
+            &backup::device_name(),
+            diagnostics::now_ms(),
+            None,
+            None,
+            mcp_prefs,
+        )
     }
 
     fn webdav_account(&self) -> Result<WebDavAccount, String> {
@@ -2882,6 +2905,127 @@ impl ServerState {
             "exclude_package" | "include_package" | "set_app_rules" => {
                 let snap = self.session.lock().unwrap_or_else(|p| p.into_inner()).book.snapshot();
                 to_json(snap)
+            }
+            // ── R3/R4/R10/R11/R12 applicable headless server commands ────
+            "get_app_routing" => {
+                let s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                let snap = s.book.snapshot();
+                Ok(json!({
+                    "config": snap.settings.app_routing,
+                    "presets": crate::app_rules::builtin_split_lane_presets(),
+                    "degradations": snap.app_rule_degradations,
+                    "engine": snap.engine,
+                }))
+            }
+            "set_app_routing" => {
+                let cfg: crate::app_rules::AppRoutingConfig = parse_field(&args, &["config"])?;
+                let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                let Session { book, runtime, proxy, tun, vpn } = &mut *s;
+                let snap = book.set_app_routing(cfg, runtime, proxy, tun, vpn)?;
+                self.emit_snapshot(&snap);
+                to_json(snap)
+            }
+            "app_rule_degradations" => {
+                let s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                to_json(s.book.app_rule_degradations())
+            }
+            "get_custom_inbounds" => {
+                let s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                to_json(s.book.snapshot().settings.custom_inbounds)
+            }
+            "set_custom_inbounds" => {
+                let list: Vec<crate::inbounds::CustomInbound> = parse_field(&args, &["inbounds"])?;
+                let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                let Session { book, runtime, proxy, tun, vpn } = &mut *s;
+                let snap = book.set_custom_inbounds(list, runtime, proxy, tun, vpn)?;
+                self.emit_snapshot(&snap);
+                to_json(snap)
+            }
+            "connection_diagnostics" => {
+                let endpoint = {
+                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                    ProfileBook::controller_of(&mut s.runtime)
+                };
+                let Some(endpoint) = endpoint else {
+                    return to_json(diagnostics::ConnectionDiagnosticsSnapshotView {
+                        supported: false,
+                        unsupported_reason: Some("kernel_not_running".to_string()),
+                        ..Default::default()
+                    });
+                };
+                let q = args.get("query").unwrap_or(&args);
+                let query = diagnostics::ConnectionDiagnosticsQuery {
+                    limit: opt_u64(q, &["limit"]).map(|n| n as usize),
+                    code: opt_str(q, &["code"]).map(str::to_string),
+                    process: opt_str(q, &["process"]).map(str::to_string),
+                    inbound: opt_str(q, &["inbound"]).map(str::to_string),
+                    read_only: opt_bool(q, &["readOnly", "read_only"]).unwrap_or(false),
+                };
+                to_json(diagnostics::fetch_connection_diagnostics(&endpoint, &query)?)
+            }
+            "process_tree" => {
+                let endpoint = {
+                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                    ProfileBook::controller_of(&mut s.runtime)
+                };
+                let Some(endpoint) = endpoint else {
+                    return to_json(diagnostics::ProcessTreeSnapshotView {
+                        supported: false,
+                        unsupported_reason: Some("kernel_not_running".to_string()),
+                        ..Default::default()
+                    });
+                };
+                let filter = opt_str(&args, &["filter"]);
+                let only = opt_bool(&args, &["onlyWithConnections", "only_with_connections"])
+                    .unwrap_or(false);
+                to_json(diagnostics::fetch_process_tree(&endpoint, filter, only)?)
+            }
+            "export_sanitized_plaintext" => {
+                let file = self.current_backup_file();
+                let text = backup::to_sanitized_plaintext(&file)?;
+                Ok(json!(text))
+            }
+            "restore_journal_status" => {
+                let s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                to_json(s.book.snapshots_store().read_restore_journal())
+            }
+            "mcp_status" => {
+                let host = self
+                    .mcp
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .ok_or_else(|| "MCP 服务未初始化".to_string())?;
+                to_json(host.status_view())
+            }
+            "set_mcp_config" => {
+                let host = self
+                    .mcp
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .ok_or_else(|| "MCP 服务未初始化".to_string())?;
+                let update: crate::mcp_core::McpConfigUpdate = parse_field(&args, &["config"])?;
+                to_json(host.update_config(update)?)
+            }
+            "mcp_reset_token" => {
+                let host = self
+                    .mcp
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .ok_or_else(|| "MCP 服务未初始化".to_string())?;
+                to_json(host.reset_token()?)
+            }
+            "mcp_audit_logs" => {
+                let host = self
+                    .mcp
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .ok_or_else(|| "MCP 服务未初始化".to_string())?;
+                let limit = opt_u64(&args, &["limit"]).unwrap_or(100) as usize;
+                to_json(host.audit_logs(limit))
             }
             other => Err(format!("未知的 RPC 命令：{other}")),
         }
