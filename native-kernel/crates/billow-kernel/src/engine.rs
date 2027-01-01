@@ -3019,8 +3019,8 @@ impl<'a> RuleDialPolicy<'a> {
     ///    is active (primary DIRECT -> Reject + `DnsFailClosed`; backup DIRECT stripped);
     /// 3. `kill_switch` app rules and `--strict` CLI sessions forbid DIRECT
     ///    fallback unless explicitly granted by a non-DNS, non-blocked-IPv6
-    ///    Tailscale/LAN whitelist bypass (primary DIRECT -> Reject +
-    ///    `KillSwitchBlocked`; backup DIRECT stripped).
+    ///    Tailscale/LAN whitelist bypass or explicit direct split-lane
+    ///    (primary DIRECT -> Reject + `KillSwitchBlocked`; backup DIRECT stripped).
     fn enforce_plan_guard(
         &self,
         target: &Target,
@@ -8990,6 +8990,223 @@ rules:
         );
 
         drop((c_proxied, c_direct));
+        kernel.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn kill_switch_explicit_direct_split_lane_allowed_while_redlines_and_group_direct_blocked() {
+        let yaml = r#"
+mixed-port: 0
+ipv6: false
+proxies:
+  - name: jp-node
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+    udp: true
+proxy-groups:
+  - name: DirectSelect
+    type: select
+    proxies: [DIRECT, jp-node]
+rules:
+  - DOMAIN,proxied.example,jp-node
+  - MATCH,DIRECT
+x-billow-app-rules:
+  enabled: true
+  default-policy: direct
+  rules:
+    - id: ide-ks
+      action: proxy
+      target: jp-node
+      kill-switch: true
+      process-name: cursor.exe
+      split-lanes:
+        - id: gh-direct
+          priority: 1
+          presets: ["github_releases"]
+          action: direct
+        - id: group-direct-leak
+          priority: 2
+          domains: ["group-leak.example"]
+          action: proxy
+          target: DirectSelect
+        - id: default-rules-leak
+          priority: 3
+          domains: ["default-leak.example"]
+          action: default-rules
+    - id: ks-select-primary
+      action: proxy
+      target: DirectSelect
+      kill-switch: true
+      process-name: code.exe
+      split-lanes:
+        - id: gh-direct-2
+          priority: 1
+          presets: ["github_releases"]
+          action: direct
+"#;
+        let mut kernel = start_test_kernel(yaml);
+        let session = kernel.control.test_session();
+
+        // 1) Explicit direct split-lane under kill_switch: true allows non-DNS IPv4 traffic directly.
+        let mut gh_v4 = Target::new(
+            "objects.githubusercontent.com",
+            Some(IpAddr::V4(std::net::Ipv4Addr::new(185, 199, 108, 133))),
+        )
+        .with_port(443)
+        .with_network(NetworkKind::Tcp)
+        .with_inbound(0, InType::Tun)
+        .with_process(Some("cursor.exe"), None);
+        let (decision, plan) = rule_dial_plan(&session, &mut gh_v4, None).await;
+        assert!(matches!(decision.action, Action::Direct));
+        assert_eq!(plan.unwrap().primary.leaf, "DIRECT");
+        assert_eq!(gh_v4.app_rule_id.as_deref(), Some("ide-ks"));
+        assert_eq!(gh_v4.app_split_lane_id.as_deref(), Some("gh-direct"));
+        assert!(
+            kernel
+                .diagnostics_buffer()
+                .snapshot(None, Some(DiagnosticCode::KillSwitchBlocked), Some("cursor.exe"), None)
+                .is_empty(),
+            "explicit direct split-lane must not emit KillSwitchBlocked"
+        );
+
+        // 2) DNS ports 53 & 853 MUST NOT bypass via direct split-lane:
+        //    - When primary target is jp-node, falls through to jp-node.
+        for dns_port in [53u16, 853u16] {
+            let mut gh_dns = Target::new(
+                "objects.githubusercontent.com",
+                Some(IpAddr::V4(std::net::Ipv4Addr::new(185, 199, 108, 133))),
+            )
+            .with_port(dns_port)
+            .with_network(NetworkKind::Udp)
+            .with_inbound(0, InType::Tun)
+            .with_process(Some("cursor.exe"), None);
+            let (_decision, plan) = rule_dial_plan(&session, &mut gh_dns, None).await;
+            assert_eq!(
+                plan.unwrap().primary.leaf,
+                "jp-node",
+                "port {dns_port} must skip direct split-lane and use primary proxy"
+            );
+            assert_eq!(gh_dns.app_split_lane_id, None);
+        }
+
+        //    - When primary target is DirectSelect (selecting DIRECT), ports 53/853 are rejected with DnsFailClosed.
+        for dns_port in [53u16, 853u16] {
+            let mut code_dns = Target::new(
+                "objects.githubusercontent.com",
+                Some(IpAddr::V4(std::net::Ipv4Addr::new(185, 199, 108, 133))),
+            )
+            .with_port(dns_port)
+            .with_network(NetworkKind::Udp)
+            .with_inbound(0, InType::Tun)
+            .with_process(Some("code.exe"), None);
+            let (decision, _plan) = rule_dial_plan(&session, &mut code_dns, None).await;
+            assert!(
+                matches!(decision.action, Action::Reject),
+                "port {dns_port} must reject when primary group selects DIRECT"
+            );
+        }
+        assert_eq!(
+            kernel
+                .diagnostics_buffer()
+                .snapshot(None, Some(DiagnosticCode::DnsFailClosed), Some("code.exe"), None)
+                .len(),
+            2
+        );
+
+        // 3) Blocked IPv6 (ipv6: false) still rejects even when matching direct split-lane.
+        let mut gh_v6 = Target::new(
+            "objects.githubusercontent.com",
+            Some("2001:db8::42".parse().unwrap()),
+        )
+        .with_port(443)
+        .with_network(NetworkKind::Tcp)
+        .with_inbound(0, InType::Tun)
+        .with_process(Some("cursor.exe"), None);
+        let (decision, _plan) = rule_dial_plan(&session, &mut gh_v6, None).await;
+        assert!(matches!(decision.action, Action::Reject));
+        assert_eq!(
+            kernel
+                .diagnostics_buffer()
+                .snapshot(None, Some(DiagnosticCode::Ipv6Blocked), Some("cursor.exe"), None)
+                .len(),
+            1
+        );
+
+        // 4) Split-lane bound to a strategy group resolving to DIRECT is still rejected (KillSwitchBlocked).
+        let mut group_leak = Target::new(
+            "group-leak.example",
+            Some(IpAddr::V4(std::net::Ipv4Addr::new(1, 2, 3, 4))),
+        )
+        .with_port(443)
+        .with_network(NetworkKind::Tcp)
+        .with_inbound(0, InType::Tun)
+        .with_process(Some("cursor.exe"), None);
+        let (decision, _plan) = rule_dial_plan(&session, &mut group_leak, None).await;
+        assert!(matches!(decision.action, Action::Reject));
+
+        // 5) Default-rules split-lane falling into MATCH,DIRECT is still rejected (KillSwitchBlocked).
+        let mut default_leak = Target::new(
+            "default-leak.example",
+            Some(IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))),
+        )
+        .with_port(443)
+        .with_network(NetworkKind::Tcp)
+        .with_inbound(0, InType::Tun)
+        .with_process(Some("cursor.exe"), None);
+        let (decision, _plan) = rule_dial_plan(&session, &mut default_leak, None).await;
+        assert!(matches!(decision.action, Action::Reject));
+        assert_eq!(
+            kernel
+                .diagnostics_buffer()
+                .snapshot(None, Some(DiagnosticCode::KillSwitchBlocked), Some("cursor.exe"), None)
+                .len(),
+            2
+        );
+
+        // 6) Primary traffic for cursor.exe still routes via jp-node, while code.exe primary
+        //    (DirectSelect -> DIRECT) is rejected with KillSwitchBlocked even though its
+        //    explicit direct split-lane works online.
+        let mut ide_primary = Target::new(
+            "api.anthropic.com",
+            Some(IpAddr::V4(std::net::Ipv4Addr::new(104, 18, 1, 1))),
+        )
+        .with_port(443)
+        .with_network(NetworkKind::Tcp)
+        .with_inbound(0, InType::Tun)
+        .with_process(Some("cursor.exe"), None);
+        let (_decision, plan) = rule_dial_plan(&session, &mut ide_primary, None).await;
+        assert_eq!(plan.unwrap().primary.leaf, "jp-node");
+
+        let mut code_gh = Target::new(
+            "objects.githubusercontent.com",
+            Some(IpAddr::V4(std::net::Ipv4Addr::new(185, 199, 108, 133))),
+        )
+        .with_port(443)
+        .with_network(NetworkKind::Tcp)
+        .with_inbound(0, InType::Tun)
+        .with_process(Some("code.exe"), None);
+        let (_decision, plan) = rule_dial_plan(&session, &mut code_gh, None).await;
+        assert_eq!(plan.unwrap().primary.leaf, "DIRECT");
+
+        let mut code_primary = Target::new(
+            "api.openai.com",
+            Some(IpAddr::V4(std::net::Ipv4Addr::new(104, 18, 2, 2))),
+        )
+        .with_port(443)
+        .with_network(NetworkKind::Tcp)
+        .with_inbound(0, InType::Tun)
+        .with_process(Some("code.exe"), None);
+        let (decision, _plan) = rule_dial_plan(&session, &mut code_primary, None).await;
+        assert!(matches!(decision.action, Action::Reject));
+        assert_eq!(
+            kernel
+                .diagnostics_buffer()
+                .snapshot(None, Some(DiagnosticCode::KillSwitchBlocked), Some("code.exe"), None)
+                .len(),
+            1
+        );
+
         kernel.stop().unwrap();
     }
 }

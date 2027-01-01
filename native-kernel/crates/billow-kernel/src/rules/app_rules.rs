@@ -43,8 +43,9 @@ pub struct AppMatchMeta {
     pub fail_closed: bool,
     pub kill_switch: bool,
     pub strict_session: bool,
-    /// True when `Action::Direct` was explicitly granted by a Tailscale or LAN
-    /// whitelist bypass (never DNS 53/853, never blocked IPv6).
+    /// True when `Action::Direct` was explicitly granted by a Tailscale/LAN
+    /// whitelist bypass or an explicit `SplitLaneAction::Direct` lane
+    /// (never DNS 53/853, never blocked IPv6).
     pub explicit_direct_bypass: bool,
     pub default_proxy_fallback: bool,
     pub unmatched_direct: bool,
@@ -587,6 +588,7 @@ impl CompiledAppRules {
                                 if is_dns {
                                     continue;
                                 }
+                                meta.explicit_direct_bypass = true;
                                 return AppRuleDecision::Decided {
                                     action: Action::Direct,
                                     meta,
@@ -1791,6 +1793,121 @@ x-billow-app-rules:
                     "DefaultAppPolicy::Proxy default-target=DIRECT on port {dns_port} must reject, got {other:?}"
                 ),
             }
+        }
+    }
+
+    #[test]
+    fn kill_switch_direct_split_lane_sets_explicit_direct_bypass_while_keeping_redlines() {
+        let yaml = r#"
+mixed-port: 0
+proxies:
+  - name: jp-node
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: BackupGroup
+    type: select
+    proxies: [DIRECT, jp-node]
+x-billow-app-rules:
+  enabled: true
+  default-policy: direct
+  rules:
+    - id: ide-ks
+      action: proxy
+      target: jp-node
+      kill-switch: true
+      process-name: cursor.exe
+      split-lanes:
+        - id: gh-direct
+          priority: 1
+          presets: ["github_releases"]
+          action: direct
+        - id: group-lane
+          priority: 2
+          domains: ["group-lane.example"]
+          action: proxy
+          target: BackupGroup
+        - id: default-lane
+          priority: 3
+          domains: ["default-lane.example"]
+          action: default-rules
+"#;
+        let (_cfg, compiled) = compile_app_rules(yaml);
+
+        // 1) Explicit direct split-lane on kill_switch rule marks explicit_direct_bypass=true.
+        let gh_v4 = Target::new(
+            "objects.githubusercontent.com",
+            Some(IpAddr::V4(Ipv4Addr::new(185, 199, 108, 133))),
+        )
+        .with_port(443)
+        .with_process(Some("cursor.exe"), None);
+        match compiled.evaluate(&gh_v4, true, true, &[]) {
+            AppRuleDecision::Decided { action, meta } => {
+                assert_eq!(action, Action::Direct);
+                assert!(meta.kill_switch);
+                assert!(meta.explicit_direct_bypass);
+                assert_eq!(meta.split_lane_id.as_deref(), Some("gh-direct"));
+            }
+            other => panic!("expected explicit direct split-lane decision, got {other:?}"),
+        }
+
+        // 2) DNS ports 53/853 skip the direct split-lane and fall through to primary proxy.
+        for dns_port in [53u16, 853u16] {
+            let gh_dns = Target::new(
+                "objects.githubusercontent.com",
+                Some(IpAddr::V4(Ipv4Addr::new(185, 199, 108, 133))),
+            )
+            .with_port(dns_port)
+            .with_process(Some("cursor.exe"), None);
+            match compiled.evaluate(&gh_dns, true, true, &[]) {
+                AppRuleDecision::Decided { action, meta } => {
+                    assert_eq!(action, Action::Proxy(0));
+                    assert!(!meta.explicit_direct_bypass);
+                    assert_eq!(meta.split_lane_id, None);
+                }
+                other => panic!("port {dns_port} must skip direct split-lane, got {other:?}"),
+            }
+        }
+
+        // 3) Blocked IPv6 still rejects before split-lane matching.
+        let gh_v6 = Target::new(
+            "objects.githubusercontent.com",
+            Some("2001:db8::42".parse().unwrap()),
+        )
+        .with_port(443)
+        .with_process(Some("cursor.exe"), None);
+        match compiled.evaluate(&gh_v6, true, true, &[]) {
+            AppRuleDecision::Decided { action, meta } => {
+                assert_eq!(action, Action::Reject);
+                assert!(meta.ipv6_blocked);
+                assert!(!meta.explicit_direct_bypass);
+            }
+            other => panic!("blocked IPv6 must reject before direct split-lane, got {other:?}"),
+        }
+
+        // 4) Strategy-group split-lane and default-rules split-lane keep explicit_direct_bypass=false.
+        let group_target = Target::new("group-lane.example", None)
+            .with_port(443)
+            .with_process(Some("cursor.exe"), None);
+        match compiled.evaluate(&group_target, true, true, &[]) {
+            AppRuleDecision::Decided { action, meta } => {
+                assert!(matches!(action, Action::Group(_)));
+                assert!(meta.kill_switch);
+                assert!(!meta.explicit_direct_bypass);
+            }
+            other => panic!("expected group split-lane, got {other:?}"),
+        }
+
+        let default_target = Target::new("default-lane.example", None)
+            .with_port(443)
+            .with_process(Some("cursor.exe"), None);
+        match compiled.evaluate(&default_target, true, true, &[]) {
+            AppRuleDecision::DelegateToRules(meta) => {
+                assert!(meta.kill_switch);
+                assert!(!meta.explicit_direct_bypass);
+            }
+            other => panic!("expected default-rules split-lane delegation, got {other:?}"),
         }
     }
 }
