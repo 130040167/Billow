@@ -6088,6 +6088,14 @@ impl ProfileBook {
             self.last_crash_ms = None;
             return self.kill_switch_restart_now(kernel, tun, vpn);
         }
+        // On the headless server enable_profile already starts the listener.
+        // A subsequent connect_session has no OS proxy to attach and must not
+        // issue another PUT merely because the controller is still starting.
+        if self.headless && self.connected && self.home_failure.is_none()
+            && self.tun_wanted == self.takeover.tun && kernel.running()
+        {
+            return self.publish(kernel);
+        }
         // A new connection attempt retires the previous home failure and crash counter. Switches do not.
         self.home_failure = None;
         self.crash_recoveries = 0;
@@ -23959,6 +23967,12 @@ proxy-groups:
         let active = book.enable("p1", &RejectSource, &mut kernel);
         assert_eq!(active.settings.allow_lan, Some(true));
         assert!(active.connected && !active.system_proxy);
+        let launches = kernel.launches.len();
+        assert!(book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn).connected);
+        assert_eq!(kernel.launches.len(), launches, "connect must reuse the active listener");
+        kernel.alive = false;
+        assert!(book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn).connected);
+        assert_eq!(kernel.launches.len(), launches + 1, "a dead kernel must be launched again");
         book.disconnect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
         let connected = book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
         assert!(connected.connected && !connected.system_proxy);
