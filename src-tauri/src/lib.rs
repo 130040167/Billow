@@ -2440,9 +2440,11 @@ fn refresh_one_override(
             book,
             runtime,
             proxy,
-            ..
+            tun,
+            vpn,
         } = session;
         let reloaded = book.finish_override_refresh(&request, fetched, runtime);
+        book.apply_release(proxy, tun, vpn);
         if reloaded {
             book.reconcile_system_proxy(proxy);
         }
@@ -2664,15 +2666,13 @@ fn with_session_result<T>(
     let mut session = lock_profiles(&store.session);
     prepare_runtime_paths(&mut session, mihomo, rust);
     let outcome = change(&mut session);
+    let ProfileSession { book, proxy, tun, vpn, .. } = &mut *session;
+    book.apply_release(proxy, tun, vpn);
     if outcome.is_ok() {
-        let ProfileSession { book, proxy, .. } = &mut *session;
         book.reconcile_system_proxy(proxy);
     }
-    let change = {
-        let ProfileSession { book, tun, .. } = &mut *session;
-        book.rearm_kill_switch_if_due(tun);
-        take_kill_switch_change(book)
-    };
+    book.rearm_kill_switch_if_due(tun);
+    let change = take_kill_switch_change(book);
     drop(session);
     emit_kill_switch_change(app, change);
     outcome
@@ -3741,8 +3741,9 @@ fn lan_address() -> Option<String> {
 #[tauri::command(async)]
 fn save_profile_content(app: AppHandle, id: String, content: String) -> ProfileSnapshot {
     let snapshot = with_session(&app, |session| {
-        let ProfileSession { book, runtime, proxy, .. } = session;
+        let ProfileSession { book, runtime, proxy, tun, vpn } = session;
         book.save_profile_content(&id, &content, runtime);
+        book.apply_release(proxy, tun, vpn);
         book.reconcile_system_proxy(proxy);
         book.snapshot()
     });
@@ -4854,7 +4855,7 @@ fn kernel_rules(app: AppHandle) -> RulesSnapshot {
 /// Toggles one runtime rule. A failed hot reload restores the previous key set.
 #[tauri::command(async)]
 fn set_rule_disabled(app: AppHandle, command: RuleToggle) -> Result<RulesSnapshot, String> {
-    with_session_raw(&app, |session| {
+    with_session_result(&app, |session| {
         let ProfileSession { book, runtime, .. } = session;
         book.set_rule_disabled(command, runtime)
     })
@@ -4863,7 +4864,7 @@ fn set_rule_disabled(app: AppHandle, command: RuleToggle) -> Result<RulesSnapsho
 /// Atomically restores all temporarily disabled rules with a single kernel hot reload (R6).
 #[tauri::command(async)]
 fn restore_all_disabled_rules(app: AppHandle) -> Result<RulesSnapshot, String> {
-    with_session_raw(&app, |session| {
+    with_session_result(&app, |session| {
         let ProfileSession { book, runtime, .. } = session;
         book.restore_all_disabled_rules(runtime)
     })
@@ -5088,7 +5089,7 @@ fn activate_packet_geo(
             if installed.connected {
                 let endpoint = ProfileBook::controller_of(&mut session.runtime).ok_or("内核没有运行")?;
                 let rewritten = profile::preserve_controller_endpoint(&yaml, &endpoint);
-                nodes::put_config(&endpoint, &rewritten)?;
+                nodes::put_config(&endpoint, &rewritten).map_err(nodes::ConfigRequestError::into_message)?;
             }
         }
         #[cfg(target_os = "macos")]
@@ -5455,10 +5456,12 @@ fn apply_backup_file_internal(
                 tun,
                 vpn,
             } = &mut *session;
-            let snapshot = book.restore_backup(profiles_after.clone(), &client, runtime)?;
+            let result = book.restore_backup(profiles_after.clone(), &client, runtime);
             book.apply_release(proxy, tun, vpn);
+            book.rearm_kill_switch_if_due(tun);
             book.reconcile_system_proxy(proxy);
-            restored_snap = Some(snapshot);
+            result?;
+            restored_snap = Some(book.snapshot());
             drop(session);
 
             write_shell_state(&path, &shell_after)?;
@@ -5502,6 +5505,7 @@ fn apply_backup_file_internal(
                 } = session;
                 let res = book.restore_backup(prev_profiles, &client, runtime);
                 book.apply_release(proxy, tun, vpn);
+                book.rearm_kill_switch_if_due(tun);
                 book.reconcile_system_proxy(proxy);
                 res
             });

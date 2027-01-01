@@ -2871,10 +2871,19 @@ export function createStore(backend: Backend) {
     lastRunError.value = null
     let result: Snapshot | undefined
     let thrownError: string | null = null
+    const session = connectionSessionId.value
     try {
       result = await backend.refresh(id)
       if (!current()) return false
-      applyAction(result)
+      // Downloads run outside the mutation queue. A reply produced before a
+      // profile switch or disconnect must not restore the previous session.
+      if (session !== connectionSessionId.value) {
+        const asked = actionSnapshots
+        const latest = await backend.state(isAt('connections'))
+        if (current() && asked === actionSnapshots) applyAction(latest)
+      } else {
+        applyAction(result)
+      }
       if (!current()) return false
     } catch (error) {
       if (!current()) return false
