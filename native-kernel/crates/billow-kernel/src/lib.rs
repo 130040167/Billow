@@ -52,6 +52,7 @@ mod inbound_tcp;
 mod server_tls;
 pub mod provider;
 mod provider_cache;
+mod relay_io;
 mod share_links;
 pub mod rules;
 mod sniff;

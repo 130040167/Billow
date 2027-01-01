@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::task::{ready, Context, Poll};
 
 use rand::Rng;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, BufReader, ReadBuf};
 use tokio_rustls::client::TlsStream;
 use crate::outbound::{tls_io::TlsIo, Stream};
 
@@ -17,16 +17,21 @@ const FRAME_BYTES: usize = 16 * 1024;
 /// Limit the TLS reader to one record at a time so rustls cannot buffer the
 /// next, raw packet before the Vision decoder sees a Direct command.
 pub(super) struct RecordStream<S> {
-    inner: S,
+    // Keep read-ahead below the TLS record boundary. The Direct reader
+    // uses this same buffer, including any already received raw bytes.
+    inner: BufReader<S>,
     header: [u8; 5],
     read: usize,
     sent: usize,
     body: usize,
 }
 
-impl<S> RecordStream<S> {
+impl<S: AsyncRead> RecordStream<S> {
     pub(super) fn new(inner: S) -> Self {
-        Self { inner, header: [0; 5], read: 0, sent: 0, body: 0 }
+        Self {
+            inner: BufReader::with_capacity(2048, inner),
+            header: [0; 5], read: 0, sent: 0, body: 0,
+        }
     }
 }
 
@@ -76,12 +81,18 @@ impl<S: AsyncRead + Unpin> AsyncRead for RecordStream<S> {
             this.body = usize::from(u16::from_be_bytes([this.header[3], this.header[4]]));
             this.read = 0;
             this.sent = 0;
+            // Hand rustls the available body with the header. Never wait
+            // for additional bytes or include part of the next record.
+            let n = this.body.min(this.inner.buffer().len()).min(buf.remaining());
+            buf.put_slice(&this.inner.buffer()[..n]);
+            Pin::new(&mut this.inner).consume(n);
+            this.body -= n;
         }
         Poll::Ready(Ok(()))
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for RecordStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for RecordStream<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.inner).poll_write(cx, data)
     }
@@ -336,4 +347,44 @@ fn server_hello_uses_tls13(bytes: &[u8]) -> bool {
         None
     }
     parse(bytes).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn buffered_records_stop_before_the_first_raw_byte() {
+        let first = b"\x16\x03\x03\x00\x04abcd";
+        let last = b"\x17\x03\x03\x00\x03xyz";
+        let mut wire = first.to_vec();
+        wire.extend_from_slice(last);
+        wire.extend_from_slice(b"raw");
+        let mut stream = RecordStream::new(wire.as_slice());
+        let mut data = [0; 64];
+        let n = stream.read(&mut data).await.unwrap();
+        assert_eq!(&data[..n], first);
+        assert!(stream.inner.get_ref().is_empty());
+        assert_eq!(stream.read_u8().await.unwrap(), last[0]);
+        let n = stream.read(&mut data).await.unwrap();
+        assert_eq!(&data[..n], &last[1..]);
+        let n = stream.inner.read(&mut data).await.unwrap();
+        assert_eq!(&data[..n], b"raw");
+    }
+
+    #[tokio::test]
+    async fn fragmented_header_preserves_progress_and_reports_truncated_body() {
+        use futures_util::FutureExt;
+        let (mut peer, pipe) = tokio::io::duplex(64);
+        let mut stream = RecordStream::new(pipe);
+        let mut data = [0; 64];
+        peer.write_all(&[23, 3]).await.unwrap();
+        assert!(stream.read(&mut data).now_or_never().is_none());
+        peer.write_all(&[3, 0, 4, 1, 2]).await.unwrap();
+        let n = stream.read(&mut data).await.unwrap();
+        assert_eq!(&data[..n], &[23, 3, 3, 0, 4, 1, 2]);
+        peer.shutdown().await.unwrap();
+        assert_eq!(stream.read(&mut data).await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
 }

@@ -132,6 +132,10 @@ pub(super) struct Writer {
 }
 
 impl Writer {
+    pub(super) fn finished(&self) -> bool {
+        !self.enabled
+    }
+
     pub(super) fn new(settings: Vec<u8>) -> Self {
         Self {
             packet: 0,

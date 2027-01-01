@@ -57,11 +57,17 @@ const WRITE_FRAME: usize = 16 * 1024;
 const REUSED_STREAM_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_MAX_IDLE_SESSIONS: usize = 16;
 
+fn frame_header(cmd: u8, sid: u32, len: usize) -> [u8; HEADER] {
+    let mut header = [0; HEADER];
+    header[0] = cmd;
+    header[1..5].copy_from_slice(&sid.to_be_bytes());
+    header[5..].copy_from_slice(&(len as u16).to_be_bytes());
+    header
+}
+
 fn frame(cmd: u8, sid: u32, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER + data.len());
-    out.push(cmd);
-    out.extend_from_slice(&sid.to_be_bytes());
-    out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    out.extend_from_slice(&frame_header(cmd, sid, data.len()));
     out.extend_from_slice(data);
     out
 }
@@ -110,11 +116,18 @@ fn settings(client_metadata: Option<&str>, padding_digest: &str) -> Vec<u8> {
 }
 
 struct StreamState {
-    recv: Mutex<Option<std::task::Waker>>,
-    inbox: Mutex<Option<VecDeque<u8>>>,
+    inbox: Mutex<Inbox>,
     space: tokio::sync::Notify,
     peer_finished: AtomicBool,
-    closed: Mutex<Option<io::Result<()>>>,
+}
+
+// Register the reader under the same lock that guards data and EOF. Neither
+// the reader nor the single carrier producer needs a second readiness check.
+struct Inbox {
+    data: Option<VecDeque<u8>>,
+    reader: Option<std::task::Waker>,
+    closed: Option<io::Result<()>>,
+    waiting_for: usize,
 }
 
 impl StreamState {
@@ -124,12 +137,11 @@ impl StreamState {
         }
         {
             let mut inbox = self.inbox.lock().expect("anytls inbox");
-            if let Some(empty) = inbox
+            if let Some(empty) = inbox.data
                 .as_mut()
-                .filter(|inbox| inbox.is_empty() && inbox.capacity() >= len)
+                .filter(|data| data.is_empty() && data.capacity() >= len)
             {
-                // Read the next frame into the drained allocation. The inbox
-                // gets it back only after the entire frame arrives.
+                // Return the allocation only after the entire frame arrives.
                 return std::mem::take(empty).into();
             }
         }
@@ -140,45 +152,52 @@ impl StreamState {
         if data.is_empty() {
             return;
         }
-        loop {
+        let reader = loop {
             {
                 let mut inbox = self.inbox.lock().expect("anytls inbox");
-                let Some(inbox) = inbox.as_mut() else { return };
-                if data.len() <= RECEIVE_BUFFER - inbox.len() {
-                    let needed = inbox.len() + data.len();
-                    if inbox.is_empty() && needed > inbox.capacity() {
-                        // Take ownership of the frame when there is no queued
-                        // data and the inbox would need a new allocation.
-                        *inbox = VecDeque::from(data);
+                let Some(queue) = inbox.data.as_mut() else { return };
+                let needed = queue.len() + data.len();
+                if needed <= RECEIVE_BUFFER {
+                    if queue.is_empty() && needed > queue.capacity() {
+                        *queue = VecDeque::from(data);
                     } else {
-                        if needed > inbox.capacity() {
-                            let capacity = (inbox.capacity() * 2).clamp(needed, RECEIVE_BUFFER);
-                            inbox.reserve_exact(capacity - inbox.len());
+                        if needed > queue.capacity() {
+                            let capacity = (queue.capacity() * 2).clamp(needed, RECEIVE_BUFFER);
+                            queue.reserve_exact(capacity - queue.len());
                         }
-                        inbox.extend(data);
+                        queue.extend(data);
                     }
-                    break;
+                    break inbox.reader.take();
                 }
+                inbox.waiting_for = data.len();
             }
-            // The session carries one active stream. Stop reading the
-            // carrier until the relay frees space, propagating TCP backpressure.
+            // The carrier has one producer. A permit survives a drain
+            // between dropping the lock and polling notified().
             self.space.notified().await;
+        };
+        if let Some(reader) = reader {
+            reader.wake();
         }
-        self.wake();
     }
 
     fn fail(&self, error: io::Error) {
-        let mut closed = self.closed.lock().expect("anytls closed");
-        if closed.is_none() {
-            *closed = Some(Err(error));
-        }
-        drop(closed);
-        self.wake();
+        self.finish(Err(error), false);
     }
 
-    fn wake(&self) {
-        if let Some(waker) = self.recv.lock().expect("anytls waker").take() {
-            waker.wake();
+    fn finish(&self, result: io::Result<()>, discard: bool) {
+        let mut inbox = self.inbox.lock().expect("anytls inbox");
+        if discard {
+            inbox.data = None;
+        }
+        // Preserve an earlier rejection even if the peer sends FIN.
+        inbox.closed.get_or_insert(result);
+        let reader = inbox.reader.take();
+        drop(inbox);
+        if discard {
+            self.space.notify_one();
+        }
+        if let Some(reader) = reader {
+            reader.wake();
         }
     }
 }
@@ -196,6 +215,8 @@ struct Session {
     /// Direct carriers use the outbound's original empty route.
     route: Box<[u64]>,
     writes: mpsc::Sender<WriteCommand>,
+    // Only available between commands, after the padding sequence ends.
+    idle_writer: Mutex<Option<BoxWriter>>,
     streams: Mutex<HashMap<u32, Arc<StreamState>>>,
     next_sid: AtomicU32,
     peer_supports_ack: AtomicBool,
@@ -221,6 +242,7 @@ impl Session {
             padding,
             route,
             writes,
+            idle_writer: Mutex::new(None),
             streams: Mutex::new(HashMap::new()),
             next_sid: AtomicU32::new(0),
             peer_supports_ack: AtomicBool::new(false),
@@ -280,7 +302,35 @@ fn writer_closed() -> io::Error {
 /// The writer type used by the boxed carrier.
 pub type BoxWriter = tokio::io::WriteHalf<BoxStream>;
 
-/// The AnyTLS stream handed to the relay. The carrier task owns the writer.
+/// Try a complete frame without copying the payload. On backpressure the
+/// carrier task takes ownership of just the unsent suffix, including a
+/// possible empty suffix when only a flush is outstanding.
+fn write_data(
+    writer: &mut (impl AsyncWrite + Unpin),
+    cx: &mut Context<'_>,
+    sid: u32,
+    data: &[u8],
+) -> io::Result<Option<Vec<u8>>> {
+    let header = frame_header(CMD_PSH, sid, data.len());
+    let parts = [io::IoSlice::new(&header), io::IoSlice::new(data)];
+    let written = match Pin::new(&mut *writer).poll_write_vectored(cx, &parts) {
+        Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+        Poll::Ready(result) => result?,
+        Poll::Pending => 0,
+    };
+    if written == HEADER + data.len() {
+        return match Pin::new(writer).poll_flush(cx) {
+            Poll::Ready(result) => result.map(|()| None),
+            Poll::Pending => Ok(Some(Vec::new())),
+        };
+    }
+    let mut tail = Vec::with_capacity(HEADER + data.len() - written);
+    tail.extend_from_slice(&header[written.min(HEADER)..]);
+    tail.extend_from_slice(&data[written.saturating_sub(HEADER)..]);
+    Ok(Some(tail))
+}
+
+/// The AnyTLS stream handed to the relay.
 pub struct AnytlsStream<W = BoxWriter> {
     session: Arc<Session>,
     state: Arc<StreamState>,
@@ -296,7 +346,34 @@ pub struct AnytlsStream<W = BoxWriter> {
 impl<W> AnytlsStream<W> {
     fn poll_frame(&mut self, cx: &mut Context<'_>, cmd: u8, bytes: &[u8]) -> Poll<io::Result<()>> {
         ready!(self.writes.poll_reserve(cx)).map_err(|_| writer_closed())?;
-        let bytes = frame(cmd, self.sid, bytes);
+        // close() can precede cancellation of the carrier task.
+        if self.session.is_closed() {
+            self.writes.abort_send();
+            return Poll::Ready(Err(writer_closed()));
+        }
+        // Holding the sole queue permit orders us after prior commands and
+        // prevents a heartbeat or FIN from overtaking a partial write.
+        let direct = if cmd == CMD_PSH {
+            self.session.idle_writer.try_lock().ok().and_then(|mut slot| {
+                slot.as_mut().map(|writer| write_data(writer, cx, self.sid, bytes))
+            })
+        } else {
+            None
+        };
+        let bytes = match direct {
+            Some(Ok(None)) => {
+                self.writes.abort_send();
+                self.needs_flush = false;
+                return Poll::Ready(Ok(()));
+            }
+            Some(Ok(Some(tail))) => tail,
+            Some(Err(error)) => {
+                self.session.close();
+                self.writes.abort_send();
+                return Poll::Ready(Err(error));
+            }
+            None => frame(cmd, self.sid, bytes),
+        };
         self.writes.send_item(WriteCommand { bytes, flushed: None })
             .map_err(|_| writer_closed())?;
         self.needs_flush = true;
@@ -351,10 +428,7 @@ impl<W> AsyncWrite for AnytlsStream<W> {
             self.fin_sent = true;
             // FIN ends the logical stream in both directions. A peer may
             // close it locally without returning another FIN.
-            self.state.inbox.lock().expect("anytls inbox").take();
-            self.state.closed.lock().expect("anytls closed").get_or_insert(Ok(()));
-            self.state.space.notify_one();
-            self.state.wake();
+            self.state.finish(Ok(()), true);
         }
         self.poll_flush(cx)
     }
@@ -370,45 +444,32 @@ impl<W> AsyncRead for AnytlsStream<W> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        loop {
-            {
-                let mut inbox = this.state.inbox.lock().expect("anytls inbox");
-                if let Some(inbox) = inbox.as_mut().filter(|inbox| !inbox.is_empty()) {
-                    let n = buf.remaining().min(inbox.len());
-                    let (first, second) = inbox.as_slices();
-                    let split = n.min(first.len());
-                    buf.put_slice(&first[..split]);
-                    buf.put_slice(&second[..n - split]);
-                    inbox.drain(..n);
-                    if inbox.is_empty() && inbox.capacity() > 16 * 1024 {
-                        *inbox = VecDeque::new();
-                    }
-                    this.state.space.notify_one();
-                    return Poll::Ready(Ok(()));
-                }
+        let mut inbox = this.state.inbox.lock().expect("anytls inbox");
+        if let Some(data) = inbox.data.as_mut().filter(|data| !data.is_empty()) {
+            let n = buf.remaining().min(data.len());
+            let (first, second) = data.as_slices();
+            let split = n.min(first.len());
+            buf.put_slice(&first[..split]);
+            buf.put_slice(&second[..n - split]);
+            data.drain(..n);
+            if data.is_empty() && data.capacity() > 16 * 1024 {
+                *data = VecDeque::new();
             }
-            {
-                let mut closed = this.state.closed.lock().expect("anytls closed");
-                if let Some(result) = closed.as_mut() {
-                    return Poll::Ready(std::mem::replace(result, Ok(())));
-                }
+            let free = RECEIVE_BUFFER - data.len();
+            if inbox.waiting_for != 0 && inbox.waiting_for <= free {
+                inbox.waiting_for = 0;
+                drop(inbox);
+                this.state.space.notify_one();
             }
-            *this.state.recv.lock().expect("anytls waker") = Some(cx.waker().clone());
-            // The receive loop may have queued bytes or a close between the
-            // check above and the waker registration. Re-check after the
-            // waker is visible so no wakeup is lost; the loop delivers it.
-            let ready = {
-                let inbox = this.state.inbox.lock().expect("anytls inbox");
-                inbox.as_ref().is_some_and(|bytes| !bytes.is_empty())
-            } || this.state.closed.lock().expect("anytls closed").is_some();
-            if ready {
-                // Drop our waker (the receive loop may already have taken it
-                // and woken us, which is harmless) and deliver the state.
-                *this.state.recv.lock().expect("anytls waker") = None;
-                continue;
-            }
-            return Poll::Pending;
+            return Poll::Ready(Ok(()));
         }
+        if let Some(result) = inbox.closed.as_mut() {
+            return Poll::Ready(std::mem::replace(result, Ok(())));
+        }
+        if !inbox.reader.as_ref().is_some_and(|reader| reader.will_wake(cx.waker())) {
+            inbox.reader = Some(cx.waker().clone());
+        }
+        Poll::Pending
     }
 }
 
@@ -435,8 +496,10 @@ impl<W> Drop for AnytlsStream<W> {
                 self.session.close();
             }
         }
-        self.state.inbox.lock().expect("anytls inbox").take();
-        self.state.recv.lock().expect("anytls waker").take();
+        let mut inbox = self.state.inbox.lock().expect("anytls inbox");
+        inbox.data = None;
+        inbox.reader = None;
+        drop(inbox);
         self.state.space.notify_one();
         let _ = self
             .session
@@ -473,30 +536,30 @@ struct SessionWorker {
 impl Drop for SessionWorker {
     fn drop(&mut self) {
         self.session.close();
+        self.session.idle_writer.lock().expect("anytls writer").take();
         if let Some(pool) = self.pool.upgrade() {
             pool.remove_closed(&self.session);
         }
     }
 }
 
-/// A single task drives the carrier. Shutdown cancels both directions, even
-/// during a partial frame or while awaiting space in the application inbox.
-async fn run_session<R, W>(
+/// The carrier task drives reads and queued writes. Shutdown cancels both
+/// directions, even during a partial frame or while awaiting inbox space.
+async fn run_session<R>(
     mut reader: R,
-    mut writer: W,
+    writer: BoxWriter,
     mut writes: mpsc::Receiver<WriteCommand>,
     worker: SessionWorker,
     initial_settings: Vec<u8>,
 )
 where
     R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
 {
     let session = &worker.session;
     let failure = tokio::select! {
         biased;
         _ = session.shutdown.notified() => None,
-        result = send_frames(&mut writer, &mut writes, session.padding.as_deref(), initial_settings) =>
+        result = send_frames(writer, &mut writes, session, initial_settings) =>
             Some(result.err().unwrap_or_else(writer_closed)),
         _ = recv_frames(&mut reader, session) =>
             Some(io::Error::new(io::ErrorKind::UnexpectedEof, "anytls session closed")),
@@ -508,16 +571,34 @@ where
     }
 }
 
-async fn send_frames<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+async fn send_frames(
+    mut writer: BoxWriter,
     writes: &mut mpsc::Receiver<WriteCommand>,
-    padding: Option<&padding::Padding>,
+    session: &Session,
     initial_settings: Vec<u8>,
 ) -> io::Result<()> {
     let mut framing = padding::Writer::new(initial_settings);
-    while let Some(command) = writes.recv().await {
+    loop {
+        let next = if framing.finished() && writer.is_write_vectored() {
+            // Dequeuing releases a permit. Take the writer under the same
+            // lock so a new sender cannot bypass the dequeued command.
+            let mut local = Some(writer);
+            let (command, resumed) = poll_fn(|cx| {
+                let mut slot = session.idle_writer.lock().expect("anytls writer");
+                if let Some(writer) = local.take() {
+                    *slot = Some(writer);
+                }
+                let command = ready!(writes.poll_recv(cx));
+                Poll::Ready((command, slot.take().expect("parked anytls writer")))
+            }).await;
+            writer = resumed;
+            command
+        } else {
+            writes.recv().await
+        };
+        let Some(command) = next else { return Ok(()) };
         let result = async {
-            framing.write(writer, padding, command.bytes).await?;
+            framing.write(&mut writer, session.padding.as_deref(), command.bytes).await?;
             // Flush at explicit barriers or the end of a burst. The carrier
             // can buffer several records without a flush between each one.
             if command.flushed.is_some() || writes.is_empty() {
@@ -533,7 +614,6 @@ async fn send_frames<W: AsyncWrite + Unpin>(
         }
         result?;
     }
-    Ok(())
 }
 
 async fn recv_frames<R: AsyncRead + Unpin>(reader: &mut R, session: &Session) {
@@ -602,9 +682,7 @@ async fn recv_frames<R: AsyncRead + Unpin>(reader: &mut R, session: &Session) {
             CMD_FIN => {
                 if let Some(state) = &state {
                     state.peer_finished.store(true, Ordering::Release);
-                    // Preserve an earlier rejection until the application reads it.
-                    state.closed.lock().expect("anytls closed").get_or_insert(Ok(()));
-                    state.wake();
+                    state.finish(Ok(()), false);
                 }
             }
             CMD_ALERT => {
@@ -1052,11 +1130,14 @@ async fn open_stream(
 ) -> Result<AnytlsStream, DialError> {
     let sid = session.next_sid.fetch_add(1, Ordering::AcqRel) + 1;
     let state = Arc::new(StreamState {
-        recv: Mutex::new(None),
-        inbox: Mutex::new(Some(VecDeque::new())),
+        inbox: Mutex::new(Inbox {
+            data: Some(VecDeque::new()),
+            reader: None,
+            closed: None,
+            waiting_for: 0,
+        }),
         space: tokio::sync::Notify::new(),
         peer_finished: AtomicBool::new(false),
-        closed: Mutex::new(None),
     });
     session
         .streams
@@ -1162,15 +1243,120 @@ mod tests {
         capacity: usize,
         pool: Weak<AnytlsPool>,
     ) -> (Arc<Session>, tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        mock_session(capacity, pool, None)
+    }
+
+    fn mock_session(
+        capacity: usize,
+        pool: Weak<AnytlsPool>,
+        padding: Option<Arc<padding::Padding>>,
+    ) -> (Arc<Session>, tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
         let (client, peer) = tokio::io::duplex(capacity);
-        let (reader, writer) = tokio::io::split(client);
+        let (reader, writer) = tokio::io::split(Box::new(client) as BoxStream);
         let (tx, rx) = mpsc::channel(1);
         let sequence = pool.upgrade().map_or(0, |pool| pool.state().next_sequence.fetch_add(1, Ordering::Relaxed));
-        let session = Arc::new(Session::new(tx, Box::default(), sequence, None));
+        let session = Arc::new(Session::new(tx, Box::default(), sequence, padding));
         let worker = tokio::spawn(run_session(
             reader, writer, rx, SessionWorker { session: session.clone(), pool }, Vec::new(),
         ));
         (session, peer, worker)
+    }
+
+    #[tokio::test]
+    async fn direct_writes_begin_after_padding_and_leave_the_queue_free() {
+        use futures_util::FutureExt;
+
+        let padding = Arc::new(padding::Padding::default());
+        padding.update(b"stop=2\n1=64-64");
+        let (session, mut peer, worker) = mock_session(128, Weak::new(), Some(padding));
+        let target = Target { host: "test".into(), port: 443 };
+        let mut stream = open_stream(session.clone(), &target).await.unwrap();
+        assert!(session.idle_writer.lock().unwrap().is_none());
+        peer.read_exact(&mut [0; 64]).await.unwrap();
+        stream.write_all(b"first").await.unwrap();
+        stream.flush().await.unwrap();
+        assert!(session.idle_writer.lock().unwrap().is_some());
+        let mut expected = frame(CMD_PSH, stream.sid, b"first");
+        for data in [b"one", b"two", b"end"] {
+            stream.write_all(data).now_or_never().unwrap().unwrap();
+            stream.flush().now_or_never().unwrap().unwrap();
+            assert_eq!(session.writes.capacity(), 1);
+            expected.extend(frame(CMD_PSH, stream.sid, data));
+        }
+        let mut received = vec![0; expected.len()];
+        peer.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, expected);
+        worker.abort();
+        let _ = worker.await;
+        assert!(session.idle_writer.lock().unwrap().is_none());
+        assert!(stream.write(b"closed").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn blocked_direct_flush_does_not_queue_the_payload_twice() {
+        let (sink, mut peer) = tokio::io::duplex(2);
+        let mut writer = tokio::io::BufWriter::with_capacity(64, sink);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let tail = write_data(&mut writer, &mut cx, 3, b"test").unwrap();
+        assert_eq!(tail, Some(Vec::new()));
+        let mut wire = Vec::new();
+        let (sent, read) = tokio::join!(writer.shutdown(), peer.read_to_end(&mut wire));
+        sent.unwrap();
+        read.unwrap();
+        assert_eq!(wire, frame(CMD_PSH, 3, b"test"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_disables_direct_writes_before_the_worker_exits() {
+        let padding = Arc::new(padding::Padding::default());
+        padding.update(b"stop=1");
+        let (session, mut peer, worker) = mock_session(64, Weak::new(), Some(padding));
+        let target = Target { host: "test".into(), port: 443 };
+        let mut stream = open_stream(session.clone(), &target).await.unwrap();
+        let opening = 2 * HEADER + write_destination(&target).len();
+        peer.read_exact(&mut vec![0; opening]).await.unwrap();
+        assert!(session.idle_writer.lock().unwrap().is_some());
+        session.close();
+        assert_eq!(stream.write(b"late").await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        worker.await.unwrap();
+        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_short_writes_resume_before_control_and_fin() {
+        use futures_util::FutureExt;
+
+        for room in 0..HEADER + 4 {
+            let padding = Arc::new(padding::Padding::default());
+            padding.update(b"stop=1");
+            let (session, mut peer, worker) = mock_session(64, Weak::new(), Some(padding));
+            let target = Target { host: "test".into(), port: 443 };
+            let mut stream = open_stream(session.clone(), &target).await.unwrap();
+            let opening = 2 * HEADER + write_destination(&target).len();
+            peer.read_exact(&mut vec![0; opening]).await.unwrap();
+            let prefix = vec![7; 64 - HEADER - room];
+            stream.write_all(&prefix).now_or_never().unwrap().unwrap();
+            stream.write_all(b"data").now_or_never().unwrap().unwrap();
+            assert_eq!(session.writes.capacity(), 0);
+            assert!(stream.write(b"cancel").now_or_never().is_none());
+            let mut expected = frame(CMD_PSH, stream.sid, &prefix);
+            expected.extend(frame(CMD_PSH, stream.sid, b"data"));
+            expected.extend(frame(CMD_HEART_RESPONSE, 0, &[]));
+            expected.extend(frame(CMD_FIN, stream.sid, &[]));
+            let mut bytes = vec![0; expected.len()];
+            let send = async {
+                stream.flush().await.unwrap();
+                session.send(frame(CMD_HEART_RESPONSE, 0, &[])).await.unwrap();
+                stream.shutdown().await.unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(1), async {
+                let ((), result) = tokio::join!(send, peer.read_exact(&mut bytes));
+                result.unwrap();
+            }).await.unwrap();
+            assert_eq!(bytes, expected);
+            session.close();
+            worker.await.unwrap();
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1461,6 +1647,31 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn blocked_frame_wakes_only_after_enough_space_is_available() {
+        use futures_util::FutureExt;
+
+        let (session, _peer, worker) = start_mock_session(1024, Weak::new());
+        let target = Target { host: "test".into(), port: 443 };
+        let mut stream = open_stream(session.clone(), &target).await.unwrap();
+        let state = stream.state.clone();
+        state.enqueue(vec![1; MAX_FRAME]).await;
+        let queued = state.enqueue(vec![2; 4]);
+        tokio::pin!(queued);
+        assert!(queued.as_mut().now_or_never().is_none());
+        stream.read_exact(&mut [0; 2]).await.unwrap();
+        assert_eq!(state.inbox.lock().unwrap().waiting_for, 4);
+        assert_eq!(stream.read_u8().await.unwrap(), 1);
+        assert_eq!(state.inbox.lock().unwrap().waiting_for, 0);
+        queued.await;
+        let mut data = vec![0; RECEIVE_BUFFER];
+        stream.read_exact(&mut data).await.unwrap();
+        assert!(data[..RECEIVE_BUFFER - 4].iter().all(|&x| x == 1));
+        assert_eq!(&data[RECEIVE_BUFFER - 4..], &[2; 4]);
+        session.close();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn slow_receiver_backpressures_the_carrier_and_preserves_bytes() {
         let (session, mut peer, receiver) = start_mock_session(MAX_FRAME, Weak::new());
         let target = Target { host: "example.test".to_owned(), port: 443 };
@@ -1480,7 +1691,7 @@ mod tests {
         // The duplex buffer holds one frame. A stalled relay cannot accept
         // the entire burst, and reading again must unblock it without loss.
         assert!(tokio::time::timeout(Duration::from_millis(50), &mut sender).await.is_err());
-        let buffered = stream.state.inbox.lock().unwrap().as_ref().unwrap().len();
+        let buffered = stream.state.inbox.lock().unwrap().data.as_ref().unwrap().len();
         assert!(buffered > 0 && buffered <= RECEIVE_BUFFER);
         let mut buffer = vec![0; MAX_FRAME];
         for index in 0..32u8 {
@@ -1510,7 +1721,7 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(50), next.read_u8())
             .await
             .is_err());
-        let pending_capacity = next.state.inbox.lock().unwrap().as_ref().unwrap().capacity();
+        let pending_capacity = next.state.inbox.lock().unwrap().data.as_ref().unwrap().capacity();
         assert_eq!(
             pending_capacity, 0,
             "the partial frame borrows the drained receive buffer"

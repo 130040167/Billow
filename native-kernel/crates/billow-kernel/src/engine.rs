@@ -6216,6 +6216,7 @@ async fn relay_wakes_on_data_and_half_close_during_long_backoff() {
 
 thread_local! {
     static RELAY_BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static RELAY_TAIL: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 // Keep slow writers from retaining large buffers on every session.
@@ -6252,6 +6253,7 @@ impl Drop for LargeWrite<'_> {
 struct BlockedRelayWrite {
     bytes: Vec<u8>,
     start: usize,
+    end: usize,
     borrowed: bool,
     _pressure: Option<LargeWrite<'static>>,
 }
@@ -6263,12 +6265,19 @@ impl BlockedRelayWrite {
         // socket wakes. Never pin a large buffer for a small tail.
         let borrowed = remaining > SMALL_RELAY_READ && scratch.capacity() <= remaining.saturating_mul(2);
         let (bytes, start) = if borrowed {
-            scratch.truncate(read);
             (std::mem::take(scratch), start)
+        } else if (SMALL_RELAY_READ / 2..=SMALL_RELAY_READ).contains(&remaining) {
+            // One small allocation per worker can absorb a blocked SS frame
+            // or TCP tail. Do not pin it for a tiny suffix.
+            let mut tail = RELAY_TAIL.take();
+            tail.clear();
+            tail.reserve_exact(remaining);
+            tail.extend_from_slice(&scratch[start..read]);
+            (tail, 0)
         } else {
             (scratch[start..read].to_vec(), 0)
         };
-        Self { bytes, start, borrowed, _pressure: RELAY_PRESSURE.track(remaining) }
+        Self { bytes, start, end: start + remaining, borrowed, _pressure: RELAY_PRESSURE.track(remaining) }
     }
 
     fn recycle(self) {
@@ -6278,6 +6287,8 @@ impl BlockedRelayWrite {
                     *scratch = self.bytes;
                 }
             });
+        } else if (SMALL_RELAY_READ / 2..=SMALL_RELAY_READ).contains(&self.bytes.capacity()) {
+            RELAY_TAIL.set(self.bytes);
         }
     }
 }
@@ -6313,19 +6324,15 @@ impl RelayTotals {
         writer: &mut (impl AsyncWrite + Unpin),
         mut remaining: &'a [u8],
     ) -> io::Result<&'a [u8]> {
-        use std::pin::Pin;
-
-        while !remaining.is_empty() {
-            let written = match Pin::new(&mut *writer).poll_write(cx, remaining) {
-                Poll::Pending => {
-                    self.flush();
-                    break;
-                }
-                Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
-                Poll::Ready(result) => result?,
-            };
+        let before = remaining.len();
+        let result = crate::relay_io::write_available(cx, writer, &mut remaining, usize::MAX);
+        let written = before - remaining.len();
+        if written > 0 {
             self.record(written);
-            remaining = &remaining[written..];
+        }
+        match result {
+            Poll::Pending => self.flush(),
+            Poll::Ready(result) => result?,
         }
         Ok(remaining)
     }
@@ -6387,9 +6394,9 @@ where
         // and retain only the bytes that cannot be handed to it immediately.
         let transfer = poll_fn(|cx| {
             if let Some(write) = &mut pending {
-                let data = &write.bytes[write.start..];
+                let data = &write.bytes[write.start..write.end];
                 let left = totals.write_ready(cx, &mut writer, data)?;
-                write.start = write.bytes.len() - left.len();
+                write.start = write.end - left.len();
                 return if left.is_empty() {
                     // Count only the bytes written since the last wake.
                     Poll::Ready(Ok(data.len()))
@@ -6491,12 +6498,23 @@ fn blocked_relay_reuses_large_allocations_but_copies_small_tails() {
     let held = BlockedRelayWrite::retain(&mut scratch, 60 * 1024, 48 * 1024);
     assert_eq!(held.bytes.as_ptr(), original);
     assert_eq!(held.start, 12 * 1024);
-    assert_eq!(held.bytes.len(), 60 * 1024);
+    assert_eq!(held.end, 60 * 1024);
+    assert_eq!(held.bytes.len(), 64 * 1024);
     assert_eq!(scratch.capacity(), 0);
     RELAY_BUFFER.with_borrow_mut(|slot| *slot = Vec::new());
     held.recycle();
     let mut scratch = RELAY_BUFFER.with_borrow_mut(std::mem::take);
     assert_eq!(scratch.as_ptr(), original);
+
+    let full = BlockedRelayWrite::retain(&mut scratch, 0x3fff, 0x3fff);
+    let frame = full.bytes.as_ptr();
+    full.recycle();
+    scratch[4096..16384].fill(0x53);
+    let partial = BlockedRelayWrite::retain(&mut scratch, 16384, 12288);
+    assert_eq!(partial.bytes.as_ptr(), frame);
+    assert_eq!(partial.end, 12288);
+    assert!(partial.bytes.iter().all(|&byte| byte == 0x53));
+    partial.recycle();
 
     scratch[8191] = 0x77;
     let tail = BlockedRelayWrite::retain(&mut scratch, 8192, 1);

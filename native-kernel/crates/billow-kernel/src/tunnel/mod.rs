@@ -2116,8 +2116,22 @@ async fn tcp_flow(
             write = async {
                 let write_half = write_half.as_mut().expect("writable upstream");
                 if let Some(data) = &pending_write {
-                    // write is cancellation safe; retain the offset across polls.
-                    write_half.write(&data[write_offset..]).await.map(Some)
+                    // Return to select after four writes so device packets and
+                    // deadlines still get a turn. Never lose a partial write
+                    // by returning Pending after consuming any of the batch.
+                    poll_fn(|cx| {
+                        let mut rest = &data[write_offset..];
+                        let result = crate::relay_io::write_available(cx, write_half, &mut rest, 4);
+                        let written = data.len() - write_offset - rest.len();
+                        if written > 0 {
+                            session.counters.record_upload(written as u64, Some(&upload));
+                        }
+                        match result {
+                            Poll::Pending if written == 0 => Poll::Pending,
+                            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                            _ => Poll::Ready(Ok(Some(written))),
+                        }
+                    }).await
                 } else if shutdown_due && supports_half_close {
                     write_half.shutdown().await.map(|()| None)
                 } else {
@@ -2127,7 +2141,6 @@ async fn tcp_flow(
                 Ok(Some(written)) if written > 0 => {
                     idle = Instant::now() + idle_limit;
                     upstream_needs_flush = true;
-                    session.counters.record_upload(written as u64, Some(&upload));
                     write_offset += written;
                     if pending_write.as_ref().is_some_and(|data| write_offset == data.len()) {
                         pending_write = None;
